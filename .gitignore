@@ -1,0 +1,29 @@
+# Rust
+/target
+
+# OS & IDE
+.DS_Store
+*.log
+.claude/
+.idea/
+.vscode/
+
+# Local credentials, certificates & runtime configs
+*.pem
+*.key
+*.der
+config.json
+
+# Android build artifacts & local SDK config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Internal task notes & local verification captures
+docs/tasks/

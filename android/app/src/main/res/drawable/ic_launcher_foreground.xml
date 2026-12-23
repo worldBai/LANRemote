@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rear monitor bezel (cyan) -->
+    <path
+        android:fillColor="#FF27B1E8"
+        android:pathData="M46,30h34a4,4 0 0,1 4,4v21a4,4 0 0,1 -4,4h-34a4,4 0 0,1 -4,-4v-21a4,4 0 0,1 4,-4z" />
+    <!-- Rear monitor inner screen (dark navy) -->
+    <path
+        android:fillColor="#FF182A4A"
+        android:pathData="M47,33h32a2,2 0 0,1 2,2v19a2,2 0 0,1 -2,2h-32a2,2 0 0,1 -2,-2v-19a2,2 0 0,1 2,-2z" />
+
+    <!-- Front monitor bezel (soft white) -->
+    <path
+        android:fillColor="#FFE9F0FA"
+        android:pathData="M28.5,43h36a4.5,4.5 0 0,1 4.5,4.5v21a4.5,4.5 0 0,1 -4.5,4.5h-36a4.5,4.5 0 0,1 -4.5,-4.5v-21a4.5,4.5 0 0,1 4.5,-4.5z" />
+    <!-- Front monitor screen (indigo to sky-blue gradient) -->
+    <path android:pathData="M29.5,46.5h34a2,2 0 0,1 2,2v19a2,2 0 0,1 -2,2h-34a2,2 0 0,1 -2,-2v-19a2,2 0 0,1 2,-2z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="65.5"
+                android:endY="69.5"
+                android:startX="27.5"
+                android:startY="46.5"
+                android:type="linear">
+                <item android:color="#FF4E5BF6" android:offset="0.0" />
+                <item android:color="#FF56B5F9" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Three status dots (white, emerald, white) centered on front screen -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M38.5,58m-3.2,0a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0" />
+    <path
+        android:fillColor="#FF34D399"
+        android:pathData="M46.5,58m-3.2,0a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54.5,58m-3.2,0a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0" />
+
+    <!-- Stand neck & base -->
+    <path
+        android:fillColor="#FFCFD9EC"
+        android:pathData="M43.5,72h6v4.5h-6z" />
+    <path
+        android:fillColor="#FFE2E9F7"
+        android:pathData="M39.5,76h14a2,2 0 0,1 2,2v0a2,2 0 0,1 -2,2h-14a2,2 0 0,1 -2,-2v0a2,2 0 0,1 2,-2z" />
+</vector>

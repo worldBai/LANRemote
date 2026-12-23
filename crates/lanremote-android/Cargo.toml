@@ -1,0 +1,25 @@
+[package]
+name = "lanremote-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "lanremote_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lanremote-protocol.workspace = true
+lanremote-platform.workspace = true
+lanremote-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+jni = "0.21"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+log = "0.4"

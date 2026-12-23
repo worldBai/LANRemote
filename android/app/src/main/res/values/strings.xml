@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LANRemote</string>
+    <string name="accessibility_service_desc">允许局域网内已授权的控制端通过远程手势与键盘操作本设备，并支持隐私熄屏黑幕覆盖。</string>
+</resources>

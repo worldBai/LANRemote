@@ -1,0 +1,295 @@
+package com.lanremote.app.media
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * Zero-copy low-latency H.264 / H.265 hardware decoder rendering directly to a `SurfaceView` `Surface`.
+ */
+class HardwareVideoDecoder {
+    private val lock = ReentrantLock()
+    private var surface: Surface? = null
+    private var codec: MediaCodec? = null
+    private var currentIsHevc: Boolean = false
+    private var currentWidth: Int = 0
+    private var currentHeight: Int = 0
+    private var configured: Boolean = false
+    private var cachedSps: ByteArray? = null
+    private var cachedPps: ByteArray? = null
+    private var cachedVps: ByteArray? = null
+    private var pendingKeyframe: ByteArray? = null
+    private var pendingWidth: Int = 0
+    private var pendingHeight: Int = 0
+    private var pendingPtsUs: Long = 0L
+    private var pendingIsHevc: Boolean = false
+    private var loggedFirstRender: Boolean = false
+    private val bufferInfo = MediaCodec.BufferInfo()
+
+    fun attachSurface(newSurface: Surface?) {
+        lock.withLock {
+            if (surface === newSurface) return
+            releaseCodecLocked()
+            surface = newSurface
+            if (newSurface != null && newSurface.isValid) {
+                val kf = pendingKeyframe
+                if (kf != null) {
+                    val w = pendingWidth
+                    val h = pendingHeight
+                    val pts = pendingPtsUs
+                    val hevc = pendingIsHevc
+                    pendingKeyframe = null
+                    submitAnnexBLocked(kf, w, h, pts, hevc)
+                } else if (currentWidth > 0 && currentHeight > 0 &&
+                    cachedSps != null && cachedPps != null && (!currentIsHevc || cachedVps != null)
+                ) {
+                    configureLocked(currentWidth, currentHeight, currentIsHevc)
+                }
+            }
+        }
+    }
+
+    fun release() {
+        lock.withLock {
+            releaseCodecLocked()
+            surface = null
+            cachedSps = null
+            cachedPps = null
+            cachedVps = null
+            pendingKeyframe = null
+            pendingWidth = 0
+            pendingHeight = 0
+            pendingPtsUs = 0L
+            pendingIsHevc = false
+            loggedFirstRender = false
+        }
+    }
+
+    fun submitAnnexB(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean) {
+        if (data.isEmpty()) return
+        lock.withLock {
+            extractParameterSets(data, isHevc)
+            val targetSurface = surface
+            if (targetSurface == null || !targetSurface.isValid) {
+                if (containsKeyframe(data, isHevc)) {
+                    pendingKeyframe = data.copyOf()
+                    pendingWidth = width
+                    pendingHeight = height
+                    pendingPtsUs = ptsUs
+                    pendingIsHevc = isHevc
+                }
+                return
+            }
+            submitAnnexBLocked(data, width, height, ptsUs, isHevc)
+        }
+    }
+
+    private fun submitAnnexBLocked(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean) {
+        val targetSurface = surface ?: return
+        if (!targetSurface.isValid) return
+
+        val needReconfig = !configured ||
+            currentIsHevc != isHevc ||
+            (width > 0 && width != currentWidth) ||
+            (height > 0 && height != currentHeight)
+
+        if (needReconfig) {
+            val w = if (width > 0) width else currentWidth.coerceAtLeast(1280)
+            val h = if (height > 0) height else currentHeight.coerceAtLeast(720)
+            if (!configureLocked(w, h, isHevc)) {
+                return
+            }
+        }
+
+        val mc = codec ?: return
+        try {
+            val inIdx = mc.dequeueInputBuffer(5_000L)
+            if (inIdx >= 0) {
+                val buf = mc.getInputBuffer(inIdx)
+                if (buf != null && buf.capacity() >= data.size) {
+                    buf.clear()
+                    buf.put(data)
+                    mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, 0)
+                } else {
+                    mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
+                }
+            }
+            drainOutputLocked(mc)
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaCodec decode error, resetting: ${e.message}")
+            releaseCodecLocked()
+        }
+    }
+
+    private fun drainOutputLocked(mc: MediaCodec) {
+        while (true) {
+            val outIdx = mc.dequeueOutputBuffer(bufferInfo, 0L)
+            if (outIdx >= 0) {
+                // Render directly onto the Surface with zero CPU pixel copy.
+                mc.releaseOutputBuffer(outIdx, true)
+                if (!loggedFirstRender) {
+                    loggedFirstRender = true
+                    Log.i(TAG, "First video frame rendered on Surface (${currentWidth}x${currentHeight})")
+                }
+            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                Log.i(TAG, "Decoder output format changed: ${mc.outputFormat}")
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun buildMediaFormat(
+        mime: String,
+        width: Int,
+        height: Int,
+        isHevc: Boolean,
+        lowLatencyHints: Boolean,
+    ): MediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+        if (lowLatencyHints) {
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
+        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * height).coerceAtLeast(1_048_576))
+        if (isHevc) {
+            val vps = cachedVps
+            val sps = cachedSps
+            val pps = cachedPps
+            if (vps != null && sps != null && pps != null) {
+                val csd0 = ByteArray(vps.size + sps.size + pps.size)
+                System.arraycopy(vps, 0, csd0, 0, vps.size)
+                System.arraycopy(sps, 0, csd0, vps.size, sps.size)
+                System.arraycopy(pps, 0, csd0, vps.size + sps.size, pps.size)
+                setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+            }
+        } else {
+            cachedSps?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+            cachedPps?.let { setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
+        }
+    }
+
+    private fun configureLocked(width: Int, height: Int, isHevc: Boolean): Boolean {
+        val targetSurface = surface ?: return false
+        if (!targetSurface.isValid) return false
+        releaseCodecLocked()
+
+        val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        for (lowLatencyHints in listOf(true, false)) {
+            val format = buildMediaFormat(mime, width, height, isHevc, lowLatencyHints)
+            var mc: MediaCodec? = null
+            try {
+                mc = MediaCodec.createDecoderByType(mime)
+                mc.configure(format, targetSurface, null, 0)
+                mc.start()
+                codec = mc
+                currentWidth = width
+                currentHeight = height
+                currentIsHevc = isHevc
+                configured = true
+                loggedFirstRender = false
+                val mode = if (lowLatencyHints) "low-latency=1" else "standard fallback"
+                Log.i(TAG, "Started ${mc.name} ($mime ${width}x${height}, $mode)")
+                return true
+            } catch (e: Exception) {
+                try {
+                    mc?.release()
+                } catch (_: Exception) {
+                }
+                if (lowLatencyHints) {
+                    Log.w(TAG, "Low-latency configure failed ($mime ${width}x${height}): ${e.message}; retrying standard format")
+                } else {
+                    Log.e(TAG, "Failed to start MediaCodec decoder ($mime ${width}x${height}): ${e.message}")
+                }
+            }
+        }
+        releaseCodecLocked()
+        return false
+    }
+
+    private fun releaseCodecLocked() {
+        configured = false
+        val mc = codec ?: return
+        codec = null
+        try {
+            mc.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mc.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun extractParameterSets(data: ByteArray, isHevc: Boolean) {
+        var i = 0
+        while (i + 3 < data.size) {
+            val scLen = startCodeLen(data, i)
+            if (scLen == 0) {
+                i++
+                continue
+            }
+            val nalStart = i + scLen
+            var next = nalStart
+            while (next + 3 < data.size && startCodeLen(data, next) == 0) {
+                next++
+            }
+            val nalEnd = if (next + 3 >= data.size) data.size else next
+            if (nalStart < nalEnd) {
+                if (isHevc) {
+                    val nalType = (data[nalStart].toInt() shr 1) and 0x3F
+                    when (nalType) {
+                        32 -> cachedVps = data.copyOfRange(i, nalEnd)
+                        33 -> cachedSps = data.copyOfRange(i, nalEnd)
+                        34 -> cachedPps = data.copyOfRange(i, nalEnd)
+                    }
+                } else {
+                    val nalType = data[nalStart].toInt() and 0x1F
+                    when (nalType) {
+                        7 -> cachedSps = data.copyOfRange(i, nalEnd)
+                        8 -> cachedPps = data.copyOfRange(i, nalEnd)
+                    }
+                }
+            }
+            i = nalEnd
+        }
+    }
+
+    private fun containsKeyframe(data: ByteArray, isHevc: Boolean): Boolean {
+        var i = 0
+        while (i + 3 < data.size) {
+            val scLen = startCodeLen(data, i)
+            if (scLen == 0) {
+                i++
+                continue
+            }
+            val nalStart = i + scLen
+            if (nalStart < data.size) {
+                if (isHevc) {
+                    val nalType = (data[nalStart].toInt() shr 1) and 0x3F
+                    if (nalType == 19 || nalType == 20 || nalType == 21) return true
+                } else {
+                    val nalType = data[nalStart].toInt() and 0x1F
+                    if (nalType == 5) return true
+                }
+            }
+            i = nalStart + 1
+        }
+        return false
+    }
+
+    private fun startCodeLen(data: ByteArray, idx: Int): Int {
+        if (idx + 3 < data.size && data[idx] == 0.toByte() && data[idx + 1] == 0.toByte()) {
+            if (data[idx + 2] == 1.toByte()) return 3
+            if (idx + 4 < data.size && data[idx + 2] == 0.toByte() && data[idx + 3] == 1.toByte()) return 4
+        }
+        return 0
+    }
+
+    companion object {
+        private const val TAG = "LANRemoteDecoder"
+    }
+}

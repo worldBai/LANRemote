@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="32dp"
+    android:height="32dp"
+    android:viewportWidth="32"
+    android:viewportHeight="32">
+    <!-- Rear monitor bezel (cyan) -->
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M13,4h15a2.5,2.5 0 0,1 2.5,2.5v10.5a2.5,2.5 0 0,1 -2.5,2.5h-15a2.5,2.5 0 0,1 -2.5,-2.5v-10.5a2.5,2.5 0 0,1 2.5,-2.5z" />
+    <!-- Rear monitor screen (dark navy) -->
+    <path
+        android:fillColor="#FF182A4A"
+        android:pathData="M13.5,6h14a1,1 0 0,1 1,1v9.5a1,1 0 0,1 -1,1h-14a1,1 0 0,1 -1,-1v-9.5a1,1 0 0,1 1,-1z" />
+
+    <!-- Front monitor bezel (soft white) -->
+    <path
+        android:fillColor="#FFE9F0FA"
+        android:pathData="M4,10.5h17.5a2.5,2.5 0 0,1 2.5,2.5v10.5a2.5,2.5 0 0,1 -2.5,2.5h-17.5a2.5,2.5 0 0,1 -2.5,-2.5v-10.5a2.5,2.5 0 0,1 2.5,-2.5z" />
+    <!-- Front monitor screen (indigo to sky-blue gradient) -->
+    <path android:pathData="M4.5,12.5h16.5a1,1 0 0,1 1,1v9.5a1,1 0 0,1 -1,1h-16.5a1,1 0 0,1 -1,-1v-9.5a1,1 0 0,1 1,-1z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="22"
+                android:endY="24"
+                android:startX="3.5"
+                android:startY="12.5"
+                android:type="linear">
+                <item android:color="#FF4E5BF6" android:offset="0.0" />
+                <item android:color="#FF56B5F9" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Three status dots (white, emerald, white) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.7,18.25m-1.5,0a1.5,1.5 0 1,0 3,0a1.5,1.5 0 1,0 -3,0" />
+    <path
+        android:fillColor="#FF34D399"
+        android:pathData="M12.75,18.25m-1.5,0a1.5,1.5 0 1,0 3,0a1.5,1.5 0 1,0 -3,0" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16.8,18.25m-1.5,0a1.5,1.5 0 1,0 3,0a1.5,1.5 0 1,0 -3,0" />
+
+    <!-- Stand neck & base -->
+    <path
+        android:fillColor="#FFCFD9EC"
+        android:pathData="M11.2,26h3.1v2h-3.1z" />
+    <path
+        android:fillColor="#FFE2E9F7"
+        android:pathData="M8.5,27.6h8.5a1.1,1.1 0 0,1 1.1,1.1v0a1.1,1.1 0 0,1 -1.1,1.1h-8.5a1.1,1.1 0 0,1 -1.1,-1.1v0a1.1,1.1 0 0,1 1.1,-1.1z" />
+</vector>

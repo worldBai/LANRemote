@@ -1,0 +1,17 @@
+[package]
+name = "lanremote-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lanremote-protocol.workspace = true
+thiserror.workspace = true
+lz4_flex.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.build-dependencies]
+cc.workspace = true

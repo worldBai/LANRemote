@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rear monitor outline -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M46,30h34a4,4 0 0,1 4,4v21a4,4 0 0,1 -4,4h-7v-3h7a1,1 0 0,0 1,-1v-21a1,1 0 0,0 -1,-1h-34a1,1 0 0,0 -1,1v6h-3v-6a4,4 0 0,1 4,-4z" />
+    <!-- Front monitor with three cutout dots -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M28.5,43h36a4.5,4.5 0 0,1 4.5,4.5v21a4.5,4.5 0 0,1 -4.5,4.5h-36a4.5,4.5 0 0,1 -4.5,-4.5v-21a4.5,4.5 0 0,1 4.5,-4.5z M38.5,58m-3.2,0a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0 M46.5,58m-3.2,0a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0 M54.5,58m-3.2,0a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0" />
+    <!-- Stand neck & base -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M43.5,73h6v3h-6z M39.5,76h14a2,2 0 0,1 2,2v0a2,2 0 0,1 -2,2h-14a2,2 0 0,1 -2,-2v0a2,2 0 0,1 2,-2z" />
+</vector>

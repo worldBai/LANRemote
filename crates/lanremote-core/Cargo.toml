@@ -1,0 +1,33 @@
+[package]
+name = "lanremote-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lanremote-protocol.workspace = true
+lanremote-platform.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+mdns-sd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+argon2.workspace = true
+rand.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+directories.workspace = true
+local-ip-address.workspace = true
+walkdir.workspace = true
+hostname.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

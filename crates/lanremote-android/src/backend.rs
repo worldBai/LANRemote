@@ -1,0 +1,741 @@
+use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::{JNIEnv, JavaVM};
+use lanremote_platform::{
+    AudioCapture, AudioPlayer, CapturePipeline, ClipboardContent, ClipboardMonitor, DecodedFrame,
+    DisplayManager, DisplayModeInfo, EncodedPacket, FramePixelData, GamepadReader, GpuAdapterInfo,
+    GpuPreference, InputInjector, PermissionChecker, PermissionStatus, PlatformBackend,
+    PlatformError, PrivacyController, PrivacyStatus, VideoDecoder, VirtualGamepad,
+};
+use lanremote_protocol::{
+    DisplayDescriptor, GamepadState, InputEvent, KeyEvent, MouseButton, VideoCodec,
+};
+use parking_lot::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+struct JniBridgeTarget {
+    vm: JavaVM,
+    bridge_obj: GlobalRef,
+}
+
+static JNI_TARGET: OnceLock<Mutex<Option<JniBridgeTarget>>> = OnceLock::new();
+
+fn jni_slot() -> &'static Mutex<Option<JniBridgeTarget>> {
+    JNI_TARGET.get_or_init(|| Mutex::new(None))
+}
+
+/// Register the Kotlin `NativeBridge` singleton object so Rust worker threads can invoke callbacks.
+pub fn register_jni_bridge(vm: JavaVM, bridge_obj: GlobalRef) {
+    *jni_slot().lock() = Some(JniBridgeTarget { vm, bridge_obj });
+}
+
+/// Execute a closure with an attached `JNIEnv` and a reference to the Kotlin `NativeBridge` object.
+pub fn with_bridge<R, F>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
+{
+    let guard = jni_slot().lock();
+    let target = guard.as_ref()?;
+    let mut env = target.vm.attach_current_thread().ok()?;
+    let obj = target.bridge_obj.as_obj();
+    match f(&mut env, obj) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            tracing::warn!("JNI bridge call failed: {err}");
+            None
+        }
+    }
+}
+
+/// Emit a JSON-encoded event string to Kotlin `NativeBridge.onEventJson(String)`.
+pub fn emit_event_json(json: &str) {
+    let _ = with_bridge(|env, obj| {
+        let jstr = env.new_string(json)?;
+        env.call_method(obj, "onEventJson", "(Ljava/lang/String;)V", &[JValue::Object(&jstr)])?;
+        Ok(())
+    });
+}
+
+#[derive(Clone)]
+struct DisplayState {
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    scale_percent: u32,
+}
+
+struct ActiveHostCaptureSlot {
+    cb: Arc<dyn Fn(EncodedPacket) + Send + Sync + 'static>,
+    codec: VideoCodec,
+}
+
+/// Native Android platform backend bridged to Kotlin `MediaCodec`, `MediaProjection`,
+/// `AudioTrack`, `AudioPlaybackCapture`, `AccessibilityService`, and `ClipboardManager`.
+pub struct AndroidPlatformBackend {
+    display: RwLock<DisplayState>,
+    privacy: RwLock<PrivacyStatus>,
+    accessibility_enabled: AtomicBool,
+    screen_capture_granted: AtomicBool,
+    clipboard_seq: AtomicU64,
+    gamepad: Mutex<[Option<GamepadState>; 4]>,
+    host_capture_cb: Arc<Mutex<Option<ActiveHostCaptureSlot>>>,
+    host_audio_cb: Arc<Mutex<Option<Arc<dyn Fn(&[i16]) + Send + Sync + 'static>>>>,
+    host_enc_codec: Arc<AtomicU32>,
+}
+
+impl Default for AndroidPlatformBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AndroidPlatformBackend {
+    pub fn new() -> Self {
+        Self {
+            display: RwLock::new(DisplayState {
+                width: 1080,
+                height: 2400,
+                refresh_hz: 60,
+                scale_percent: 100,
+            }),
+            privacy: RwLock::new(PrivacyStatus::default()),
+            accessibility_enabled: AtomicBool::new(false),
+            screen_capture_granted: AtomicBool::new(false),
+            clipboard_seq: AtomicU64::new(0),
+            gamepad: Mutex::new([None; 4]),
+            host_capture_cb: Arc::new(Mutex::new(None)),
+            host_audio_cb: Arc::new(Mutex::new(None)),
+            host_enc_codec: Arc::new(AtomicU32::new(VideoCodec::H264AnnexB as u32)),
+        }
+    }
+
+    pub fn update_display_metrics(&self, width: u32, height: u32, refresh_hz: u32, density_dpi: u32) {
+        let mut d = self.display.write();
+        d.width = width.max(320) & !1;
+        d.height = height.max(240) & !1;
+        d.refresh_hz = refresh_hz.clamp(30, 240);
+        // Approximate percentage relative to mdpi (160 dpi).
+        d.scale_percent = ((density_dpi.max(80) * 100) / 160).clamp(50, 500);
+    }
+
+    pub fn set_permission_flags(&self, screen_capture: bool, accessibility: bool) {
+        self.screen_capture_granted.store(screen_capture, Ordering::Relaxed);
+        self.accessibility_enabled.store(accessibility, Ordering::Relaxed);
+    }
+
+    pub fn notify_clipboard_changed(&self) {
+        self.clipboard_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn update_gamepad(&self, state: GamepadState) {
+        if (state.index as usize) < 4 {
+            self.gamepad.lock()[state.index as usize] = Some(state);
+        }
+    }
+
+    pub fn clear_gamepad(&self, index: u8) {
+        if (index as usize) < 4 {
+            self.gamepad.lock()[index as usize] = None;
+        }
+    }
+
+    pub fn push_encoded_video_packet(
+        &self,
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        pts_us: u64,
+        is_keyframe: bool,
+        is_hevc: bool,
+    ) {
+        let cb_opt = self.host_capture_cb.lock().as_ref().map(|s| Arc::clone(&s.cb));
+        if let Some(cb) = cb_opt {
+            cb(EncodedPacket {
+                width,
+                height,
+                pts_us,
+                codec: if is_hevc {
+                    VideoCodec::H265AnnexB
+                } else {
+                    VideoCodec::H264AnnexB
+                },
+                is_keyframe,
+                data,
+            });
+        }
+    }
+
+    pub fn push_captured_audio_pcm(&self, pcm: &[i16]) {
+        let cb_opt = self.host_audio_cb.lock().as_ref().cloned();
+        if let Some(cb) = cb_opt {
+            cb(pcm);
+        }
+    }
+}
+
+impl PermissionChecker for AndroidPlatformBackend {
+    fn status(&self) -> PermissionStatus {
+        PermissionStatus {
+            screen_recording: self.screen_capture_granted.load(Ordering::Relaxed),
+            accessibility: self.accessibility_enabled.load(Ordering::Relaxed),
+        }
+    }
+
+    fn request_screen_recording(&self) -> bool {
+        self.screen_capture_granted.load(Ordering::Relaxed)
+    }
+
+    fn open_screen_recording_settings(&self) {}
+
+    fn open_accessibility_settings(&self) {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(obj, "onOpenAccessibilitySettings", "()V", &[])?;
+            Ok(())
+        });
+    }
+}
+
+impl DisplayManager for AndroidPlatformBackend {
+    fn list_displays(&self) -> Result<Vec<DisplayDescriptor>, PlatformError> {
+        let d = self.display.read();
+        Ok(vec![DisplayDescriptor {
+            id: 0,
+            name: "Android Screen".to_string(),
+            width: d.width,
+            height: d.height,
+            scale_percent: d.scale_percent,
+            refresh_hz: d.refresh_hz,
+            is_primary: true,
+        }])
+    }
+
+    fn list_modes(&self, _display_id: u32) -> Result<Vec<DisplayModeInfo>, PlatformError> {
+        let d = self.display.read();
+        Ok(vec![DisplayModeInfo {
+            width: d.width,
+            height: d.height,
+            refresh_hz: d.refresh_hz,
+        }])
+    }
+
+    fn set_mode(
+        &self,
+        _display_id: u32,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: Option<u32>,
+    ) -> Result<(), PlatformError> {
+        // VirtualDisplay encodes at the requested stream resolution without altering physical panel mode.
+        Ok(())
+    }
+
+    fn restore_mode(&self, _display_id: u32) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn restore_all_modes(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+impl PrivacyController for AndroidPlatformBackend {
+    fn enable(
+        &self,
+        _display_id: u32,
+        block_local_input: bool,
+        _on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
+    ) -> Result<PrivacyStatus, PlatformError> {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(
+                obj,
+                "onSetPrivacyCurtain",
+                "(ZZ)V",
+                &[JValue::Bool(1), JValue::Bool(u8::from(block_local_input))],
+            )?;
+            Ok(())
+        });
+        let st = PrivacyStatus {
+            active: true,
+            brightness_dimmed: true,
+            curtain_active: true,
+            local_input_blocked: block_local_input,
+        };
+        *self.privacy.write() = st;
+        Ok(st)
+    }
+
+    fn disable(&self) -> Result<PrivacyStatus, PlatformError> {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(
+                obj,
+                "onSetPrivacyCurtain",
+                "(ZZ)V",
+                &[JValue::Bool(0), JValue::Bool(0)],
+            )?;
+            Ok(())
+        });
+        let st = PrivacyStatus::default();
+        *self.privacy.write() = st;
+        Ok(st)
+    }
+
+    fn status(&self) -> PrivacyStatus {
+        *self.privacy.read()
+    }
+
+    fn excluded_window_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+impl InputInjector for AndroidPlatformBackend {
+    fn inject(&self, _display_id: u32, event: &InputEvent) -> Result<(), PlatformError> {
+        let (kind, nx, ny, btn, pressed, dx, dy, key_str, vk, mods) = match event {
+            InputEvent::MouseMove { norm_x, norm_y } => (0, *norm_x, *norm_y, -1, false, 0.0, 0.0, "", 0, 0),
+            InputEvent::MouseButton {
+                norm_x,
+                norm_y,
+                button,
+                pressed,
+            } => (
+                1,
+                *norm_x,
+                *norm_y,
+                mouse_btn_code(*button),
+                *pressed,
+                0.0,
+                0.0,
+                "",
+                0,
+                0,
+            ),
+            InputEvent::MouseWheel { dx, dy } => (2, 0.0, 0.0, -1, false, *dx, *dy, "", 0, 0),
+            InputEvent::Key(KeyEvent {
+                logical_key,
+                vk_code,
+                pressed,
+                modifiers,
+            }) => {
+                let m = (u8::from(modifiers.shift) << 0)
+                    | (u8::from(modifiers.ctrl) << 1)
+                    | (u8::from(modifiers.alt) << 2)
+                    | (u8::from(modifiers.meta) << 3);
+                (3, 0.0, 0.0, -1, *pressed, 0.0, 0.0, logical_key.as_str(), *vk_code as i32, m as i32)
+            }
+            InputEvent::MouseMoveRelative { dx, dy } => (4, 0.0, 0.0, -1, false, *dx, *dy, "", 0, 0),
+            InputEvent::MouseButtonRelative { button, pressed } => {
+                (5, 0.0, 0.0, mouse_btn_code(*button), *pressed, 0.0, 0.0, "", 0, 0)
+            }
+        };
+
+        let _ = with_bridge(|env, obj| {
+            let jkey = env.new_string(key_str)?;
+            env.call_method(
+                obj,
+                "onRemoteInput",
+                "(IFFIZFFLjava/lang/String;II)V",
+                &[
+                    JValue::Int(kind),
+                    JValue::Float(nx),
+                    JValue::Float(ny),
+                    JValue::Int(btn),
+                    JValue::Bool(u8::from(pressed)),
+                    JValue::Float(dx),
+                    JValue::Float(dy),
+                    JValue::Object(&jkey),
+                    JValue::Int(vk),
+                    JValue::Int(mods),
+                ],
+            )?;
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn release_all(&self) {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(obj, "onReleaseRemoteInput", "()V", &[])?;
+            Ok(())
+        });
+    }
+}
+
+fn mouse_btn_code(b: MouseButton) -> i32 {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+    }
+}
+
+impl ClipboardMonitor for AndroidPlatformBackend {
+    fn change_count(&self) -> u64 {
+        self.clipboard_seq.load(Ordering::Relaxed)
+    }
+
+    fn read(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        let text = with_bridge(|env, obj| {
+            let res = env.call_method(obj, "onReadClipboard", "()Ljava/lang/String;", &[])?;
+            let jobj = res.l()?;
+            if jobj.is_null() {
+                return Ok(None);
+            }
+            let s: String = env.get_string(&JString::from(jobj))?.into();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        })
+        .flatten();
+        Ok(text.map(ClipboardContent::Text))
+    }
+
+    fn write(&self, content: &ClipboardContent) -> Result<(), PlatformError> {
+        if let ClipboardContent::Text(text) = content {
+            let _ = with_bridge(|env, obj| {
+                let jstr = env.new_string(text)?;
+                env.call_method(
+                    obj,
+                    "onWriteClipboard",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jstr)],
+                )?;
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+}
+
+impl GamepadReader for AndroidPlatformBackend {
+    fn poll(&self, index: u8) -> Option<GamepadState> {
+        if (index as usize) < 4 {
+            self.gamepad.lock()[index as usize]
+        } else {
+            None
+        }
+    }
+}
+
+impl VirtualGamepad for AndroidPlatformBackend {
+    fn check_support(&self) -> Result<(), String> {
+        Err("Android 作为被控端暂不支持虚拟手柄注入".into())
+    }
+
+    fn update(&self, _state: &GamepadState) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("android virtual gamepad".into()))
+    }
+
+    fn release_all(&self) {}
+}
+
+struct AndroidCapturePipeline {
+    slot: Arc<Mutex<Option<ActiveHostCaptureSlot>>>,
+    codec: VideoCodec,
+    codec_atomic: Arc<AtomicU32>,
+    stopped: bool,
+}
+
+impl CapturePipeline for AndroidCapturePipeline {
+    fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn encoder_name(&self) -> &'static str {
+        if self.codec == VideoCodec::H265AnnexB {
+            "MediaCodec H.265"
+        } else {
+            "MediaCodec H.264"
+        }
+    }
+
+    fn reconfigure(
+        &mut self,
+        _display_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        _excluded_window_ids: &[u32],
+    ) -> Result<(), PlatformError> {
+        let is_hevc = self.codec == VideoCodec::H265AnnexB;
+        let _ = with_bridge(|env, obj| {
+            env.call_method(
+                obj,
+                "onReconfigureHostCapture",
+                "(IIIIZ)V",
+                &[
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Int(fps as i32),
+                    JValue::Int(bitrate_kbps as i32),
+                    JValue::Bool(u8::from(is_hevc)),
+                ],
+            )?;
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn request_keyframe(&mut self) {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(obj, "onRequestHostKeyframe", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    fn set_show_cursor(&mut self, _show: bool) {}
+
+    fn set_codec(&mut self, codec: VideoCodec) -> Result<(), PlatformError> {
+        self.codec = codec;
+        self.codec_atomic.store(codec as u32, Ordering::Relaxed);
+        if let Some(slot) = self.slot.lock().as_mut() {
+            slot.codec = codec;
+        }
+        let is_hevc = codec == VideoCodec::H265AnnexB;
+        let _ = with_bridge(|env, obj| {
+            env.call_method(
+                obj,
+                "onSetHostCodec",
+                "(Z)V",
+                &[JValue::Bool(u8::from(is_hevc))],
+            )?;
+            Ok(())
+        });
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            *self.slot.lock() = None;
+            let _ = with_bridge(|env, obj| {
+                env.call_method(obj, "onStopHostCapture", "()V", &[])?;
+                Ok(())
+            });
+        }
+    }
+}
+
+impl Drop for AndroidCapturePipeline {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct AndroidSurfaceDecoder {
+    codec: VideoCodec,
+}
+
+impl VideoDecoder for AndroidSurfaceDecoder {
+    fn decode(
+        &mut self,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        pts_us: u64,
+        data: &[u8],
+    ) -> Result<Option<DecodedFrame>, PlatformError> {
+        self.codec = codec;
+        let is_hevc = codec == VideoCodec::H265AnnexB;
+        with_bridge(|env, obj| {
+            let jbytes = env.byte_array_from_slice(data)?;
+            env.call_method(
+                obj,
+                "onVideoPacket",
+                "([BIIJZ)V",
+                &[
+                    JValue::Object(&jbytes),
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Long(pts_us as i64),
+                    JValue::Bool(u8::from(is_hevc)),
+                ],
+            )?;
+            Ok(())
+        });
+        Ok(Some(DecodedFrame {
+            width,
+            height,
+            pts_us,
+            codec,
+            #[cfg(target_os = "android")]
+            data: FramePixelData::AndroidSurface,
+            #[cfg(not(target_os = "android"))]
+            data: FramePixelData::CpuRgba(Vec::new()),
+        }))
+    }
+
+    fn decoder_name(&self) -> &'static str {
+        if self.codec == VideoCodec::H265AnnexB {
+            "MediaCodec H.265"
+        } else {
+            "MediaCodec H.264"
+        }
+    }
+}
+
+struct AndroidAudioCapture {
+    slot: Arc<Mutex<Option<Arc<dyn Fn(&[i16]) + Send + Sync + 'static>>>>,
+    stopped: bool,
+}
+
+impl AudioCapture for AndroidAudioCapture {
+    fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            *self.slot.lock() = None;
+            let _ = with_bridge(|env, obj| {
+                env.call_method(obj, "onStopHostAudio", "()V", &[])?;
+                Ok(())
+            });
+        }
+    }
+}
+
+impl Drop for AndroidAudioCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct AndroidAudioPlayer;
+
+impl AudioPlayer for AndroidAudioPlayer {
+    fn push_pcm(&self, pcm_i16: &[i16]) {
+        let _ = with_bridge(|env, obj| {
+            let jshorts = env.new_short_array(pcm_i16.len() as i32)?;
+            env.set_short_array_region(&jshorts, 0, pcm_i16)?;
+            env.call_method(obj, "onAudioPcm", "([S)V", &[JValue::Object(&jshorts)])?;
+            Ok(())
+        });
+    }
+
+    fn set_volume(&self, volume: f32) {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(obj, "onAudioVolume", "(F)V", &[JValue::Float(volume)])?;
+            Ok(())
+        });
+    }
+
+    fn set_muted(&self, muted: bool) {
+        let _ = with_bridge(|env, obj| {
+            env.call_method(obj, "onAudioMuted", "(Z)V", &[JValue::Bool(u8::from(muted))])?;
+            Ok(())
+        });
+    }
+}
+
+impl PlatformBackend for AndroidPlatformBackend {
+    fn os_name(&self) -> &'static str {
+        "android"
+    }
+
+    fn permissions(&self) -> &dyn PermissionChecker {
+        self
+    }
+
+    fn displays(&self) -> &dyn DisplayManager {
+        self
+    }
+
+    fn privacy(&self) -> &dyn PrivacyController {
+        self
+    }
+
+    fn input(&self) -> &dyn InputInjector {
+        self
+    }
+
+    fn clipboard(&self) -> &dyn ClipboardMonitor {
+        self
+    }
+
+    fn list_gpus(&self, _pref: GpuPreference) -> Vec<GpuAdapterInfo> {
+        vec![GpuAdapterInfo {
+            name: "Android MediaCodec HW".into(),
+            vendor: "Android".into(),
+            is_integrated: true,
+            render_node: "mediacodec".into(),
+            selected_for_codec: true,
+        }]
+    }
+
+    fn start_capture(
+        &self,
+        _display_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        _excluded_window_ids: Vec<u32>,
+        _gpu_pref: GpuPreference,
+        codec: VideoCodec,
+        on_packet: Box<dyn Fn(EncodedPacket) + Send + Sync + 'static>,
+    ) -> Result<Box<dyn CapturePipeline>, PlatformError> {
+        let is_hevc = codec == VideoCodec::H265AnnexB;
+        *self.host_capture_cb.lock() = Some(ActiveHostCaptureSlot {
+            cb: Arc::from(on_packet),
+            codec,
+        });
+        self.host_enc_codec.store(codec as u32, Ordering::Relaxed);
+        let _ = with_bridge(|env, obj| {
+            env.call_method(
+                obj,
+                "onStartHostCapture",
+                "(IIIIZ)V",
+                &[
+                    JValue::Int(width as i32),
+                    JValue::Int(height as i32),
+                    JValue::Int(fps as i32),
+                    JValue::Int(bitrate_kbps as i32),
+                    JValue::Bool(u8::from(is_hevc)),
+                ],
+            )?;
+            Ok(())
+        });
+        Ok(Box::new(AndroidCapturePipeline {
+            slot: Arc::clone(&self.host_capture_cb),
+            codec,
+            codec_atomic: Arc::clone(&self.host_enc_codec),
+            stopped: false,
+        }))
+    }
+
+    fn create_decoder(
+        &self,
+        codec: VideoCodec,
+        _gpu_pref: GpuPreference,
+    ) -> Result<Box<dyn VideoDecoder>, PlatformError> {
+        Ok(Box::new(AndroidSurfaceDecoder { codec }))
+    }
+
+    fn start_audio_capture(
+        &self,
+        on_pcm: Box<dyn Fn(&[i16]) + Send + Sync + 'static>,
+    ) -> Result<Box<dyn AudioCapture>, PlatformError> {
+        *self.host_audio_cb.lock() = Some(Arc::from(on_pcm));
+        let _ = with_bridge(|env, obj| {
+            env.call_method(obj, "onStartHostAudio", "()V", &[])?;
+            Ok(())
+        });
+        Ok(Box::new(AndroidAudioCapture {
+            slot: Arc::clone(&self.host_audio_cb),
+            stopped: false,
+        }))
+    }
+
+    fn create_audio_player(&self) -> Result<Box<dyn AudioPlayer>, PlatformError> {
+        Ok(Box::new(AndroidAudioPlayer))
+    }
+
+    fn gamepad_reader(&self) -> &dyn GamepadReader {
+        self
+    }
+
+    fn virtual_gamepad(&self) -> &dyn VirtualGamepad {
+        self
+    }
+}

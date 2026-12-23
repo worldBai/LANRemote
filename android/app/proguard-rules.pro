@@ -1,0 +1,1 @@
+-keep class com.lanremote.app.bridge.NativeBridge { *; }

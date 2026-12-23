@@ -1,0 +1,1406 @@
+use crate::i18n::Strings;
+use crate::keymap::egui_key_to_vk;
+use crate::state::{ActiveSessionState, HudMode, LanRemoteApp, ResolutionPreset};
+use crate::theme::Palette;
+use crate::views::clipboard_files;
+use crate::widgets::{self, IconKind};
+use egui::{
+    Align2, Color32, ColorImage, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Shadow,
+    Stroke, TextureOptions, Vec2,
+};
+use lanremote_core::AppLanguage;
+use lanremote_platform::FramePixelData;
+use lanremote_protocol::{InputEvent, KeyEvent, Modifiers, MouseButton, ResolutionMode, VideoCodec};
+use std::time::{Duration, Instant};
+
+pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
+    let p = app.palette();
+    let s = app.tr();
+    let lang = app.language;
+    let mut want_disconnect = false;
+    let mut remote_cursor_changed: Option<bool> = None;
+    let mut codec_changed: Option<VideoCodec> = None;
+    let mut sync_host_res_changed: Option<bool> = None;
+
+    // Toggle FPS relative mouse lock with Ctrl+Alt+G (or Cmd+Option+G on macOS) and auto-unlock on focus loss.
+    let focused = ctx.input(|i| i.focused);
+    let toggle_fps_hotkey = ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: egui::Key::G,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.alt && (modifiers.ctrl || modifiers.command)
+            )
+        })
+    });
+    let toggle_fs_hotkey = ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.alt && (modifiers.ctrl || modifiers.command)
+            )
+        })
+    });
+    let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    if let Some(sess) = app.session.as_mut() {
+        sess.last_overlay_rects.clear();
+        // Keep session flag in sync if user toggles native OS fullscreen (e.g. macOS green traffic light).
+        if let Some(os_fs) = ctx.input(|i| i.viewport().fullscreen) {
+            if os_fs != sess.fullscreen_applied {
+                sess.fullscreen = os_fs;
+                sess.fullscreen_applied = os_fs;
+            }
+        }
+        if toggle_fps_hotkey {
+            sess.fps_mouse_lock = !sess.fps_mouse_lock;
+            if sess.fps_mouse_lock {
+                sess.show_hud_menu = false;
+            }
+        }
+        if toggle_fs_hotkey {
+            sess.fullscreen = !sess.fullscreen;
+        }
+        if sess.fps_mouse_lock && !focused {
+            sess.fps_mouse_lock = false;
+        }
+        if esc_pressed && sess.show_hud_menu {
+            sess.show_hud_menu = false;
+        }
+        if sess.fps_mouse_lock != sess.fps_lock_applied {
+            sess.fps_lock_applied = sess.fps_mouse_lock;
+            if sess.fps_mouse_lock {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+            }
+        }
+    }
+
+    // Handle drag-and-drop file upload anywhere on the remote viewport
+    let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect()
+    });
+    if !dropped.is_empty() {
+        if let Some(sess) = app.session.as_mut() {
+            sess.client.send_files(dropped);
+            sess.show_drawer = true;
+        }
+    }
+
+    // Docked top bar mode (never overlaps remote OS top menu bar)
+    let hud_mode = app
+        .session
+        .as_ref()
+        .map(|s| s.hud_mode)
+        .unwrap_or(HudMode::Floating);
+    if hud_mode == HudMode::Docked {
+        let docked_resp = egui::TopBottomPanel::top("remote_hud_docked")
+            .exact_height(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(14, 0)),
+            )
+            .show(ctx, |ui| {
+                let bottom = ui.max_rect().bottom();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(ui.max_rect().left() - 14.0, bottom),
+                        egui::pos2(ui.max_rect().right() + 14.0, bottom),
+                    ],
+                    Stroke::new(1.0_f32, p.border),
+                );
+                if let Some(sess) = app.session.as_mut() {
+                    render_docked_bar(sess, &p, s, ui, &mut want_disconnect);
+                }
+            });
+        if let Some(sess) = app.session.as_mut() {
+            sess.last_overlay_rects.push(docked_resp.response.rect);
+        }
+    }
+
+    // Right-side drawer for Clipboard & File Transfer
+    let show_drawer = app.session.as_ref().map(|s| s.show_drawer).unwrap_or(false);
+    if show_drawer {
+        let recv_dir = app.config.receive_dir.clone();
+        let drawer_resp = egui::SidePanel::right("clipboard_files_drawer")
+            .exact_width(320.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_sidebar)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                if let Some(sess) = app.session.as_mut() {
+                    clipboard_files::render_drawer(sess, &p, s, lang, &recv_dir, ui);
+                }
+            });
+        if let Some(sess) = app.session.as_mut() {
+            sess.last_overlay_rects.push(drawer_resp.response.rect);
+        }
+    }
+
+    // Main GPU-accelerated remote screen viewport
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(Color32::BLACK))
+        .show(ctx, |ui| {
+            if let Some(sess) = app.session.as_mut() {
+                render_viewport(sess, &p, s, ui, ctx);
+            }
+        });
+
+    // Minimalist Floating Capsule HUD + on-demand More Popover
+    if let Some(sess) = app.session.as_mut() {
+        match sess.hud_mode {
+            HudMode::Floating => {
+                let area_resp = egui::Area::new(egui::Id::new("remote_hud_floating"))
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
+                    .anchor(Align2::CENTER_TOP, [0.0, 10.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.hud_bg)
+                            .stroke(Stroke::new(1.0_f32, p.hud_border))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .shadow(Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                            })
+                            .show(ui, |ui| {
+                                render_minimal_capsule(sess, &p, s, ui, &mut want_disconnect);
+                            });
+                    });
+                sess.last_overlay_rects.push(area_resp.response.rect);
+            }
+            HudMode::Collapsed => {
+                let tel = sess.client.telemetry();
+                let dot_color = rtt_color(&p, tel.rtt_ms);
+                let (fps_i, rtt_i) = clamp_metric_values(tel.fps, tel.rtt_ms);
+                let area_resp = egui::Area::new(egui::Id::new("remote_hud_collapsed"))
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
+                    .anchor(Align2::CENTER_TOP, [0.0, 6.0])
+                    .show(ctx, |ui| {
+                        let resp = egui::Frame::new()
+                            .fill(p.hud_bg)
+                            .stroke(Stroke::new(1.0_f32, p.hud_border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                widgets::row_center_h(ui, 20.0, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let text_col = Color32::from_rgb(226, 232, 240);
+                                    let _ = paint_fixed_metric_pill(
+                                        ui,
+                                        20.0,
+                                        11.0,
+                                        0.0,
+                                        6.0,
+                                        dot_color,
+                                        text_col,
+                                        Color32::from_rgb(160, 174, 192),
+                                        text_col,
+                                        Color32::TRANSPARENT,
+                                        fps_i,
+                                        rtt_i,
+                                        Sense::hover(),
+                                    );
+                                    widgets::draw_icon(
+                                        ui,
+                                        IconKind::Expand,
+                                        12.0,
+                                        Color32::from_rgb(203, 213, 225),
+                                    );
+                                });
+                            })
+                            .response;
+                        if resp
+                            .interact(Sense::click())
+                            .on_hover_text(s.tooltip_expand_hud)
+                            .clicked()
+                        {
+                            sess.hud_mode = HudMode::Floating;
+                        }
+                    });
+                sess.last_overlay_rects.push(area_resp.response.rect);
+            }
+            HudMode::Docked => {}
+        }
+
+        if sess.show_hud_menu && sess.hud_mode != HudMode::Collapsed {
+            let anchor_y = if sess.hud_mode == HudMode::Docked {
+                50.0
+            } else {
+                64.0
+            };
+            render_more_popover(
+                sess,
+                &p,
+                s,
+                lang,
+                ctx,
+                anchor_y,
+                &mut remote_cursor_changed,
+                &mut codec_changed,
+                &mut sync_host_res_changed,
+            );
+        }
+
+        if sess.fps_mouse_lock {
+            egui::Area::new(egui::Id::new("fps_lock_hint"))
+                .order(egui::Order::Tooltip)
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -14.0])
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.hud_bg)
+                        .stroke(Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            widgets::row_center(ui, |ui| {
+                                widgets::draw_icon(ui, IconKind::Crosshair, 13.0, p.accent_hover);
+                                ui.label(
+                                    RichText::new(s.fps_lock_hint)
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                        });
+                });
+        }
+    }
+
+    if let Some(sess) = app.session.as_mut() {
+        if sess.fullscreen != sess.fullscreen_applied {
+            sess.fullscreen_applied = sess.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(sess.fullscreen));
+        }
+    }
+
+    if let Some(enabled) = remote_cursor_changed {
+        app.config.remote_cursor_mode = enabled;
+        app.save_config();
+    }
+    if let Some(codec) = codec_changed {
+        app.config.video_codec = codec;
+        app.save_config();
+    }
+    if let Some(enabled) = sync_host_res_changed {
+        app.config.sync_host_resolution = enabled;
+        app.save_config();
+    }
+
+    if want_disconnect {
+        app.disconnect_session();
+    }
+}
+
+fn clamp_metric_values(fps: f32, rtt_ms: f32) -> (u32, u32) {
+    let fps_i = fps.max(0.0).round().min(999.0) as u32;
+    let rtt_i = rtt_ms.max(0.0).round().min(999.0) as u32;
+    (fps_i, rtt_i)
+}
+
+/// Paint a fixed-width metric readout sized for `"999 FPS · 999 ms"` so the HUD capsule never jitters.
+#[allow(clippy::too_many_arguments)]
+fn paint_fixed_metric_pill(
+    ui: &mut egui::Ui,
+    height: f32,
+    font_size: f32,
+    pad_x: f32,
+    dot_d: f32,
+    dot_color: Color32,
+    fps_color: Color32,
+    sep_color: Color32,
+    rtt_color: Color32,
+    bg_color: Color32,
+    fps_i: u32,
+    rtt_i: u32,
+    sense: Sense,
+) -> egui::Response {
+    let mono = egui::FontId::monospace(font_size);
+    let prop = egui::FontId::proportional(font_size);
+    let fps_slot_w = ui
+        .painter()
+        .layout_no_wrap("999 FPS".to_string(), mono.clone(), fps_color)
+        .size()
+        .x;
+    let sep_gal = ui.painter().layout_no_wrap("·".to_string(), prop, sep_color);
+    let rtt_slot_w = ui
+        .painter()
+        .layout_no_wrap("999 ms".to_string(), mono.clone(), rtt_color)
+        .size()
+        .x;
+    let fps_gal = ui
+        .painter()
+        .layout_no_wrap(format!("{fps_i} FPS"), mono.clone(), fps_color);
+    let rtt_gal = ui
+        .painter()
+        .layout_no_wrap(format!("{rtt_i} ms"), mono, rtt_color);
+
+    let gap = 6.0;
+    let pill_w =
+        (pad_x * 2.0 + dot_d + gap + fps_slot_w + gap + sep_gal.size().x + gap + rtt_slot_w).ceil();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, height), sense);
+    if bg_color.a() > 0 {
+        ui.painter().rect_filled(rect, CornerRadius::same(10), bg_color);
+    }
+
+    let cy = rect.center().y;
+    let mut x = rect.left() + pad_x;
+    ui.painter()
+        .circle_filled(Pos2::new(x + dot_d * 0.5, cy), dot_d * 0.5, dot_color);
+    x += dot_d + gap;
+    // Right-align values inside fixed slots so unit labels ("FPS", "ms") stay anchored.
+    let fps_x = x + (fps_slot_w - fps_gal.size().x).max(0.0);
+    ui.painter()
+        .galley(Pos2::new(fps_x, cy - fps_gal.size().y * 0.5), fps_gal, fps_color);
+    x += fps_slot_w + gap;
+    let sep_w = sep_gal.size().x;
+    ui.painter()
+        .galley(Pos2::new(x, cy - sep_gal.size().y * 0.5), sep_gal, sep_color);
+    x += sep_w + gap;
+    let rtt_x = x + (rtt_slot_w - rtt_gal.size().x).max(0.0);
+    ui.painter()
+        .galley(Pos2::new(rtt_x, cy - rtt_gal.size().y * 0.5), rtt_gal, rtt_color);
+    resp
+}
+
+fn rtt_color(p: &Palette, rtt_ms: f32) -> Color32 {
+    if rtt_ms <= 8.0 {
+        p.green
+    } else if rtt_ms <= 25.0 {
+        p.amber
+    } else {
+        p.red
+    }
+}
+
+fn hud_divider(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+    ui.painter()
+        .line_segment([rect.center_top(), rect.center_bottom()], Stroke::new(1.0_f32, color));
+}
+
+fn render_minimal_capsule(
+    sess: &mut ActiveSessionState,
+    p: &Palette,
+    s: &Strings,
+    ui: &mut egui::Ui,
+    want_disconnect: &mut bool,
+) {
+    let tel = sess.client.telemetry();
+    let hud_text = Color32::from_rgb(241, 245, 249);
+    let hud_muted = Color32::from_rgb(160, 174, 192);
+    let dot = rtt_color(p, tel.rtt_ms);
+
+    let host_label = sess
+        .host_info
+        .as_ref()
+        .map(|h| h.device_name.clone())
+        .unwrap_or_else(|| "Remote".to_string());
+    let (fps_i, rtt_i) = clamp_metric_values(tel.fps, tel.rtt_ms);
+    let hover_detail = if tel.width > 0 {
+        format!("{host_label}\n{}×{} · {fps_i} FPS · {rtt_i} ms", tel.width, tel.height)
+    } else {
+        host_label.to_string()
+    };
+
+    widgets::row_center_h(ui, 28.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+
+        // Fixed-width metric pill sized for "999 FPS · 999 ms" aligned with the 28x28 icon buttons.
+        let metric_resp = paint_fixed_metric_pill(
+            ui,
+            28.0,
+            11.5,
+            10.0,
+            6.5,
+            dot,
+            hud_text,
+            hud_muted,
+            dot,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+            fps_i,
+            rtt_i,
+            Sense::hover(),
+        );
+        metric_resp.on_hover_text(hover_detail);
+
+        ui.add_space(2.0);
+        hud_divider(ui, p.hud_divider);
+        ui.add_space(2.0);
+
+        // Quick action icon buttons (uniform 28x28)
+        let audio_icon = if sess.audio_enabled {
+            IconKind::VolumeOn
+        } else {
+            IconKind::VolumeOff
+        };
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            None,
+            p.hud_hover,
+            audio_icon,
+            if sess.audio_enabled { p.green } else { hud_muted },
+            if sess.audio_enabled {
+                s.tooltip_audio_on
+            } else {
+                s.tooltip_audio_off
+            },
+        )
+        .clicked()
+        {
+            sess.audio_enabled = !sess.audio_enabled;
+            sess.client.set_audio_enabled(sess.audio_enabled);
+        }
+
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            sess.fps_mouse_lock.then_some(p.accent_soft),
+            p.hud_hover,
+            IconKind::Crosshair,
+            if sess.fps_mouse_lock {
+                p.accent_hover
+            } else {
+                hud_text
+            },
+            s.tooltip_fps_lock,
+        )
+        .clicked()
+        {
+            sess.fps_mouse_lock = !sess.fps_mouse_lock;
+            if sess.fps_mouse_lock {
+                sess.show_hud_menu = false;
+            }
+        }
+
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            sess.privacy_active
+                .then_some(Color32::from_rgba_unmultiplied(220, 38, 38, 200)),
+            p.hud_hover,
+            IconKind::EyeOff,
+            if sess.privacy_active {
+                Color32::WHITE
+            } else {
+                hud_text
+            },
+            if sess.privacy_active {
+                s.tooltip_privacy_on
+            } else {
+                s.tooltip_privacy_off
+            },
+        )
+        .clicked()
+        {
+            sess.client
+                .set_privacy_blackout(!sess.privacy_active, sess.block_local_input);
+        }
+
+        let has_badge = !sess.pending_offers.is_empty()
+            || sess.transfers.values().any(|t| !t.finished);
+        let clip_btn = widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            sess.show_drawer.then_some(p.accent_soft),
+            p.hud_hover,
+            IconKind::Clipboard,
+            if sess.show_drawer {
+                p.accent_hover
+            } else {
+                hud_text
+            },
+            s.tooltip_clipboard_drawer,
+        );
+        if has_badge {
+            ui.painter().circle_filled(
+                egui::pos2(clip_btn.rect.right() - 5.0, clip_btn.rect.top() + 5.0),
+                3.2,
+                p.cyan,
+            );
+        }
+        if clip_btn.clicked() {
+            sess.show_drawer = !sess.show_drawer;
+        }
+
+        let fs_icon = if sess.fullscreen {
+            IconKind::FullscreenExit
+        } else {
+            IconKind::Fullscreen
+        };
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            sess.fullscreen.then_some(p.accent_soft),
+            p.hud_hover,
+            fs_icon,
+            if sess.fullscreen {
+                p.accent_hover
+            } else {
+                hud_text
+            },
+            if sess.fullscreen {
+                s.tooltip_fullscreen_exit
+            } else {
+                s.tooltip_fullscreen_enter
+            },
+        )
+        .clicked()
+        {
+            sess.fullscreen = !sess.fullscreen;
+        }
+
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            sess.show_hud_menu.then_some(p.accent_soft),
+            p.hud_hover,
+            IconKind::More,
+            if sess.show_hud_menu {
+                p.accent_hover
+            } else {
+                hud_text
+            },
+            s.tooltip_more_menu,
+        )
+        .clicked()
+        {
+            sess.show_hud_menu = !sess.show_hud_menu;
+        }
+
+        ui.add_space(2.0);
+        hud_divider(ui, p.hud_divider);
+        ui.add_space(2.0);
+
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            14.0,
+            None,
+            p.hud_hover,
+            IconKind::Collapse,
+            hud_muted,
+            s.tooltip_collapse_hud,
+        )
+        .clicked()
+        {
+            sess.show_hud_menu = false;
+            sess.hud_mode = HudMode::Collapsed;
+        }
+
+        if widgets::compact_icon_button(
+            ui,
+            28.0,
+            15.0,
+            Some(Color32::from_rgba_unmultiplied(220, 38, 38, 48)),
+            Color32::from_rgba_unmultiplied(220, 38, 38, 120),
+            IconKind::Disconnect,
+            p.red,
+            s.tooltip_disconnect,
+        )
+        .clicked()
+        {
+            *want_disconnect = true;
+        }
+    });
+}
+
+fn render_docked_bar(
+    sess: &mut ActiveSessionState,
+    p: &Palette,
+    s: &Strings,
+    ui: &mut egui::Ui,
+    want_disconnect: &mut bool,
+) {
+    let tel = sess.client.telemetry();
+    let dot = rtt_color(p, tel.rtt_ms);
+    let host_label = sess
+        .host_info
+        .as_ref()
+        .map(|h| h.device_name.clone())
+        .unwrap_or_else(|| "Remote".to_string());
+
+    widgets::row_center(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+        ui.painter().circle_filled(dr.center(), 3.4, dot);
+        ui.label(RichText::new(host_label).strong().size(13.0).color(p.text_primary));
+        let (fps_i, rtt_i) = clamp_metric_values(tel.fps, tel.rtt_ms);
+        widgets::pill_tag(
+            ui,
+            &format!("{fps_i:>3} FPS · {rtt_i:>3} ms"),
+            dot,
+            p.bg_elevated,
+        );
+        if tel.width > 0 {
+            ui.label(
+                RichText::new(format!("{}×{}", tel.width, tel.height))
+                    .size(11.5)
+                    .monospace()
+                    .color(p.text_muted),
+            );
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if widgets::danger_button(ui, p, s.btn_disconnect).clicked() {
+                *want_disconnect = true;
+            }
+            if widgets::compact_icon_button(
+                ui,
+                28.0,
+                15.0,
+                sess.show_hud_menu.then_some(p.accent_soft),
+                p.bg_hover,
+                IconKind::More,
+                if sess.show_hud_menu {
+                    p.accent_hover
+                } else {
+                    p.text_secondary
+                },
+                s.tooltip_more_menu,
+            )
+            .clicked()
+            {
+                sess.show_hud_menu = !sess.show_hud_menu;
+            }
+            let fs_icon = if sess.fullscreen {
+                IconKind::FullscreenExit
+            } else {
+                IconKind::Fullscreen
+            };
+            if widgets::compact_icon_button(
+                ui,
+                28.0,
+                15.0,
+                sess.fullscreen.then_some(p.accent_soft),
+                p.bg_hover,
+                fs_icon,
+                if sess.fullscreen {
+                    p.accent_hover
+                } else {
+                    p.text_secondary
+                },
+                if sess.fullscreen {
+                    s.tooltip_fullscreen_exit
+                } else {
+                    s.tooltip_fullscreen_enter
+                },
+            )
+            .clicked()
+            {
+                sess.fullscreen = !sess.fullscreen;
+            }
+            let clip_btn = widgets::compact_icon_button(
+                ui,
+                28.0,
+                15.0,
+                sess.show_drawer.then_some(p.accent_soft),
+                p.bg_hover,
+                IconKind::Clipboard,
+                if sess.show_drawer {
+                    p.accent_hover
+                } else {
+                    p.text_secondary
+                },
+                s.tooltip_clipboard_drawer,
+            );
+            if clip_btn.clicked() {
+                sess.show_drawer = !sess.show_drawer;
+            }
+            if widgets::compact_icon_button(
+                ui,
+                28.0,
+                15.0,
+                sess.privacy_active.then_some(p.red_soft),
+                p.bg_hover,
+                IconKind::EyeOff,
+                if sess.privacy_active {
+                    p.red
+                } else {
+                    p.text_secondary
+                },
+                if sess.privacy_active {
+                    s.tooltip_privacy_on
+                } else {
+                    s.tooltip_privacy_off
+                },
+            )
+            .clicked()
+            {
+                sess.client
+                    .set_privacy_blackout(!sess.privacy_active, sess.block_local_input);
+            }
+            if widgets::compact_icon_button(
+                ui,
+                28.0,
+                15.0,
+                sess.fps_mouse_lock.then_some(p.accent_soft),
+                p.bg_hover,
+                IconKind::Crosshair,
+                if sess.fps_mouse_lock {
+                    p.accent_hover
+                } else {
+                    p.text_secondary
+                },
+                s.tooltip_fps_lock,
+            )
+            .clicked()
+            {
+                sess.fps_mouse_lock = !sess.fps_mouse_lock;
+            }
+            let audio_icon = if sess.audio_enabled {
+                IconKind::VolumeOn
+            } else {
+                IconKind::VolumeOff
+            };
+            if widgets::compact_icon_button(
+                ui,
+                28.0,
+                15.0,
+                None,
+                p.bg_hover,
+                audio_icon,
+                if sess.audio_enabled {
+                    p.green
+                } else {
+                    p.text_muted
+                },
+                if sess.audio_enabled {
+                    s.tooltip_audio_on
+                } else {
+                    s.tooltip_audio_off
+                },
+            )
+            .clicked()
+            {
+                sess.audio_enabled = !sess.audio_enabled;
+                sess.client.set_audio_enabled(sess.audio_enabled);
+            }
+        });
+    });
+}
+
+fn apply_current_resolution(sess: &mut ActiveSessionState) {
+    match sess.resolution_preset {
+        ResolutionPreset::Adaptive => {
+            let (w, h) = sess.last_viewport_size;
+            if w >= 320 && h >= 240 {
+                sess.client.set_resolution(ResolutionMode::Adaptive {
+                    width: w,
+                    height: h,
+                    apply_host_mode: sess.apply_host_mode,
+                });
+            }
+        }
+        ResolutionPreset::Native => {
+            sess.client.set_resolution(ResolutionMode::Native);
+        }
+        ResolutionPreset::P720 => {
+            sess.client.set_resolution(ResolutionMode::Custom {
+                width: 1280,
+                height: 720,
+                apply_host_mode: sess.apply_host_mode,
+            });
+        }
+        ResolutionPreset::P1080 => {
+            sess.client.set_resolution(ResolutionMode::Custom {
+                width: 1920,
+                height: 1080,
+                apply_host_mode: sess.apply_host_mode,
+            });
+        }
+        ResolutionPreset::P1440 => {
+            sess.client.set_resolution(ResolutionMode::Custom {
+                width: 2560,
+                height: 1440,
+                apply_host_mode: sess.apply_host_mode,
+            });
+        }
+        ResolutionPreset::P2160 => {
+            sess.client.set_resolution(ResolutionMode::Custom {
+                width: 3840,
+                height: 2160,
+                apply_host_mode: sess.apply_host_mode,
+            });
+        }
+        ResolutionPreset::Custom => {
+            if let (Ok(w), Ok(h)) = (
+                sess.custom_width.trim().parse::<u32>(),
+                sess.custom_height.trim().parse::<u32>(),
+            ) {
+                sess.client.set_resolution(ResolutionMode::Custom {
+                    width: w,
+                    height: h,
+                    apply_host_mode: sess.apply_host_mode,
+                });
+            }
+        }
+    }
+}
+
+fn render_more_popover(
+    sess: &mut ActiveSessionState,
+    p: &Palette,
+    s: &Strings,
+    lang: AppLanguage,
+    ctx: &egui::Context,
+    anchor_y: f32,
+    remote_cursor_changed: &mut Option<bool>,
+    codec_changed: &mut Option<VideoCodec>,
+    sync_host_res_changed: &mut Option<bool>,
+) {
+    let tel = sess.client.telemetry();
+    let host_label = sess
+        .host_info
+        .as_ref()
+        .map(|h| h.device_name.clone())
+        .unwrap_or_else(|| "Remote".to_string());
+
+    egui::Area::new(egui::Id::new("remote_hud_popover"))
+        .order(egui::Order::Tooltip)
+        .fade_in(false)
+        .anchor(Align2::CENTER_TOP, [0.0, anchor_y])
+        .show(ctx, |ui| {
+            widgets::card_frame(p)
+                .shadow(Shadow {
+                    offset: [0, 12],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                })
+                .show(ui, |ui| {
+                ui.set_width(316.0);
+
+                // Popover header
+                widgets::row_center(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            RichText::new(host_label)
+                                .size(14.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        let sub = if tel.width > 0 {
+                            let codec_tag = if sess.video_codec == VideoCodec::H265AnnexB {
+                                "H.265"
+                            } else {
+                                "H.264"
+                            };
+                            format!("{}×{} · {:.0} FPS · {codec_tag}", tel.width, tel.height, tel.fps)
+                        } else {
+                            s.host_running_pill.to_string()
+                        };
+                        ui.label(RichText::new(sub).size(11.0).color(p.text_muted));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::icon_button(
+                            ui,
+                            p,
+                            IconKind::Close,
+                            p.text_muted,
+                            13.0,
+                            s.tooltip_close,
+                        )
+                        .clicked()
+                        {
+                            sess.show_hud_menu = false;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Resolution section
+                ui.label(RichText::new(s.menu_resolution).size(12.0).color(p.text_muted));
+                ui.add_space(6.0);
+                let mut preset = sess.resolution_preset;
+                if widgets::segmented_control(
+                    ui,
+                    p,
+                    &mut preset,
+                    &[
+                        (ResolutionPreset::Adaptive, s.menu_res_adaptive),
+                        (ResolutionPreset::Native, s.menu_res_native),
+                        (ResolutionPreset::P720, "720p"),
+                        (ResolutionPreset::P1080, "1080p"),
+                    ],
+                ) {
+                    sess.resolution_preset = preset;
+                    apply_current_resolution(sess);
+                }
+                ui.add_space(4.0);
+                let mut preset2 = sess.resolution_preset;
+                if widgets::segmented_control(
+                    ui,
+                    p,
+                    &mut preset2,
+                    &[
+                        (ResolutionPreset::P1440, "1440p"),
+                        (ResolutionPreset::P2160, "4K"),
+                        (ResolutionPreset::Custom, s.menu_res_custom),
+                    ],
+                ) {
+                    sess.resolution_preset = preset2;
+                    if preset2 != ResolutionPreset::Custom {
+                        apply_current_resolution(sess);
+                    }
+                }
+
+                if sess.resolution_preset == ResolutionPreset::Custom {
+                    ui.add_space(6.0);
+                    widgets::row_center(ui, |ui| {
+                        ui.add_sized(
+                            [64.0, 28.0],
+                            egui::TextEdit::singleline(&mut sess.custom_width)
+                                .vertical_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        ui.label(RichText::new("×").color(p.text_muted));
+                        ui.add_sized(
+                            [64.0, 28.0],
+                            egui::TextEdit::singleline(&mut sess.custom_height)
+                                .vertical_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        if widgets::primary_button(ui, p, s.btn_apply).clicked() {
+                            apply_current_resolution(sess);
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                widgets::setting_row(ui, p, s.menu_sync_host_mode, None, |ui| {
+                    if widgets::toggle_switch(ui, p, &mut sess.apply_host_mode).changed() {
+                        *sync_host_res_changed = Some(sess.apply_host_mode);
+                        apply_current_resolution(sess);
+                    }
+                });
+
+                // Multi-monitor selector
+                if sess.displays.len() > 1 {
+                    ui.add_space(8.0);
+                    widgets::setting_row(ui, p, s.menu_display, None, |ui| {
+                        egui::ComboBox::from_id_salt("popover_disp_selector")
+                            .width(120.0)
+                            .selected_text(s.display_label(lang, sess.active_display_id))
+                            .show_ui(ui, |ui| {
+                                for d in sess.displays.clone() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut sess.active_display_id,
+                                            d.id,
+                                            format!("{} ({}×{})", d.name, d.width, d.height),
+                                        )
+                                        .clicked()
+                                    {
+                                        sess.client.select_display(d.id);
+                                    }
+                                }
+                            });
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Audio volume slider (slider left, percentage right)
+                widgets::setting_row(ui, p, s.menu_audio_vol, None, |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", sess.audio_volume * 100.0))
+                            .size(11.5)
+                            .monospace()
+                            .color(p.text_muted),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut sess.audio_volume, 0.0..=1.5)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        sess.client.set_audio_volume(sess.audio_volume);
+                    }
+                });
+
+                ui.add_space(8.0);
+                widgets::setting_row(ui, p, s.menu_codec, None, |ui| {
+                    let mut codec = sess.video_codec;
+                    if widgets::segmented_control(
+                        ui,
+                        p,
+                        &mut codec,
+                        &[
+                            (VideoCodec::H264AnnexB, "H.264"),
+                            (VideoCodec::H265AnnexB, "H.265"),
+                        ],
+                    ) {
+                        sess.video_codec = codec;
+                        sess.client.set_video_codec(codec);
+                        *codec_changed = Some(codec);
+                    }
+                });
+
+                ui.add_space(8.0);
+                widgets::setting_row(ui, p, s.menu_remote_cursor, None, |ui| {
+                    if widgets::toggle_switch(ui, p, &mut sess.remote_cursor_mode).changed() {
+                        sess.client.set_show_remote_cursor(sess.remote_cursor_mode);
+                        *remote_cursor_changed = Some(sess.remote_cursor_mode);
+                    }
+                });
+
+                ui.add_space(8.0);
+                widgets::setting_row(ui, p, s.menu_block_local_input, None, |ui| {
+                    widgets::toggle_switch(ui, p, &mut sess.block_local_input);
+                });
+
+                ui.add_space(8.0);
+                let (gp_text, gp_color, gp_bg) = if !sess.gamepad_host_supported {
+                    (s.gp_unsupported, p.amber, p.amber_soft)
+                } else if tel.gamepad_connected {
+                    (s.gp_connected, p.green, p.green_soft)
+                } else {
+                    (s.gp_ready, p.text_muted, p.bg_elevated)
+                };
+                widgets::row_center_h(ui, 24.0, |ui| {
+                    widgets::icon_label(
+                        ui,
+                        IconKind::Gamepad,
+                        15.0,
+                        gp_color,
+                        s.menu_gamepad,
+                        13.5,
+                        p.text_primary,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        widgets::status_pill(ui, gp_color, gp_bg, gp_text);
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                widgets::setting_row(ui, p, s.menu_hud_mode, None, |ui| {
+                    let mut mode = sess.hud_mode;
+                    if widgets::segmented_control(
+                        ui,
+                        p,
+                        &mut mode,
+                        &[
+                            (HudMode::Floating, s.hud_floating),
+                            (HudMode::Docked, s.hud_docked),
+                            (HudMode::Collapsed, s.hud_collapsed),
+                        ],
+                    ) {
+                        sess.hud_mode = mode;
+                        if mode == HudMode::Collapsed {
+                            sess.show_hud_menu = false;
+                        }
+                    }
+                });
+            });
+        });
+}
+
+fn render_viewport(
+    sess: &mut ActiveSessionState,
+    p: &Palette,
+    s: &Strings,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+) {
+    let latest_seq = sess.client.latest_frame_seq();
+    if latest_seq > sess.last_uploaded_seq {
+        if let Some(frame) = sess.client.take_latest_frame() {
+            match frame.data {
+                FramePixelData::CpuRgba(rgba) => {
+                    let color_img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &rgba,
+                    );
+                    match sess.texture.as_mut() {
+                        Some(tex) => tex.set(color_img, TextureOptions::LINEAR),
+                        None => {
+                            sess.texture = Some(ctx.load_texture(
+                                "remote_screen",
+                                color_img,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        sess.latest_nv12 = None;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                FramePixelData::MacosNv12(surface) => {
+                    sess.latest_nv12 = Some((surface, frame.width, frame.height));
+                }
+            }
+            sess.last_uploaded_seq = latest_seq;
+        }
+    }
+
+    let avail = ui.available_size();
+    let ppp = ctx.pixels_per_point();
+    let vp_w = ((avail.x * ppp).round() as u32) & !1;
+    let vp_h = ((avail.y * ppp).round() as u32) & !1;
+    if vp_w >= 320 && vp_h >= 240 && (vp_w, vp_h) != sess.last_viewport_size {
+        sess.last_viewport_size = (vp_w, vp_h);
+        if sess.resolution_preset == ResolutionPreset::Adaptive {
+            sess.pending_adaptive_size = Some((vp_w, vp_h));
+            sess.last_resize_sent = Instant::now();
+        }
+    }
+    if let Some((pw, ph)) = sess.pending_adaptive_size {
+        let debounce = if sess.apply_host_mode {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_millis(250)
+        };
+        if sess.last_resize_sent.elapsed() >= debounce {
+            sess.pending_adaptive_size = None;
+            sess.client.set_resolution(ResolutionMode::Adaptive {
+                width: pw,
+                height: ph,
+                apply_host_mode: sess.apply_host_mode,
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let frame_size: Option<Vec2> = sess
+        .latest_nv12
+        .as_ref()
+        .map(|(_, w, h)| Vec2::new(*w as f32, *h as f32))
+        .or_else(|| sess.texture.as_ref().map(|t| t.size_vec2()));
+    #[cfg(not(target_os = "macos"))]
+    let frame_size: Option<Vec2> = sess.texture.as_ref().map(|t| t.size_vec2());
+
+    let Some(tex_size) = frame_size else {
+        ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                widgets::draw_icon(ui, IconKind::Monitor, 32.0, p.text_muted);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(s.waiting_first_frame)
+                        .size(14.5)
+                        .color(p.text_muted),
+                );
+            });
+        });
+        return;
+    };
+
+    let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
+    let draw_size = tex_size * scale;
+    let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+    let image_rect = Rect::from_center_size(rect.center(), draw_size);
+    sess.last_image_rect = Some(image_rect);
+
+    #[cfg(target_os = "macos")]
+    if let Some((surf, w, h)) = sess.latest_nv12.as_ref() {
+        ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(
+            image_rect,
+            crate::nv12_renderer::Nv12PaintCallback {
+                surface: surf.clone(),
+                width: *w,
+                height: *h,
+            },
+        ));
+    } else if let Some(tex) = sess.texture.as_ref() {
+        ui.painter().image(
+            tex.id(),
+            image_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if let Some(tex) = sess.texture.as_ref() {
+        ui.painter().image(
+            tex.id(),
+            image_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    // Do not leak input to host while the More popover is open and hovered.
+    if sess.fps_mouse_lock {
+        let sens = sess.fps_sensitivity;
+        let already_sent_rel = sess.rel_sent_this_frame;
+        ctx.input(|i| {
+            if !already_sent_rel {
+                let mut rel = Vec2::ZERO;
+                for ev in &i.events {
+                    if let egui::Event::MouseMoved(delta) = ev {
+                        rel += *delta;
+                    }
+                }
+                if rel == Vec2::ZERO {
+                    rel = i.pointer.delta();
+                }
+                if rel != Vec2::ZERO {
+                    sess.client.send_input(InputEvent::MouseMoveRelative {
+                        dx: rel.x * sens * ppp,
+                        dy: rel.y * sens * ppp,
+                    });
+                }
+            }
+            for (egui_btn, wire_btn) in [
+                (egui::PointerButton::Primary, MouseButton::Left),
+                (egui::PointerButton::Secondary, MouseButton::Right),
+                (egui::PointerButton::Middle, MouseButton::Middle),
+            ] {
+                if i.pointer.button_pressed(egui_btn) {
+                    sess.client.send_input(InputEvent::MouseButtonRelative {
+                        button: wire_btn,
+                        pressed: true,
+                    });
+                }
+                if i.pointer.button_released(egui_btn) {
+                    sess.client.send_input(InputEvent::MouseButtonRelative {
+                        button: wire_btn,
+                        pressed: false,
+                    });
+                }
+            }
+            let scroll = i.raw_scroll_delta;
+            if scroll != Vec2::ZERO {
+                sess.client.send_input(InputEvent::MouseWheel {
+                    dx: scroll.x,
+                    dy: scroll.y,
+                });
+            }
+        });
+    } else if !sess.show_hud_menu {
+        let pointer_pos = response
+            .hover_pos()
+            .or_else(|| {
+                response
+                    .dragged()
+                    .then(|| ctx.input(|i| i.pointer.latest_pos()))
+                    .flatten()
+            });
+        if let Some(pos) = pointer_pos {
+            if sess.remote_cursor_mode && (image_rect.contains(pos) || response.dragged()) {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            }
+            let norm_x = ((pos.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0);
+            let norm_y = ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0);
+
+            let moved = sess
+                .last_mouse_norm
+                .map(|(lx, ly)| (norm_x - lx).abs() > 1e-4 || (norm_y - ly).abs() > 1e-4)
+                .unwrap_or(true);
+            if moved {
+                sess.last_mouse_norm = Some((norm_x, norm_y));
+                sess.client
+                    .send_input(InputEvent::MouseMove { norm_x, norm_y });
+            }
+
+            for (egui_btn, wire_btn) in [
+                (egui::PointerButton::Primary, MouseButton::Left),
+                (egui::PointerButton::Secondary, MouseButton::Right),
+                (egui::PointerButton::Middle, MouseButton::Middle),
+            ] {
+                if ctx.input(|i| i.pointer.button_pressed(egui_btn)) {
+                    sess.client.send_input(InputEvent::MouseButton {
+                        norm_x,
+                        norm_y,
+                        button: wire_btn,
+                        pressed: true,
+                    });
+                }
+                if ctx.input(|i| i.pointer.button_released(egui_btn)) {
+                    sess.client.send_input(InputEvent::MouseButton {
+                        norm_x,
+                        norm_y,
+                        button: wire_btn,
+                        pressed: false,
+                    });
+                }
+            }
+
+            let scroll = ctx.input(|i| i.raw_scroll_delta);
+            if scroll != Vec2::ZERO {
+                sess.client.send_input(InputEvent::MouseWheel {
+                    dx: scroll.x,
+                    dy: scroll.y,
+                });
+            }
+        }
+    }
+    sess.rel_sent_this_frame = false;
+
+    ctx.input(|i| {
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } = ev
+            {
+                if matches!(*key, egui::Key::G | egui::Key::F)
+                    && modifiers.alt
+                    && (modifiers.ctrl || modifiers.command)
+                {
+                    continue;
+                }
+                let vk = egui_key_to_vk(*key);
+                sess.client.send_input(InputEvent::Key(KeyEvent {
+                    logical_key: format!("{key:?}"),
+                    vk_code: vk,
+                    pressed: *pressed,
+                    modifiers: Modifiers {
+                        shift: modifiers.shift,
+                        ctrl: modifiers.ctrl,
+                        alt: modifiers.alt,
+                        meta: modifiers.command,
+                    },
+                }));
+            }
+        }
+    });
+}
