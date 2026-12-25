@@ -152,20 +152,6 @@ fun HomeScreen(
     state.connectDialog?.let { dlg ->
         ConnectDialog(dlg, s, vm)
     }
-
-    state.approvalDialog?.let { req ->
-        AlertDialog(
-            onDismissRequest = { vm.respondApproval(false) },
-            title = { Text(s.approveTitle) },
-            text = { Text("${req.clientName} (${req.clientIp})") },
-            confirmButton = {
-                Button(onClick = { vm.respondApproval(true) }) { Text(s.allow) }
-            },
-            dismissButton = {
-                TextButton(onClick = { vm.respondApproval(false) }) { Text(s.reject) }
-            },
-        )
-    }
 }
 
 @Composable

@@ -3,7 +3,9 @@ package com.lanremote.app.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lanremote.app.bridge.NativeBridge
+import com.lanremote.app.host.ScreenCaptureService
 import com.lanremote.app.ui.i18n.UiLang
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,10 +79,13 @@ data class SessionState(
     val syncHostResolution: Boolean = true,
     val isHevc: Boolean = false,
     val trackpadMode: Boolean = true,
-    val resolutionPreset: String = "adaptive",
+    val resolutionPreset: String = "host",
+    val customWidth: String = "1920",
+    val customHeight: String = "1080",
     val telemetry: TelemetryState = TelemetryState(),
     val pendingFileOffer: FileOfferState? = null,
     val lastTransferNotice: String? = null,
+    val inputPaused: Boolean = false,
 )
 
 data class HostState(
@@ -118,8 +123,13 @@ data class AppUiState(
     val session: SessionState? = null,
     val host: HostState = HostState(),
     val settings: SettingsState = SettingsState(),
+    val controllerWidth: Int = 1920,
+    val controllerHeight: Int = 1080,
     val toastMessage: String? = null,
 )
+
+private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
 
 class AppViewModel : ViewModel() {
     private val _state = MutableStateFlow(AppUiState())
@@ -131,6 +141,7 @@ class AppViewModel : ViewModel() {
     fun onNativeReady(accessibilityEnabled: Boolean) {
         if (initialized) {
             _state.update { it.copy(host = it.host.copy(accessibilityEnabled = accessibilityEnabled)) }
+            hydrateHostStatus()
             return
         }
         initialized = true
@@ -138,6 +149,7 @@ class AppViewModel : ViewModel() {
         NativeBridge.nativeStartDiscovery()
         loadConfig()
         _state.update { it.copy(host = it.host.copy(accessibilityEnabled = accessibilityEnabled)) }
+        hydrateHostStatus()
         refreshDiscovered()
 
         viewModelScope.launch {
@@ -154,7 +166,7 @@ class AppViewModel : ViewModel() {
                             decodeMs = o.optDouble("decode_ms", 0.0).toFloat(),
                             width = o.optInt("width", 0),
                             height = o.optInt("height", 0),
-                            codecName = o.optString("codec_name", ""),
+                            codecName = o.optNonNullString("codec_name", ""),
                         )
                         _state.update { s ->
                             s.session?.let { sess -> s.copy(session = sess.copy(telemetry = tel)) } ?: s
@@ -165,10 +177,41 @@ class AppViewModel : ViewModel() {
         }
     }
 
+    private fun hydrateHostStatus() {
+        runCatching {
+            val o = JSONObject(NativeBridge.nativeGetHostStatusJson())
+            val running = o.optBoolean("running", false)
+            val pin = o.optNonNullString("pin", _state.value.host.pin)
+            if (running) {
+                val ipsArr = o.optJSONArray("ips") ?: JSONArray()
+                val ips = buildList {
+                    for (i in 0 until ipsArr.length()) add(ipsArr.getString(i))
+                }
+                val client = o.optNonNullString("connected_client").takeIf { it.isNotEmpty() }
+                _state.update {
+                    it.copy(
+                        host = it.host.copy(
+                            running = true,
+                            port = o.optInt("port", 29480),
+                            ips = ips,
+                            fingerprint = o.optNonNullString("fingerprint"),
+                            pin = pin,
+                            connectedClient = client,
+                        ),
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(host = it.host.copy(running = false, connectedClient = null, pin = pin))
+                }
+            }
+        }
+    }
+
     fun updateAccessibilityStatus(enabled: Boolean) {
         _state.update { it.copy(host = it.host.copy(accessibilityEnabled = enabled)) }
         NativeBridge.nativeSetPermissions(
-            screenCapture = _state.value.host.running,
+            screenCapture = ScreenCaptureService.instance != null,
             accessibility = enabled,
         )
     }
@@ -181,20 +224,21 @@ class AppViewModel : ViewModel() {
             val savedList = buildList {
                 for (i in 0 until savedArr.length()) {
                     val p = savedArr.getJSONObject(i)
+                    val endpoint = p.optNonNullString("endpoint", "")
                     add(
                         SavedPeerItem(
-                            name = p.optString("name", p.optString("endpoint")),
-                            endpoint = p.optString("endpoint", ""),
-                            os = p.optString("os", "unknown"),
-                            fingerprint = p.optString("fingerprint", ""),
+                            name = p.optNonNullString("name", endpoint),
+                            endpoint = endpoint,
+                            os = p.optNonNullString("os", "unknown"),
+                            fingerprint = p.optNonNullString("fingerprint", ""),
                             hasSavedPassword = p.has("saved_password_enc") && !p.isNull("saved_password_enc"),
                         ),
                     )
                 }
             }
-            val codecStr = o.optString("video_codec", "H264AnnexB")
+            val codecStr = o.optNonNullString("video_codec", "H264AnnexB")
             val settings = SettingsState(
-                language = UiLang.fromWire(o.optString("language", "ZhHans")),
+                language = UiLang.fromWire(o.optNonNullString("language", "ZhHans")),
                 fps = o.optInt("default_fps", 60),
                 bitrateKbps = o.optInt("default_bitrate_kbps", 12_000),
                 isHevc = codecStr == "H265AnnexB",
@@ -211,17 +255,22 @@ class AppViewModel : ViewModel() {
     private fun saveSettings(transform: (SettingsState) -> SettingsState) {
         val next = transform(_state.value.settings)
         _state.update { it.copy(settings = next) }
-        runCatching {
-            val o = JSONObject(NativeBridge.nativeGetConfigJson())
-            o.put("language", next.language.wireValue)
-            o.put("default_fps", next.fps)
-            o.put("default_bitrate_kbps", next.bitrateKbps)
-            o.put("video_codec", if (next.isHevc) "H265AnnexB" else "H264AnnexB")
-            o.put("enable_audio", next.enableAudio)
-            o.put("sync_host_resolution", next.syncHostResolution)
-            o.put("remote_cursor_mode", next.remoteCursorMode)
-            o.put("dark_mode", next.darkMode)
-            NativeBridge.nativeSaveConfigJson(o.toString())
+        val baseJson = rawConfigJson
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val o = JSONObject(baseJson.ifBlank { NativeBridge.nativeGetConfigJson() })
+                o.put("language", next.language.wireValue)
+                o.put("default_fps", next.fps)
+                o.put("default_bitrate_kbps", next.bitrateKbps)
+                o.put("video_codec", if (next.isHevc) "H265AnnexB" else "H264AnnexB")
+                o.put("enable_audio", next.enableAudio)
+                o.put("sync_host_resolution", next.syncHostResolution)
+                o.put("remote_cursor_mode", next.remoteCursorMode)
+                o.put("dark_mode", next.darkMode)
+                val serialized = o.toString()
+                rawConfigJson = serialized
+                NativeBridge.nativeSaveConfigJson(serialized)
+            }
         }
     }
 
@@ -259,19 +308,29 @@ class AppViewModel : ViewModel() {
         saveSettings { it.copy(syncHostResolution = sync) }
         _state.update { s -> s.session?.let { s.copy(session = it.copy(syncHostResolution = sync)) } ?: s }
         _state.value.session?.let { sess ->
-            applyResolutionPreset(sess.resolutionPreset, sess.telemetry.width, sess.telemetry.height)
+            if (sess.resolutionPreset == "custom") {
+                applyCustomResolution()
+            } else {
+                applyResolutionPreset(sess.resolutionPreset)
+            }
         }
     }
 
     fun setUnattendedPassword(pwd: String) {
-        if (NativeBridge.nativeSetUnattendedPassword(pwd)) {
-            _state.update { it.copy(settings = it.settings.copy(hasUnattendedPassword = true)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (NativeBridge.nativeSetUnattendedPassword(pwd)) {
+                rawConfigJson = NativeBridge.nativeGetConfigJson()
+                _state.update { it.copy(settings = it.settings.copy(hasUnattendedPassword = true)) }
+            }
         }
     }
 
     fun clearUnattendedPassword() {
-        if (NativeBridge.nativeClearUnattendedPassword()) {
-            _state.update { it.copy(settings = it.settings.copy(hasUnattendedPassword = false)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (NativeBridge.nativeClearUnattendedPassword()) {
+                rawConfigJson = NativeBridge.nativeGetConfigJson()
+                _state.update { it.copy(settings = it.settings.copy(hasUnattendedPassword = false)) }
+            }
         }
     }
 
@@ -310,8 +369,10 @@ class AppViewModel : ViewModel() {
     }
 
     fun removeSavedPeer(endpoint: String) {
-        NativeBridge.nativeRemoveSavedPeer(endpoint)
-        loadConfig()
+        viewModelScope.launch(Dispatchers.IO) {
+            NativeBridge.nativeRemoveSavedPeer(endpoint)
+            loadConfig()
+        }
     }
 
     fun updateConnectDialog(transform: (ConnectDialogState) -> ConnectDialogState) {
@@ -335,9 +396,16 @@ class AppViewModel : ViewModel() {
         )
     }
 
+    fun setSessionInputPaused(paused: Boolean) {
+        _state.update { s ->
+            s.session?.let { s.copy(session = it.copy(inputPaused = paused)) } ?: s
+        }
+    }
+
     fun disconnectSession() {
         NativeBridge.nativeDisconnect()
         NativeBridge.videoDecoder.release()
+        NativeBridge.audioPlayer.release()
         _state.update { it.copy(session = null, screen = AppScreen.HOME) }
     }
 
@@ -353,17 +421,61 @@ class AppViewModel : ViewModel() {
         NativeBridge.nativeSetPrivacy(next, true)
     }
 
-    fun applyResolutionPreset(preset: String, vpW: Int = 1920, vpH: Int = 1080) {
+    fun updateControllerDisplaySize(width: Int, height: Int) {
+        if (width >= 320 && height >= 240) {
+            _state.update { it.copy(controllerWidth = width, controllerHeight = height) }
+        }
+    }
+
+    fun updateCustomResolution(width: String, height: String) {
+        val w = width.filter { it.isDigit() }.take(4)
+        val h = height.filter { it.isDigit() }.take(4)
+        _state.update { s ->
+            s.session?.let { s.copy(session = it.copy(customWidth = w, customHeight = h)) } ?: s
+        }
+    }
+
+    // Clamp resolution proportionally into the encoder-safe 3840x2160 ceiling with even dimensions.
+    private fun clampAspectPreservingResolution(width: Int, height: Int): Pair<Int, Int> {
+        var w = width.coerceAtLeast(1).toDouble()
+        var h = height.coerceAtLeast(1).toDouble()
+        if (w > 3840.0 || h > 2160.0) {
+            val scale = minOf(3840.0 / w, 2160.0 / h)
+            w = kotlin.math.round(w * scale)
+            h = kotlin.math.round(h * scale)
+        }
+        val cw = (w.toInt().coerceIn(320, 3840)) and 1.inv()
+        val ch = (h.toInt().coerceIn(240, 2160)) and 1.inv()
+        return cw.coerceAtLeast(320) to ch.coerceAtLeast(240)
+    }
+
+    fun applyResolutionPreset(preset: String) {
         val sync = _state.value.session?.syncHostResolution ?: _state.value.settings.syncHostResolution
         _state.update { s -> s.session?.let { s.copy(session = it.copy(resolutionPreset = preset)) } ?: s }
         when (preset) {
-            "adaptive" -> NativeBridge.nativeSetResolution("adaptive", vpW.coerceAtLeast(320), vpH.coerceAtLeast(240), sync)
-            "native" -> NativeBridge.nativeSetResolution("native", 0, 0, false)
+            "host" -> NativeBridge.nativeSetResolution("native", 0, 0, false)
+            "client" -> {
+                val (w, h) = clampAspectPreservingResolution(
+                    _state.value.controllerWidth,
+                    _state.value.controllerHeight,
+                )
+                NativeBridge.nativeSetResolution("custom", w, h, sync)
+            }
             "720p" -> NativeBridge.nativeSetResolution("custom", 1280, 720, sync)
             "1080p" -> NativeBridge.nativeSetResolution("custom", 1920, 1080, sync)
             "1440p" -> NativeBridge.nativeSetResolution("custom", 2560, 1440, sync)
             "4k" -> NativeBridge.nativeSetResolution("custom", 3840, 2160, sync)
+            "custom" -> Unit
         }
+    }
+
+    fun applyCustomResolution() {
+        val sess = _state.value.session ?: return
+        val w = sess.customWidth.toIntOrNull() ?: return
+        val h = sess.customHeight.toIntOrNull() ?: return
+        if (w <= 0 || h <= 0) return
+        val (cw, ch) = clampAspectPreservingResolution(w, h)
+        NativeBridge.nativeSetResolution("custom", cw, ch, sess.syncHostResolution)
     }
 
     fun acceptFileOffer(transferId: String) {
@@ -405,13 +517,13 @@ class AppViewModel : ViewModel() {
                     val d = arr.getJSONObject(i)
                     add(
                         DiscoveredItem(
-                            id = d.optString("id"),
-                            name = d.optString("name", "Unknown"),
-                            os = d.optString("os", "unknown"),
-                            endpoint = d.optString("endpoint"),
-                            fingerprint = d.optString("fingerprint"),
-                            resolution = d.optString("resolution"),
-                            authModes = d.optString("auth_modes"),
+                            id = d.optNonNullString("id"),
+                            name = d.optNonNullString("name", "Unknown"),
+                            os = d.optNonNullString("os", "unknown"),
+                            endpoint = d.optNonNullString("endpoint"),
+                            fingerprint = d.optNonNullString("fingerprint"),
+                            resolution = d.optNonNullString("resolution"),
+                            authModes = d.optNonNullString("auth_modes"),
                         ),
                     )
                 }
@@ -445,7 +557,7 @@ class AppViewModel : ViewModel() {
                     loadConfig()
                 }
                 "connect_error" -> {
-                    val msg = o.optString("message", "连接失败")
+                    val msg = o.optNonNullString("message", "连接失败")
                     updateConnectDialog { it.copy(connecting = false, error = msg) }
                 }
                 "session_ready" -> {
@@ -453,8 +565,8 @@ class AppViewModel : ViewModel() {
                         val base = s.session ?: SessionState()
                         s.copy(
                             session = base.copy(
-                                hostName = o.optString("host_name", "Remote"),
-                                hostOs = o.optString("host_os", ""),
+                                hostName = o.optNonNullString("host_name", "Remote"),
+                                hostOs = o.optNonNullString("host_os", ""),
                                 width = o.optInt("width", 0),
                                 height = o.optInt("height", 0),
                                 privacyActive = o.optBoolean("privacy_active", false),
@@ -483,7 +595,7 @@ class AppViewModel : ViewModel() {
                 }
                 "file_offer" -> {
                     val offer = FileOfferState(
-                        transferId = o.optString("transfer_id"),
+                        transferId = o.optNonNullString("transfer_id"),
                         count = o.optInt("count"),
                         totalBytes = o.optLong("total_bytes"),
                     )
@@ -493,22 +605,23 @@ class AppViewModel : ViewModel() {
                 }
                 "transfer_progress" -> {
                     if (o.optBoolean("finished", false)) {
-                        val err = if (o.isNull("error")) null else o.optString("error")
-                        val file = o.optString("current_file")
+                        val err = if (o.isNull("error")) null else o.optNonNullString("error")
+                        val file = o.optNonNullString("current_file")
                         val msg = if (err != null) "传输失败: $err" else "传输完成: $file"
                         _state.update { it.copy(toastMessage = msg) }
                     }
                 }
                 "notice" -> {
-                    _state.update { it.copy(toastMessage = o.optString("message")) }
+                    _state.update { it.copy(toastMessage = o.optNonNullString("message")) }
                 }
                 "disconnected" -> {
                     NativeBridge.videoDecoder.release()
+                    NativeBridge.audioPlayer.release()
                     _state.update {
                         it.copy(
                             session = null,
                             screen = AppScreen.HOME,
-                            toastMessage = o.optString("reason", "连接已断开"),
+                            toastMessage = o.optNonNullString("reason", "连接已断开"),
                         )
                     }
                 }
@@ -523,8 +636,8 @@ class AppViewModel : ViewModel() {
                                 running = true,
                                 port = o.optInt("port", 29480),
                                 ips = ips,
-                                fingerprint = o.optString("fingerprint"),
-                                pin = o.optString("pin"),
+                                fingerprint = o.optNonNullString("fingerprint"),
+                                pin = o.optNonNullString("pin"),
                                 error = null,
                             ),
                         )
@@ -542,28 +655,33 @@ class AppViewModel : ViewModel() {
                     _state.update {
                         it.copy(
                             approvalDialog = ApprovalDialogState(
-                                id = o.optString("id"),
-                                clientName = o.optString("client_name"),
-                                clientIp = o.optString("client_ip"),
+                                id = o.optNonNullString("id"),
+                                clientName = o.optNonNullString("client_name"),
+                                clientIp = o.optNonNullString("client_ip"),
                             ),
                         )
                     }
                 }
                 "host_client_connected" -> {
                     _state.update {
-                        it.copy(host = it.host.copy(connectedClient = o.optString("name")))
+                        it.copy(host = it.host.copy(connectedClient = o.optNonNullString("name")))
                     }
                 }
                 "host_client_disconnected" -> {
                     _state.update { it.copy(host = it.host.copy(connectedClient = null)) }
                 }
                 "host_error" -> {
-                    val msg = o.optString("message")
+                    val msg = o.optNonNullString("message")
                     _state.update {
                         it.copy(host = it.host.copy(error = msg), toastMessage = msg)
                     }
                 }
             }
         }
+    }
+
+    override fun onCleared() {
+        NativeBridge.eventListener = null
+        super.onCleared()
     }
 }

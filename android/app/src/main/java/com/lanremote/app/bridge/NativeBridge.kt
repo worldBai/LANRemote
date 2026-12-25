@@ -13,6 +13,7 @@ import com.lanremote.app.util.ClipboardBridge
  * Singleton JNI gateway between Kotlin Android services/UI and Rust `liblanremote_android.so`.
  */
 object NativeBridge {
+    @Volatile
     private var loaded = false
 
     @Volatile
@@ -38,6 +39,7 @@ object NativeBridge {
         fun stopAudio()
     }
 
+    @Synchronized
     fun ensureInitialized(context: Context): Boolean {
         if (!loaded) {
             System.loadLibrary("lanremote_android")
@@ -134,8 +136,10 @@ object NativeBridge {
         )
     }
 
-    fun onSetPrivacyCurtain(enabled: Boolean, blockLocalInput: Boolean) {
-        RemoteControlAccessibilityService.instance?.setPrivacyCurtain(enabled, blockLocalInput)
+    fun onSetPrivacyCurtain(enabled: Boolean, blockLocalInput: Boolean): Boolean {
+        val svc = RemoteControlAccessibilityService.instance ?: return false
+        svc.setPrivacyCurtain(enabled, blockLocalInput)
+        return true
     }
 
     fun onReleaseRemoteInput() {
@@ -177,6 +181,8 @@ object NativeBridge {
 
     external fun nativeStartHost(): Boolean
     external fun nativeStopHost()
+    external fun nativeGetHostStatusJson(): String
+    external fun nativeDisconnectHostClient()
     external fun nativeRefreshPin(): String
     external fun nativeRespondApproval(id: String, approve: Boolean)
 

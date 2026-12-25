@@ -22,6 +22,9 @@ class HardwareVideoDecoder {
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
     private var cachedVps: ByteArray? = null
+    private var cachedParamsIsHevc: Boolean = false
+    private var cachedParamsWidth: Int = 0
+    private var cachedParamsHeight: Int = 0
     private var pendingKeyframe: ByteArray? = null
     private var pendingWidth: Int = 0
     private var pendingHeight: Int = 0
@@ -43,6 +46,18 @@ class HardwareVideoDecoder {
                     val pts = pendingPtsUs
                     val hevc = pendingIsHevc
                     pendingKeyframe = null
+                    val paramsMismatch = cachedParamsIsHevc != hevc ||
+                        (w > 0 && cachedParamsWidth > 0 && w != cachedParamsWidth) ||
+                        (h > 0 && cachedParamsHeight > 0 && h != cachedParamsHeight)
+                    if (paramsMismatch) {
+                        cachedVps = null
+                        cachedSps = null
+                        cachedPps = null
+                    }
+                    extractParameterSets(kf, hevc)
+                    cachedParamsIsHevc = hevc
+                    if (w > 0) cachedParamsWidth = w
+                    if (h > 0) cachedParamsHeight = h
                     submitAnnexBLocked(kf, w, h, pts, hevc)
                 } else if (currentWidth > 0 && currentHeight > 0 &&
                     cachedSps != null && cachedPps != null && (!currentIsHevc || cachedVps != null)
@@ -60,6 +75,9 @@ class HardwareVideoDecoder {
             cachedSps = null
             cachedPps = null
             cachedVps = null
+            cachedParamsIsHevc = false
+            cachedParamsWidth = 0
+            cachedParamsHeight = 0
             pendingKeyframe = null
             pendingWidth = 0
             pendingHeight = 0
@@ -72,7 +90,18 @@ class HardwareVideoDecoder {
     fun submitAnnexB(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean) {
         if (data.isEmpty()) return
         lock.withLock {
+            val streamChanged = cachedParamsIsHevc != isHevc ||
+                (width > 0 && cachedParamsWidth > 0 && width != cachedParamsWidth) ||
+                (height > 0 && cachedParamsHeight > 0 && height != cachedParamsHeight)
+            if (streamChanged) {
+                cachedVps = null
+                cachedSps = null
+                cachedPps = null
+            }
             extractParameterSets(data, isHevc)
+            cachedParamsIsHevc = isHevc
+            if (width > 0) cachedParamsWidth = width
+            if (height > 0) cachedParamsHeight = height
             val targetSurface = surface
             if (targetSurface == null || !targetSurface.isValid) {
                 if (containsKeyframe(data, isHevc)) {

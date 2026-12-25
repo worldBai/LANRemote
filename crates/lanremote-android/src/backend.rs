@@ -18,15 +18,15 @@ struct JniBridgeTarget {
     bridge_obj: GlobalRef,
 }
 
-static JNI_TARGET: OnceLock<Mutex<Option<JniBridgeTarget>>> = OnceLock::new();
+static JNI_TARGET: OnceLock<Mutex<Option<Arc<JniBridgeTarget>>>> = OnceLock::new();
 
-fn jni_slot() -> &'static Mutex<Option<JniBridgeTarget>> {
+fn jni_slot() -> &'static Mutex<Option<Arc<JniBridgeTarget>>> {
     JNI_TARGET.get_or_init(|| Mutex::new(None))
 }
 
 /// Register the Kotlin `NativeBridge` singleton object so Rust worker threads can invoke callbacks.
 pub fn register_jni_bridge(vm: JavaVM, bridge_obj: GlobalRef) {
-    *jni_slot().lock() = Some(JniBridgeTarget { vm, bridge_obj });
+    *jni_slot().lock() = Some(Arc::new(JniBridgeTarget { vm, bridge_obj }));
 }
 
 /// Execute a closure with an attached `JNIEnv` and a reference to the Kotlin `NativeBridge` object.
@@ -34,11 +34,10 @@ pub fn with_bridge<R, F>(f: F) -> Option<R>
 where
     F: FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
 {
-    let guard = jni_slot().lock();
-    let target = guard.as_ref()?;
-    let mut env = target.vm.attach_current_thread().ok()?;
+    let target = jni_slot().lock().clone()?;
+    let mut env = target.vm.attach_current_thread_as_daemon().ok()?;
     let obj = target.bridge_obj.as_obj();
-    match f(&mut env, obj) {
+    match env.with_local_frame(16, |env| f(env, obj)) {
         Ok(val) => Some(val),
         Err(err) => {
             if env.exception_check().unwrap_or(false) {
@@ -248,15 +247,26 @@ impl PrivacyController for AndroidPlatformBackend {
         block_local_input: bool,
         _on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
     ) -> Result<PrivacyStatus, PlatformError> {
-        let _ = with_bridge(|env, obj| {
+        if !self.accessibility_enabled.load(Ordering::Relaxed) {
+            return Err(PlatformError::PermissionDenied(
+                "accessibility service disabled".into(),
+            ));
+        }
+        let ok = with_bridge(|env, obj| {
             env.call_method(
                 obj,
                 "onSetPrivacyCurtain",
-                "(ZZ)V",
+                "(ZZ)Z",
                 &[JValue::Bool(1), JValue::Bool(u8::from(block_local_input))],
-            )?;
-            Ok(())
-        });
+            )?
+            .z()
+        })
+        .unwrap_or(false);
+        if !ok {
+            return Err(PlatformError::PermissionDenied(
+                "failed to show privacy curtain overlay".into(),
+            ));
+        }
         let st = PrivacyStatus {
             active: true,
             brightness_dimmed: true,
@@ -272,7 +282,7 @@ impl PrivacyController for AndroidPlatformBackend {
             env.call_method(
                 obj,
                 "onSetPrivacyCurtain",
-                "(ZZ)V",
+                "(ZZ)Z",
                 &[JValue::Bool(0), JValue::Bool(0)],
             )?;
             Ok(())

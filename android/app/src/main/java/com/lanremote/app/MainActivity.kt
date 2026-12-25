@@ -18,10 +18,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.lanremote.app.bridge.NativeBridge
 import com.lanremote.app.host.RemoteControlAccessibilityService
 import com.lanremote.app.host.ScreenCaptureService
@@ -30,10 +35,14 @@ import com.lanremote.app.ui.AppViewModel
 import com.lanremote.app.ui.HomeScreen
 import com.lanremote.app.ui.SessionScreen
 import com.lanremote.app.ui.SettingsScreen
+import com.lanremote.app.ui.i18n.stringsFor
 import com.lanremote.app.ui.theme.LANRemoteTheme
 import com.lanremote.app.util.GamepadInputMapper
 import com.lanremote.app.util.MulticastLockHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.io.File
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
@@ -79,6 +88,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
 
+            LaunchedEffect(state.session == null) {
+                if (state.session == null) {
+                    gamepadMapper.reset()
+                }
+            }
+
             LaunchedEffect(state.toastMessage) {
                 state.toastMessage?.let { msg ->
                     Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
@@ -92,7 +107,13 @@ class MainActivity : ComponentActivity() {
                         state = state,
                         vm = vm,
                         onRequestStartHost = { requestStartHost() },
-                        onRequestStopHost = { ScreenCaptureService.stop(this) },
+                        onRequestStopHost = {
+                            if (ScreenCaptureService.instance != null) {
+                                ScreenCaptureService.stop(this)
+                            } else {
+                                NativeBridge.nativeStopHost()
+                            }
+                        },
                         onOpenAccessibilitySettings = { openAccessibilitySettings() },
                     )
                     AppScreen.SESSION -> SessionScreen(
@@ -101,6 +122,21 @@ class MainActivity : ComponentActivity() {
                         onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
                     )
                     AppScreen.SETTINGS -> SettingsScreen(state = state, vm = vm)
+                }
+
+                val s = stringsFor(state.settings.language)
+                state.approvalDialog?.let { req ->
+                    AlertDialog(
+                        onDismissRequest = { vm.respondApproval(false) },
+                        title = { Text(s.approveTitle) },
+                        text = { Text("${req.clientName} (${req.clientIp})") },
+                        confirmButton = {
+                            Button(onClick = { vm.respondApproval(true) }) { Text(s.allow) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { vm.respondApproval(false) }) { Text(s.reject) }
+                        },
+                    )
                 }
             }
         }
@@ -113,6 +149,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        NativeBridge.openAccessibilitySettingsHandler = null
         multicastLock.release()
         super.onDestroy()
     }
@@ -125,7 +162,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (vm.state.value.session != null) {
+        val sess = vm.state.value.session
+        if (sess != null && !sess.inputPaused) {
             if (gamepadMapper.handleKeyEvent(event)) {
                 return true
             }
@@ -136,9 +174,10 @@ class MainActivity : ComponentActivity() {
                         (if (event.isCtrlPressed) 2 else 0) or
                         (if (event.isAltPressed) 4 else 0) or
                         (if (event.isMetaPressed) 8 else 0)
+                    val vk = mapAndroidKeyToVk(event)
                     NativeBridge.nativeSendKey(
                         logical,
-                        event.unicodeChar.takeIf { it > 0 } ?: 0,
+                        vk,
                         event.action == KeyEvent.ACTION_DOWN,
                         mods,
                     )
@@ -149,28 +188,95 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun mapAndroidKeyToLogical(ev: KeyEvent): String? {
-        return when (ev.keyCode) {
-            KeyEvent.KEYCODE_ENTER -> "Enter"
-            KeyEvent.KEYCODE_DEL -> "Backspace"
-            KeyEvent.KEYCODE_TAB -> "Tab"
-            KeyEvent.KEYCODE_SPACE -> "Space"
-            KeyEvent.KEYCODE_ESCAPE -> "Escape"
-            KeyEvent.KEYCODE_DPAD_UP -> "ArrowUp"
-            KeyEvent.KEYCODE_DPAD_DOWN -> "ArrowDown"
-            KeyEvent.KEYCODE_DPAD_LEFT -> "ArrowLeft"
-            KeyEvent.KEYCODE_DPAD_RIGHT -> "ArrowRight"
-            else -> {
-                val ch = ev.unicodeChar
-                if (ch in 32..126) ch.toChar().toString() else null
-            }
-        }
+    private fun mapAndroidKeyToVk(ev: KeyEvent): Int = when (ev.keyCode) {
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (ev.keyCode - KeyEvent.KEYCODE_A)
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (ev.keyCode - KeyEvent.KEYCODE_0)
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (ev.keyCode - KeyEvent.KEYCODE_F1)
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
+        KeyEvent.KEYCODE_DEL -> 0x08
+        KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
+        KeyEvent.KEYCODE_INSERT -> 0x2D
+        KeyEvent.KEYCODE_TAB -> 0x09
+        KeyEvent.KEYCODE_SPACE -> 0x20
+        KeyEvent.KEYCODE_ESCAPE -> 0x1B
+        KeyEvent.KEYCODE_MOVE_HOME -> 0x24
+        KeyEvent.KEYCODE_MOVE_END -> 0x23
+        KeyEvent.KEYCODE_PAGE_UP -> 0x21
+        KeyEvent.KEYCODE_PAGE_DOWN -> 0x22
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+        KeyEvent.KEYCODE_DPAD_UP -> 0x26
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+        KeyEvent.KEYCODE_MINUS -> 0xBD
+        KeyEvent.KEYCODE_EQUALS -> 0xBB
+        KeyEvent.KEYCODE_LEFT_BRACKET -> 0xDB
+        KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD
+        KeyEvent.KEYCODE_BACKSLASH -> 0xDC
+        KeyEvent.KEYCODE_SEMICOLON -> 0xBA
+        KeyEvent.KEYCODE_APOSTROPHE -> 0xDE
+        KeyEvent.KEYCODE_COMMA -> 0xBC
+        KeyEvent.KEYCODE_PERIOD -> 0xBE
+        KeyEvent.KEYCODE_SLASH -> 0xBF
+        KeyEvent.KEYCODE_GRAVE -> 0xC0
+        KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1
+        KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2
+        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3
+        KeyEvent.KEYCODE_ALT_LEFT -> 0xA4
+        KeyEvent.KEYCODE_ALT_RIGHT -> 0xA5
+        KeyEvent.KEYCODE_META_LEFT -> 0x5B
+        KeyEvent.KEYCODE_META_RIGHT -> 0x5C
+        KeyEvent.KEYCODE_CAPS_LOCK -> 0x14
+        else -> 0
+    }
+
+    private fun mapAndroidKeyToLogical(ev: KeyEvent): String? = when (ev.keyCode) {
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> ('A' + (ev.keyCode - KeyEvent.KEYCODE_A)).toString()
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> "Num${ev.keyCode - KeyEvent.KEYCODE_0}"
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> "F${ev.keyCode - KeyEvent.KEYCODE_F1 + 1}"
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "Enter"
+        KeyEvent.KEYCODE_DEL -> "Backspace"
+        KeyEvent.KEYCODE_FORWARD_DEL -> "Delete"
+        KeyEvent.KEYCODE_INSERT -> "Insert"
+        KeyEvent.KEYCODE_TAB -> "Tab"
+        KeyEvent.KEYCODE_SPACE -> "Space"
+        KeyEvent.KEYCODE_ESCAPE -> "Escape"
+        KeyEvent.KEYCODE_MOVE_HOME -> "Home"
+        KeyEvent.KEYCODE_MOVE_END -> "End"
+        KeyEvent.KEYCODE_PAGE_UP -> "PageUp"
+        KeyEvent.KEYCODE_PAGE_DOWN -> "PageDown"
+        KeyEvent.KEYCODE_DPAD_UP -> "ArrowUp"
+        KeyEvent.KEYCODE_DPAD_DOWN -> "ArrowDown"
+        KeyEvent.KEYCODE_DPAD_LEFT -> "ArrowLeft"
+        KeyEvent.KEYCODE_DPAD_RIGHT -> "ArrowRight"
+        KeyEvent.KEYCODE_MINUS -> "Minus"
+        KeyEvent.KEYCODE_EQUALS -> "Equals"
+        KeyEvent.KEYCODE_LEFT_BRACKET -> "OpenBracket"
+        KeyEvent.KEYCODE_RIGHT_BRACKET -> "CloseBracket"
+        KeyEvent.KEYCODE_BACKSLASH -> "Backslash"
+        KeyEvent.KEYCODE_SEMICOLON -> "Semicolon"
+        KeyEvent.KEYCODE_APOSTROPHE -> "Quote"
+        KeyEvent.KEYCODE_COMMA -> "Comma"
+        KeyEvent.KEYCODE_PERIOD -> "Period"
+        KeyEvent.KEYCODE_SLASH -> "Slash"
+        KeyEvent.KEYCODE_GRAVE -> "Backtick"
+        KeyEvent.KEYCODE_SHIFT_LEFT -> "ShiftLeft"
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> "ShiftRight"
+        KeyEvent.KEYCODE_CTRL_LEFT -> "ControlLeft"
+        KeyEvent.KEYCODE_CTRL_RIGHT -> "ControlRight"
+        KeyEvent.KEYCODE_ALT_LEFT -> "AltLeft"
+        KeyEvent.KEYCODE_ALT_RIGHT -> "AltRight"
+        KeyEvent.KEYCODE_META_LEFT -> "MetaLeft"
+        KeyEvent.KEYCODE_META_RIGHT -> "MetaRight"
+        KeyEvent.KEYCODE_CAPS_LOCK -> "CapsLock"
+        else -> null
     }
 
     private fun pushDisplayMetrics() {
         val bounds = windowManager.currentWindowMetrics.bounds
         val hz = (display?.refreshRate ?: 60f).toInt().coerceIn(30, 240)
         val dpi = resources.configuration.densityDpi.coerceAtLeast(160)
+        vm.updateControllerDisplaySize(bounds.width(), bounds.height())
         NativeBridge.nativeUpdateDisplayMetrics(bounds.width(), bounds.height(), hz, dpi)
     }
 
@@ -204,14 +310,37 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sendPickedUris(uris: List<Uri>) {
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             val paths = mutableListOf<String>()
-            val stagingDir = File(cacheDir, "outgoing").apply { mkdirs() }
-            for (uri in uris) {
-                val name = queryDisplayName(uri) ?: "file_${System.currentTimeMillis()}"
-                val outFile = File(stagingDir, name)
+            val baseDir = File(cacheDir, "outgoing").apply { mkdirs() }
+            val cutoffMs = System.currentTimeMillis() - 60L * 60L * 1000L
+            baseDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.lastModified() < cutoffMs) {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+            val batchDir = File(baseDir, UUID.randomUUID().toString()).apply { mkdirs() }
+            val batchPrefix = runCatching { batchDir.canonicalPath + File.separator }.getOrNull()
+                ?: return@launch
+            uris.forEachIndexed { index, uri ->
+                val rawName = queryDisplayName(uri)
+                    ?.replace('/', '_')
+                    ?.replace('\\', '_')
+                    ?.filter { it.code >= 0x20 && it.code != 0x7F }
+                    ?.trim()
+                val safeName = if (rawName.isNullOrBlank() || rawName == "." || rawName == "..") {
+                    "file_${System.currentTimeMillis()}_$index"
+                } else {
+                    rawName
+                }
                 runCatching {
-                    contentResolver.openInputStream(uri)?.use { input ->
+                    val slotDir = File(batchDir, index.toString()).apply { mkdirs() }
+                    val outFile = File(slotDir, safeName)
+                    if (!outFile.canonicalPath.startsWith(batchPrefix)) {
+                        return@runCatching
+                    }
+                    val stream = contentResolver.openInputStream(uri) ?: return@runCatching
+                    stream.use { input ->
                         outFile.outputStream().use { output -> input.copyTo(output) }
                     }
                     paths.add(outFile.absolutePath)
@@ -220,7 +349,7 @@ class MainActivity : ComponentActivity() {
             if (paths.isNotEmpty()) {
                 NativeBridge.nativeSendFiles(paths.toTypedArray())
             }
-        }.start()
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String? {

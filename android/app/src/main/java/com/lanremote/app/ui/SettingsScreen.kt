@@ -35,6 +35,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,6 +56,9 @@ fun SettingsScreen(
     val st = state.settings
     val s = stringsFor(st.language)
     var pwdInput by remember { mutableStateOf("") }
+    var draftBitrateMbps by remember(st.bitrateKbps) {
+        mutableFloatStateOf((st.bitrateKbps / 1000f).coerceIn(4f, 60f))
+    }
 
     BackHandler { vm.navigateTo(AppScreen.HOME) }
 
@@ -111,10 +115,11 @@ fun SettingsScreen(
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                    Text("${s.bitrateLabel}: ${st.bitrateKbps / 1000} Mbps", style = MaterialTheme.typography.titleSmall)
+                    Text("${s.bitrateLabel}: ${draftBitrateMbps.toInt()} Mbps", style = MaterialTheme.typography.titleSmall)
                     Slider(
-                        value = (st.bitrateKbps / 1000f).coerceIn(4f, 60f),
-                        onValueChange = { vm.setBitrate(it.toInt() * 1000) },
+                        value = draftBitrateMbps,
+                        onValueChange = { draftBitrateMbps = it },
+                        onValueChangeFinished = { vm.setBitrate(draftBitrateMbps.toInt() * 1000) },
                         valueRange = 4f..60f,
                     )
                     Spacer(Modifier.height(10.dp))

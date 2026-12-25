@@ -47,6 +47,7 @@ class ScreenCaptureService : Service() {
     private var inputSurface: Surface? = null
     private var encodeThread: Thread? = null
     private val encoding = AtomicBoolean(false)
+    private val stopping = AtomicBoolean(false)
 
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
@@ -69,10 +70,29 @@ class ScreenCaptureService : Service() {
 
         override fun onCapturedContentResize(width: Int, height: Int) {
             Log.i(TAG, "Captured content resized: ${width}x${height}")
-            if (width >= 320 && height >= 240) {
-                startOrReconfigure(width, height, currentFps, currentBitrateKbps, currentIsHevc)
+            if (!encoding.get() || stopping.get() || width < 320 || height < 240) {
+                return
             }
+            val (cw, ch) = clampAspectPreserving(width, height)
+            Thread({
+                if (encoding.get() && !stopping.get()) {
+                    startOrReconfigure(cw, ch, currentFps, currentBitrateKbps, currentIsHevc)
+                }
+            }, "lanremote-resize").start()
         }
+    }
+
+    private fun clampAspectPreserving(width: Int, height: Int): Pair<Int, Int> {
+        var w = width.coerceAtLeast(1).toDouble()
+        var h = height.coerceAtLeast(1).toDouble()
+        if (w > 3840.0 || h > 2160.0) {
+            val scale = minOf(3840.0 / w, 2160.0 / h)
+            w = kotlin.math.round(w * scale)
+            h = kotlin.math.round(h * scale)
+        }
+        val cw = (w.toInt().coerceIn(320, 3840)) and 1.inv()
+        val ch = (h.toInt().coerceIn(240, 2160)) and 1.inv()
+        return cw.coerceAtLeast(320) to ch.coerceAtLeast(240)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -112,7 +132,12 @@ class ScreenCaptureService : Service() {
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         val data = intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-        if (data != null && resultCode != 0 && mediaProjection == null) {
+        if (mediaProjection == null) {
+            if (data == null || resultCode == 0) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = try {
                 mgr.getMediaProjection(resultCode, data)
@@ -127,6 +152,7 @@ class ScreenCaptureService : Service() {
             }
             proj.registerCallback(projectionCallback, mainHandler)
             mediaProjection = proj
+            stopping.set(false)
 
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val bounds = wm.currentWindowMetrics.bounds
@@ -148,7 +174,18 @@ class ScreenCaptureService : Service() {
                 screenCapture = true,
                 accessibility = RemoteControlAccessibilityService.isRunning(),
             )
-            NativeBridge.nativeStartHost()
+            Thread({
+                if (stopping.get()) return@Thread
+                val ok = NativeBridge.nativeStartHost()
+                if (!ok || stopping.get()) {
+                    NativeBridge.nativeStopHost()
+                    mainHandler.post {
+                        stopAll()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
+            }, "lanremote-host-start").start()
         }
         return START_NOT_STICKY
     }
@@ -165,8 +202,7 @@ class ScreenCaptureService : Service() {
         val proj = mediaProjection ?: return
         stopEncoderOnly()
 
-        val w = width.coerceIn(320, 3840) and 1.inv()
-        val h = height.coerceIn(240, 2160) and 1.inv()
+        val (w, h) = clampAspectPreserving(width, height)
         val f = fps.coerceIn(15, 120)
         val br = bitrateKbps.coerceIn(500, 60_000)
         currentWidth = w
@@ -187,40 +223,43 @@ class ScreenCaptureService : Service() {
             setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
 
-        val mc = try {
-            MediaCodec.createEncoderByType(mime).also {
+        var mc: MediaCodec? = null
+        var surf: Surface? = null
+        try {
+            mc = MediaCodec.createEncoderByType(mime).also {
                 it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
+            surf = mc.createInputSurface()
+            mc.start()
+            val vd = virtualDisplay
+            if (vd == null) {
+                virtualDisplay = proj.createVirtualDisplay(
+                    "LANRemote-Host",
+                    w,
+                    h,
+                    currentDensityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surf,
+                    null,
+                    mainHandler,
+                )
+            } else {
+                vd.resize(w, h, currentDensityDpi)
+                vd.surface = surf
             }
         } catch (e: Exception) {
             Log.e(TAG, "Encoder open failed ($mime ${w}x${h}): ${e.message}")
+            runCatching { mc?.stop() }
+            runCatching { mc?.release() }
+            runCatching { surf?.release() }
             if (isHevc) {
                 startOrReconfigure(w, h, f, br, false)
             }
             return
         }
 
-        val surf = mc.createInputSurface()
-        mc.start()
         encoder = mc
         inputSurface = surf
-
-        val vd = virtualDisplay
-        if (vd == null) {
-            virtualDisplay = proj.createVirtualDisplay(
-                "LANRemote-Host",
-                w,
-                h,
-                currentDensityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surf,
-                null,
-                mainHandler,
-            )
-        } else {
-            vd.resize(w, h, currentDensityDpi)
-            vd.surface = surf
-        }
-
         encoding.set(true)
         encodeThread = Thread({ drainEncoderLoop(mc, w, h, isHevc) }, "lanremote-enc").apply {
             priority = Thread.MAX_PRIORITY
@@ -229,6 +268,7 @@ class ScreenCaptureService : Service() {
         Log.i(TAG, "Started host encoder ${mc.name} ($mime ${w}x${h}@${f}fps ${br}kbps)")
     }
 
+    @Synchronized
     fun requestKeyframe() {
         try {
             val params = Bundle().apply {
@@ -239,6 +279,7 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    @Synchronized
     fun setCodec(isHevc: Boolean) {
         if (currentIsHevc != isHevc) {
             startOrReconfigure(currentWidth, currentHeight, currentFps, currentBitrateKbps, isHevc)
@@ -255,7 +296,11 @@ class ScreenCaptureService : Service() {
                 break
             }
             if (outIdx < 0) continue
-            val buf = mc.getOutputBuffer(outIdx)
+            val buf = try {
+                mc.getOutputBuffer(outIdx)
+            } catch (_: Exception) {
+                break
+            }
             if (buf != null && info.size > 0) {
                 val packet = ByteArray(info.size)
                 buf.position(info.offset)
@@ -350,6 +395,12 @@ class ScreenCaptureService : Service() {
             return
         }
 
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            Log.w(TAG, "AudioRecord failed to initialize")
+            runCatching { rec.release() }
+            return
+        }
+
         audioRecord = rec
         capturingAudio.set(true)
         rec.startRecording()
@@ -358,6 +409,10 @@ class ScreenCaptureService : Service() {
             val chunk = ShortArray(480)
             while (capturingAudio.get()) {
                 val read = rec.read(chunk, 0, chunk.size)
+                if (read < 0) {
+                    Log.w(TAG, "AudioRecord read error: $read")
+                    break
+                }
                 if (read > 0) {
                     val payload = if (read == chunk.size) chunk else chunk.copyOf(read)
                     NativeBridge.nativeOnCapturedAudioPcm(payload)
@@ -369,19 +424,13 @@ class ScreenCaptureService : Service() {
     @Synchronized
     fun stopAudioCapture() {
         capturingAudio.set(false)
-        audioThread?.join(200)
-        audioThread = null
-        audioRecord?.let {
-            try {
-                it.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                it.release()
-            } catch (_: Exception) {
-            }
-        }
+        // Stop before join so a blocking AudioRecord.read() returns immediately.
+        val rec = audioRecord
         audioRecord = null
+        rec?.let { runCatching { it.stop() } }
+        audioThread?.join(500)
+        audioThread = null
+        rec?.let { runCatching { it.release() } }
     }
 
     @Synchronized
@@ -415,6 +464,7 @@ class ScreenCaptureService : Service() {
 
     @Synchronized
     private fun stopAll() {
+        stopping.set(true)
         stopCaptureOnly()
         virtualDisplay?.release()
         virtualDisplay = null
@@ -436,7 +486,11 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        val hadHost = mediaProjection != null
         stopAll()
+        if (hadHost) {
+            NativeBridge.nativeStopHost()
+        }
         if (instance === this) {
             instance = null
         }
@@ -505,10 +559,7 @@ class ScreenCaptureService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, ScreenCaptureService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, ScreenCaptureService::class.java))
         }
     }
 }

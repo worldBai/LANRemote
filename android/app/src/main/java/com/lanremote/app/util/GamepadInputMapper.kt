@@ -27,7 +27,7 @@ class GamepadInputMapper {
     fun isGamepadKey(event: KeyEvent): Boolean {
         val src = event.source
         return (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-            (src and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD ||
+            (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
             KeyEvent.isGamepadButton(event.keyCode)
     }
 
@@ -88,6 +88,16 @@ class GamepadInputMapper {
     private fun axisToI16(v: Float): Int {
         val dz = if (abs(v) < 0.08f) 0f else v.coerceIn(-1f, 1f)
         return (dz * 32767f).toInt()
+    }
+
+    fun reset() {
+        buttons = 0
+        lt = 0
+        rt = 0
+        lx = 0
+        ly = 0
+        rx = 0
+        ry = 0
     }
 
     private fun push() {

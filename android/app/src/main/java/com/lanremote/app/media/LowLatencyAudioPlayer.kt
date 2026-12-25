@@ -26,7 +26,7 @@ class LowLatencyAudioPlayer {
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(1920 * 2)
         val built = try {
-            AudioTrack.Builder()
+            val t = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_GAME)
@@ -44,10 +44,14 @@ class LowLatencyAudioPlayer {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
-                .also {
-                    it.setVolume(if (muted) 0f else volume.coerceIn(0f, 1.0f))
-                    it.play()
-                }
+            try {
+                t.setVolume(if (muted) 0f else volume.coerceIn(0f, 1.0f))
+                t.play()
+                t
+            } catch (_: Exception) {
+                runCatching { t.release() }
+                null
+            }
         } catch (_: Exception) {
             null
         }
@@ -55,23 +59,29 @@ class LowLatencyAudioPlayer {
         return built
     }
 
+    @Synchronized
     fun pushPcm(pcm: ShortArray) {
         if (muted || pcm.isEmpty()) return
         val t = ensureTrack() ?: return
         try {
-            t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+            val written = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+            if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                release()
+            }
         } catch (_: Exception) {
         }
     }
 
+    @Synchronized
     fun setVolume(v: Float) {
         volume = v.coerceIn(0f, 1.5f)
-        track?.setVolume(if (muted) 0f else volume.coerceIn(0f, 1.0f))
+        runCatching { track?.setVolume(if (muted) 0f else volume.coerceIn(0f, 1.0f)) }
     }
 
+    @Synchronized
     fun setMuted(m: Boolean) {
         muted = m
-        track?.setVolume(if (m) 0f else volume.coerceIn(0f, 1.0f))
+        runCatching { track?.setVolume(if (m) 0f else volume.coerceIn(0f, 1.0f)) }
     }
 
     @Synchronized

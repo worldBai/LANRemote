@@ -29,7 +29,7 @@ export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android35-clang"
 export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android35-clang++"
 export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384"
 
 echo "Using NDK: $NDK_DIR"
 (cd "$REPO_ROOT" && cargo build --release -p lanremote-android --target aarch64-linux-android)

@@ -3,7 +3,6 @@ use crate::parse_endpoint;
 use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
-use lanremote_core::auth::hash_password;
 use lanremote_core::{
     AppConfig, AuthManager, ClientEvent, ClientOptions, DiscoveredDevice, HostEvent,
     LanDiscovery, LanRemoteClient, LanRemoteHost, PendingApproval, TlsIdentity,
@@ -17,6 +16,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -31,7 +31,10 @@ struct CoreState {
     client: Mutex<Option<Arc<LanRemoteClient>>>,
     client_peer: Mutex<Option<(String, Option<String>)>>,
     connect_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    event_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    connect_gen: AtomicU64,
     host: Mutex<Option<Arc<LanRemoteHost>>>,
+    host_connected_client: Mutex<Option<String>>,
     pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     receive_dir: Mutex<PathBuf>,
 }
@@ -65,6 +68,15 @@ impl From<DiscoveredDevice> for DiscoveredDto {
             auth_modes: d.auth_modes,
             resolution: d.resolution,
         }
+    }
+}
+
+fn normalize_fingerprint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -188,7 +200,10 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeInit(
         client: Mutex::new(None),
         client_peer: Mutex::new(None),
         connect_task: Mutex::new(None),
+        event_task: Mutex::new(None),
+        connect_gen: AtomicU64::new(0),
         host: Mutex::new(None),
+        host_connected_client: Mutex::new(None),
         pending_approvals: Mutex::new(HashMap::new()),
         receive_dir: Mutex::new(dl_dir),
     });
@@ -247,12 +262,11 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetUnatt
     if pwd.is_empty() {
         return 0;
     }
-    let Ok(hash) = hash_password(&pwd) else {
+    let Ok(hash) = st.auth.set_password(Some(&pwd)) else {
         return 0;
     };
-    let _ = st.auth.set_password(Some(&pwd));
     let mut cfg = st.config.lock();
-    cfg.unattended_password_hash = Some(hash);
+    cfg.unattended_password_hash = hash;
     u8::from(cfg.save().is_ok())
 }
 
@@ -279,12 +293,15 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetSaved
         return to_jstring(&mut env, "");
     };
     let ep = jstr_to_string(&mut env, &endpoint);
+    let canonical_ep = parse_endpoint(&ep, lanremote_protocol::DEFAULT_PORT)
+        .map(|a| a.to_string())
+        .unwrap_or(ep);
     let fp = jstr_to_string(&mut env, &fingerprint);
-    let fp_opt = if fp.is_empty() { None } else { Some(fp.as_str()) };
+    let fp_opt = normalize_fingerprint(&fp);
     let pwd = st
         .config
         .lock()
-        .find_saved_password(&ep, fp_opt)
+        .find_saved_password(&canonical_ep, fp_opt.as_deref())
         .unwrap_or_default();
     to_jstring(&mut env, &pwd)
 }
@@ -389,10 +406,12 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStartHos
     let res = st.rt.block_on(async move {
         LanRemoteHost::start(cfg, id, plat, auth, true, ev_tx).await
     });
-    let Ok(host) = res else {
-        let msg = res.err().map(|e| e.to_string()).unwrap_or_else(|| "host start failed".into());
-        emit_event_json(&json!({ "type": "host_error", "message": msg }).to_string());
-        return 0;
+    let host = match res {
+        Ok(h) => h,
+        Err(e) => {
+            emit_event_json(&json!({ "type": "host_error", "message": format!("{e:#}") }).to_string());
+            return 0;
+        }
     };
 
     let ips = lanremote_core::list_local_lan_ips();
@@ -432,6 +451,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStartHos
                     );
                 }
                 HostEvent::ClientConnected { name, addr } => {
+                    *st_ref.host_connected_client.lock() = Some(name.clone());
                     emit_event_json(
                         &json!({
                             "type": "host_client_connected",
@@ -442,6 +462,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStartHos
                     );
                 }
                 HostEvent::ClientDisconnected { reason } => {
+                    *st_ref.host_connected_client.lock() = None;
                     emit_event_json(
                         &json!({
                             "type": "host_client_disconnected",
@@ -496,8 +517,47 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStopHost
         if let Some(host) = st.host.lock().take() {
             host.stop();
         }
+        *st.host_connected_client.lock() = None;
         st.pending_approvals.lock().clear();
         emit_event_json(&json!({ "type": "host_stopped" }).to_string());
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetHostStatusJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let Some(st) = STATE.get() else {
+        return to_jstring(&mut env, "{}");
+    };
+    let payload = if let Some(host) = st.host.lock().as_ref() {
+        json!({
+            "running": true,
+            "port": host.local_port(),
+            "ips": lanremote_core::list_local_lan_ips(),
+            "fingerprint": lanremote_core::tls::short_fingerprint(host.fingerprint()),
+            "pin": st.auth.current_pin(),
+            "connected_client": st.host_connected_client.lock().clone(),
+        })
+    } else {
+        json!({
+            "running": false,
+            "pin": st.auth.current_pin(),
+        })
+    };
+    to_jstring(&mut env, &payload.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeDisconnectHostClient(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Some(st) = STATE.get() {
+        if let Some(host) = st.host.lock().as_ref() {
+            let _ = host.disconnect_client("被控端已退出控制");
+        }
     }
 }
 
@@ -603,7 +663,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
         return;
     };
     let canonical_ep = addr.to_string();
-    let fp_opt = if fp_str.is_empty() { None } else { Some(fp_str) };
+    let fp_opt = normalize_fingerprint(&fp_str);
 
     let cfg = st.config.lock().clone();
     let creds = if mode == "password" {
@@ -636,14 +696,12 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
     let ep_for_save = canonical_ep.clone();
     let fp_for_save = fp_opt.clone();
 
+    let my_gen = st.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(prev) = st.connect_task.lock().take() {
         prev.abort();
     }
     let task = st.rt.spawn(async move {
         let Some(st_ref) = STATE.get() else { return };
-        if let Some(old) = st_ref.client.lock().take() {
-            old.disconnect();
-        }
         match LanRemoteClient::connect(
             addr,
             fp_opt,
@@ -658,19 +716,31 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
         .await
         {
             Ok(client) => {
-                *st_ref.client_peer.lock() = Some((ep_for_save.clone(), fp_for_save.clone()));
+                if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
+                    client.disconnect();
+                    return;
+                }
+                let resolved_fp = client.peer_fingerprint().or(fp_for_save);
+                if let Some(old_ev) = st_ref.event_task.lock().take() {
+                    old_ev.abort();
+                }
+                if let Some(old) = st_ref.client.lock().take() {
+                    old.disconnect();
+                }
+                *st_ref.client_peer.lock() = Some((ep_for_save.clone(), resolved_fp.clone()));
                 if mode == "password" && remember && !sec.is_empty() {
                     let mut c = st_ref.config.lock();
                     let _ = c.upsert_saved_peer(
                         ep_for_save.clone(),
                         ep_for_save.clone(),
                         "unknown".into(),
-                        fp_for_save.clone(),
+                        resolved_fp.clone(),
                         Some(Some(&sec)),
                     );
                     let _ = c.save();
                 }
-                *st_ref.client.lock() = Some(Arc::new(client));
+                let client_arc = Arc::new(client);
+                *st_ref.client.lock() = Some(Arc::clone(&client_arc));
                 emit_event_json(
                     &json!({
                         "type": "connected",
@@ -678,124 +748,145 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
                     })
                     .to_string(),
                 );
-                while let Some(ev) = ev_rx.recv().await {
-                    match ev {
-                        ClientEvent::SessionReady {
-                            host_info,
-                            displays,
-                            active_display_id,
-                            privacy_active,
-                            width,
-                            height,
-                        } => {
-                            {
-                                let mut c = st_ref.config.lock();
-                                let _ = c.upsert_saved_peer(
-                                    host_info.device_name.clone(),
-                                    ep_for_save.clone(),
-                                    host_info.os.clone(),
-                                    fp_for_save.clone(),
-                                    None,
+                let ev_handle = st_ref.rt.spawn(async move {
+                    let Some(st_ev) = STATE.get() else { return };
+                    while let Some(ev) = ev_rx.recv().await {
+                        match ev {
+                            ClientEvent::SessionReady {
+                                host_info,
+                                displays,
+                                active_display_id,
+                                privacy_active,
+                                width,
+                                height,
+                            } => {
+                                {
+                                    let mut c = st_ev.config.lock();
+                                    let _ = c.upsert_saved_peer(
+                                        host_info.device_name.clone(),
+                                        ep_for_save.clone(),
+                                        host_info.os.clone(),
+                                        resolved_fp.clone(),
+                                        None,
+                                    );
+                                    let _ = c.save();
+                                }
+                                emit_event_json(
+                                    &json!({
+                                        "type": "session_ready",
+                                        "host_name": host_info.device_name,
+                                        "host_os": host_info.os,
+                                        "encoder_name": host_info.encoder_name,
+                                        "displays": displays,
+                                        "active_display_id": active_display_id,
+                                        "privacy_active": privacy_active,
+                                        "width": width,
+                                        "height": height,
+                                    })
+                                    .to_string(),
                                 );
-                                let _ = c.save();
                             }
-                            emit_event_json(
-                                &json!({
-                                    "type": "session_ready",
-                                    "host_name": host_info.device_name,
-                                    "host_os": host_info.os,
-                                    "encoder_name": host_info.encoder_name,
-                                    "displays": displays,
-                                    "active_display_id": active_display_id,
-                                    "privacy_active": privacy_active,
-                                    "width": width,
-                                    "height": height,
-                                })
-                                .to_string(),
-                            );
-                        }
-                        ClientEvent::ResolutionApplied {
-                            width,
-                            height,
-                            host_mode_changed,
-                        } => {
-                            emit_event_json(
-                                &json!({
-                                    "type": "resolution_applied",
-                                    "width": width,
-                                    "height": height,
-                                    "host_mode_changed": host_mode_changed,
-                                })
-                                .to_string(),
-                            );
-                        }
-                        ClientEvent::PrivacyStateChanged { enabled, .. } => {
-                            emit_event_json(
-                                &json!({
-                                    "type": "privacy_changed",
-                                    "enabled": enabled,
-                                })
-                                .to_string(),
-                            );
-                        }
-                        ClientEvent::ClipboardNotice(msg) => {
-                            emit_event_json(&json!({ "type": "notice", "message": msg }).to_string());
-                        }
-                        ClientEvent::LargeFileOffer(offer) => {
-                            emit_event_json(
-                                &json!({
-                                    "type": "file_offer",
-                                    "transfer_id": offer.transfer_id,
-                                    "count": offer.entries.len(),
-                                    "total_bytes": offer.total_bytes,
-                                })
-                                .to_string(),
-                            );
-                        }
-                        ClientEvent::TransferProgress(p) => {
-                            emit_event_json(
-                                &json!({
-                                    "type": "transfer_progress",
-                                    "transfer_id": p.transfer_id,
-                                    "direction": format!("{:?}", p.direction),
-                                    "current_file": p.current_file,
-                                    "bytes_done": p.bytes_done,
-                                    "total_bytes": p.total_bytes,
-                                    "finished": p.finished,
-                                    "error": p.error,
-                                })
-                                .to_string(),
-                            );
-                        }
-                        ClientEvent::GamepadStatus { supported, message } => {
-                            emit_event_json(
-                                &json!({
-                                    "type": "gamepad_status",
-                                    "supported": supported,
-                                    "message": message,
-                                })
-                                .to_string(),
-                            );
-                        }
-                        ClientEvent::Disconnected(reason) => {
-                            emit_event_json(
-                                &json!({
-                                    "type": "disconnected",
-                                    "reason": reason,
-                                })
-                                .to_string(),
-                            );
-                            *st_ref.client.lock() = None;
-                            break;
+                            ClientEvent::ResolutionApplied {
+                                width,
+                                height,
+                                host_mode_changed,
+                            } => {
+                                emit_event_json(
+                                    &json!({
+                                        "type": "resolution_applied",
+                                        "width": width,
+                                        "height": height,
+                                        "host_mode_changed": host_mode_changed,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            ClientEvent::PrivacyStateChanged { enabled, .. } => {
+                                emit_event_json(
+                                    &json!({
+                                        "type": "privacy_changed",
+                                        "enabled": enabled,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            ClientEvent::ClipboardNotice(msg) => {
+                                emit_event_json(&json!({ "type": "notice", "message": msg }).to_string());
+                            }
+                            ClientEvent::LargeFileOffer(offer) => {
+                                emit_event_json(
+                                    &json!({
+                                        "type": "file_offer",
+                                        "transfer_id": offer.transfer_id,
+                                        "count": offer.entries.len(),
+                                        "total_bytes": offer.total_bytes,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            ClientEvent::TransferProgress(p) => {
+                                emit_event_json(
+                                    &json!({
+                                        "type": "transfer_progress",
+                                        "transfer_id": p.transfer_id,
+                                        "direction": format!("{:?}", p.direction),
+                                        "current_file": p.current_file,
+                                        "bytes_done": p.bytes_done,
+                                        "total_bytes": p.total_bytes,
+                                        "finished": p.finished,
+                                        "error": p.error,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            ClientEvent::GamepadStatus { supported, message } => {
+                                emit_event_json(
+                                    &json!({
+                                        "type": "gamepad_status",
+                                        "supported": supported,
+                                        "message": message,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            ClientEvent::Disconnected(reason) => {
+                                let is_current = {
+                                    let mut slot = st_ev.client.lock();
+                                    let matches = slot
+                                        .as_ref()
+                                        .is_some_and(|cur| Arc::ptr_eq(cur, &client_arc));
+                                    if matches {
+                                        *slot = None;
+                                    }
+                                    matches
+                                };
+                                if is_current {
+                                    *st_ev.client_peer.lock() = None;
+                                    st_ev.platform.clear_gamepad(0);
+                                    emit_event_json(
+                                        &json!({
+                                            "type": "disconnected",
+                                            "reason": reason,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                break;
+                            }
                         }
                     }
-                }
+                });
+                *st_ref.event_task.lock() = Some(ev_handle);
             }
             Err(e) => {
+                if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                tracing::warn!("connect to {ep_for_save} failed: {e:#}");
                 emit_event_json(
                     &json!({
                         "type": "connect_error",
-                        "message": e.to_string(),
+                        "message": format!("{e:#}"),
                     })
                     .to_string(),
                 );
@@ -811,6 +902,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeCancelCo
     _class: JClass,
 ) {
     if let Some(st) = STATE.get() {
+        st.connect_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(task) = st.connect_task.lock().take() {
             task.abort();
         }
@@ -839,10 +931,18 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeDisconne
     _class: JClass,
 ) {
     if let Some(st) = STATE.get() {
+        st.connect_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(task) = st.connect_task.lock().take() {
+            task.abort();
+        }
+        if let Some(ev_task) = st.event_task.lock().take() {
+            ev_task.abort();
+        }
         if let Some(client) = st.client.lock().take() {
             client.disconnect();
         }
         *st.client_peer.lock() = None;
+        st.platform.clear_gamepad(0);
     }
 }
 
@@ -951,11 +1051,6 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetResol
     let m = jstr_to_string(&mut env, &mode);
     let req = match m.as_str() {
         "native" => ResolutionMode::Native,
-        "adaptive" => ResolutionMode::Adaptive {
-            width: width.max(320) as u32,
-            height: height.max(240) as u32,
-            apply_host_mode: apply_host_mode != 0,
-        },
         _ => ResolutionMode::Custom {
             width: width.max(320) as u32,
             height: height.max(240) as u32,
@@ -993,7 +1088,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetFps(
     fps: jint,
 ) {
     if let Some(st) = STATE.get() {
-        let clamped = (fps as u32).clamp(15, 240);
+        let clamped = fps.clamp(15, 240) as u32;
         if let Some(client) = st.client.lock().clone() {
             client.set_fps(clamped);
         }
@@ -1010,7 +1105,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetBitra
     bitrate_kbps: jint,
 ) {
     if let Some(st) = STATE.get() {
-        let clamped = (bitrate_kbps as u32).clamp(500, 100_000);
+        let clamped = bitrate_kbps.clamp(500, 100_000) as u32;
         if let Some(client) = st.client.lock().clone() {
             client.set_bitrate(clamped);
         }
@@ -1089,8 +1184,12 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSendFile
     };
     let mut out = Vec::new();
     for i in 0..len {
-        if let Ok(elem) = env.get_object_array_element(&paths, i) {
-            let p = jstr_to_string(&mut env, &JString::from(elem));
+        let path = env.with_local_frame(8, |env| {
+            let elem = env.get_object_array_element(&paths, i)?;
+            let p = jstr_to_string(env, &JString::from(elem));
+            Ok::<_, jni::errors::Error>(p)
+        });
+        if let Ok(p) = path {
             if !p.is_empty() {
                 out.push(PathBuf::from(p));
             }

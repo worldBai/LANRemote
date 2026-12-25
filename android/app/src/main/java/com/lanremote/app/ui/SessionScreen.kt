@@ -4,25 +4,32 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -41,6 +48,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -49,19 +57,25 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lanremote.app.bridge.NativeBridge
@@ -69,8 +83,11 @@ import com.lanremote.app.ui.i18n.stringsFor
 import com.lanremote.app.ui.theme.StatusAmber
 import com.lanremote.app.ui.theme.StatusGreen
 import com.lanremote.app.ui.theme.StatusRed
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SessionScreen(
     state: AppUiState,
@@ -82,8 +99,13 @@ fun SessionScreen(
     var showMenu by remember { mutableStateOf(false) }
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
+    val scope = rememberCoroutineScope()
 
     BackHandler { showMenu = true }
+
+    LaunchedEffect(showMenu, sess.pendingFileOffer != null) {
+        vm.setSessionInputPaused(showMenu || sess.pendingFileOffer != null)
+    }
 
     val frameW = (sess.telemetry.width.takeIf { it > 0 } ?: sess.width.takeIf { it > 0 } ?: 16).toFloat()
     val frameH = (sess.telemetry.height.takeIf { it > 0 } ?: sess.height.takeIf { it > 0 } ?: 9).toFloat()
@@ -96,6 +118,9 @@ fun SessionScreen(
         val density = LocalDensity.current
         val availW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val availH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        LaunchedEffect(availW, availH) {
+            vm.updateControllerDisplaySize(availW.roundToInt(), availH.roundToInt())
+        }
         val scale = minOf(availW / frameW, availH / frameH)
         val drawW = frameW * scale
         val drawH = frameH * scale
@@ -113,45 +138,65 @@ fun SessionScreen(
                         var totalMoved = 0f
                         var maxPointers = 1
                         var dragging = false
+                        val isDirect = !sess.trackpadMode || down.type == PointerType.Mouse
+                        val activeBtn = if (isDirect && currentEvent.buttons.isSecondaryPressed) 1 else 0
 
-                        if (!sess.trackpadMode) {
+                        if (isDirect) {
                             cursorNormX = (down.position.x / drawW).coerceIn(0f, 1f)
                             cursorNormY = (down.position.y / drawH).coerceIn(0f, 1f)
-                            NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, 0, true)
+                            NativeBridge.nativeSendMouseMove(cursorNormX, cursorNormY)
+                            NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, activeBtn, true)
                             dragging = true
                         }
 
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val pressed = ev.changes.filter { it.pressed }
-                            maxPointers = maxOf(maxPointers, pressed.size)
-                            if (pressed.isEmpty()) break
+                        try {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val pressed = ev.changes.filter { it.pressed }
+                                maxPointers = maxOf(maxPointers, pressed.size)
+                                if (pressed.isEmpty()) break
 
-                            val delta = pressed.first().positionChange()
-                            totalMoved += delta.getDistance()
+                                val delta = pressed.first().positionChange()
+                                totalMoved += delta.getDistance()
 
-                            if (pressed.size >= 2) {
-                                // Two-finger scroll
-                                NativeBridge.nativeSendMouseWheel(delta.x * 0.25f, delta.y * 0.25f)
-                            } else if (sess.trackpadMode) {
-                                cursorNormX = (cursorNormX + delta.x / drawW).coerceIn(0f, 1f)
-                                cursorNormY = (cursorNormY + delta.y / drawH).coerceIn(0f, 1f)
-                                NativeBridge.nativeSendMouseMove(cursorNormX, cursorNormY)
-                            } else {
-                                val p = pressed.first().position
-                                cursorNormX = (p.x / drawW).coerceIn(0f, 1f)
-                                cursorNormY = (p.y / drawH).coerceIn(0f, 1f)
-                                NativeBridge.nativeSendMouseMove(cursorNormX, cursorNormY)
+                                if (pressed.size >= 2) {
+                                    // Release any active drag before switching to two-finger scroll.
+                                    if (dragging) {
+                                        NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, activeBtn, false)
+                                        dragging = false
+                                    }
+                                    NativeBridge.nativeSendMouseWheel(delta.x * 0.25f, delta.y * 0.25f)
+                                } else if (!isDirect) {
+                                    cursorNormX = (cursorNormX + delta.x / drawW).coerceIn(0f, 1f)
+                                    cursorNormY = (cursorNormY + delta.y / drawH).coerceIn(0f, 1f)
+                                    NativeBridge.nativeSendMouseMove(cursorNormX, cursorNormY)
+                                } else {
+                                    val p = pressed.first().position
+                                    cursorNormX = (p.x / drawW).coerceIn(0f, 1f)
+                                    cursorNormY = (p.y / drawH).coerceIn(0f, 1f)
+                                    NativeBridge.nativeSendMouseMove(cursorNormX, cursorNormY)
+                                }
+                            }
+                        } finally {
+                            if (dragging) {
+                                NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, activeBtn, false)
+                                dragging = false
                             }
                         }
 
                         val elapsed = System.currentTimeMillis() - downTime
-                        if (dragging) {
-                            NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, 0, false)
-                        } else if (totalMoved < 14f && elapsed < 350L) {
+                        val tapSlopPx = maxOf(viewConfiguration.touchSlop, 12.dp.toPx())
+                        if (!isDirect && totalMoved < tapSlopPx && elapsed < 450L) {
                             val btn = if (maxPointers >= 2) 1 else 0
-                            NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, btn, true)
-                            NativeBridge.nativeSendMouseButton(cursorNormX, cursorNormY, btn, false)
+                            val tapX = cursorNormX
+                            val tapY = cursorNormY
+                            // Give macOS apps a brief press duration so synthetic taps register reliably.
+                            scope.launch {
+                                NativeBridge.nativeSendMouseMove(tapX, tapY)
+                                NativeBridge.nativeSendMouseButton(tapX, tapY, btn, true)
+                                delay(25)
+                                NativeBridge.nativeSendMouseButton(tapX, tapY, btn, false)
+                            }
                         }
                     }
                 },
@@ -176,6 +221,21 @@ fun SessionScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             )
+            if (sess.trackpadMode && !sess.remoteCursorMode) {
+                val dotHalfPx = with(density) { 6.dp.toPx() }
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                x = (cursorNormX * drawW - dotHalfPx).roundToInt(),
+                                y = (cursorNormY * drawH - dotHalfPx).roundToInt(),
+                            )
+                        }
+                        .size(12.dp)
+                        .background(Color.White.copy(alpha = 0.85f), CircleShape)
+                        .border(1.5.dp, Color.Black.copy(alpha = 0.75f), CircleShape),
+                )
+            }
         }
 
         if (sess.telemetry.width == 0) {
@@ -255,6 +315,7 @@ fun SessionScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -280,23 +341,77 @@ fun SessionScreen(
 
                 HorizontalDivider()
 
-                Text(s.resolution, style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("adaptive" to s.adaptive, "native" to s.nativeRes, "720p" to "720p", "1080p" to "1080p").forEach { (id, label) ->
-                        FilterChip(
-                            selected = sess.resolutionPreset == id,
-                            onClick = { vm.applyResolutionPreset(id, availWidthPx(state), availHeightPx(state)) },
-                            label = { Text(label) },
+                val resHint = when (sess.resolutionPreset) {
+                    "host" -> if (sess.width > 0 && sess.height > 0) "${sess.width}×${sess.height}" else null
+                    "client" -> "${state.controllerWidth}×${state.controllerHeight}"
+                    else -> null
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(s.resolution, style = MaterialTheme.typography.labelLarge)
+                    if (resHint != null) {
+                        Text(
+                            resHint,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("1440p" to "1440p", "4k" to "4K").forEach { (id, label) ->
+                    listOf("host" to s.hostRes, "client" to s.clientRes).forEach { (id, label) ->
                         FilterChip(
                             selected = sess.resolutionPreset == id,
                             onClick = { vm.applyResolutionPreset(id) },
                             label = { Text(label) },
                         )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf(
+                        "720p" to "720P",
+                        "1080p" to "1080P",
+                        "1440p" to "1440P",
+                        "4k" to "4K",
+                        "custom" to s.customRes,
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = sess.resolutionPreset == id,
+                            onClick = { vm.applyResolutionPreset(id) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                if (sess.resolutionPreset == "custom") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = sess.customWidth,
+                            onValueChange = { vm.updateCustomResolution(it, sess.customHeight) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
+                        Text("×", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        OutlinedTextField(
+                            value = sess.customHeight,
+                            onValueChange = { vm.updateCustomResolution(sess.customWidth, it) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        )
+                        Button(onClick = { vm.applyCustomResolution() }) {
+                            Text(s.apply)
+                        }
                     }
                 }
 
@@ -392,6 +507,3 @@ fun SessionScreen(
         )
     }
 }
-
-private fun availWidthPx(state: AppUiState): Int = state.session?.telemetry?.width?.takeIf { it > 0 } ?: 1920
-private fun availHeightPx(state: AppUiState): Int = state.session?.telemetry?.height?.takeIf { it > 0 } ?: 1080
