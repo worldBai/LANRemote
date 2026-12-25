@@ -15,9 +15,11 @@ fi
 
 echo "==> Installing binary to $LOCAL_BIN"
 mkdir -p "$HOME/.local/bin" "$(dirname "$ICON_DST")" "$(dirname "$DESKTOP_DST")"
-cp "$BIN_SRC" "$LOCAL_BIN.tmp"
-chmod 755 "$LOCAL_BIN.tmp"
-mv -f "$LOCAL_BIN.tmp" "$LOCAL_BIN"
+TMP_BIN="$(mktemp "$HOME/.local/bin/.lanremote.XXXXXX")"
+trap 'rm -f "$TMP_BIN"' EXIT
+cp "$BIN_SRC" "$TMP_BIN"
+chmod 755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$LOCAL_BIN"
 
 if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$ICON_DST"
@@ -28,11 +30,11 @@ cat > "$DESKTOP_DST" <<EOF
 Type=Application
 Name=LANRemote
 Comment=低延迟跨平台局域网远程控制
-Exec=$LOCAL_BIN
+Exec="$LOCAL_BIN"
 Icon=lanremote
 Terminal=false
 Categories=Network;RemoteAccess;Utility;
-StartupWMClass=lanremote
+StartupWMClass=LANRemote
 EOF
 chmod 644 "$DESKTOP_DST"
 

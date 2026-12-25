@@ -6,32 +6,83 @@ BIN_SRC="$ROOT/target/release/lanremote"
 ICON_SRC="$ROOT/assets/icon.png"
 APP_DIR="/Applications/LANRemote.app"
 LOCAL_BIN="$HOME/.local/bin/lanremote"
+BUNDLE_ID="com.lanremote.app"
+RESET_TCC=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --reset-tcc)
+      RESET_TCC=true
+      ;;
+  esac
+done
 
 if [[ ! -x "$BIN_SRC" ]]; then
   echo "Error: release binary not found at $BIN_SRC" >&2
   exit 1
 fi
 
-echo "==> Installing $APP_DIR"
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$BIN_SRC" "$APP_DIR/Contents/MacOS/lanremote"
-chmod 755 "$APP_DIR/Contents/MacOS/lanremote"
+# Inspect any existing bundle signature so we can reset stale TCC entries when
+# migrating away from an invalid, ad-hoc, or differently signed build.
+PREV_SIGN_KIND="none"
+PREV_AUTHORITY=""
+if [[ -d "$APP_DIR" ]]; then
+  if ! codesign --verify --deep --strict "$APP_DIR" >/dev/null 2>&1; then
+    PREV_SIGN_KIND="invalid"
+  else
+    PREV_INFO="$(codesign -dv --verbose=2 "$APP_DIR" 2>&1 || true)"
+    if grep -q '^Signature=adhoc$' <<<"$PREV_INFO"; then
+      PREV_SIGN_KIND="adhoc"
+    else
+      PREV_AUTHORITY="$(sed -n 's/^Authority=//p' <<<"$PREV_INFO" | head -n 1)"
+      if [[ -n "$PREV_AUTHORITY" ]]; then
+        PREV_SIGN_KIND="cert"
+      else
+        PREV_SIGN_KIND="adhoc"
+      fi
+    fi
+  fi
+fi
+
+# Prefer a stable certificate (selected by SHA-1 hash to avoid CN ambiguity)
+# so TCC permissions persist across rebuilds. Respect CODESIGN_IDENTITY override.
+SIGN_IDENTITY_EXPLICIT=false
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY_EXPLICIT=true
+else
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  SIGN_IDENTITY="$(awk '/"Developer ID Application:/{print $2; exit}' <<<"$IDENTITIES")"
+  if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="$(awk '/"Apple Development:/{print $2; exit}' <<<"$IDENTITIES")"
+  fi
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="-"
+fi
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+STAGE_APP="$STAGE_DIR/LANRemote.app"
+
+echo "==> Staging $STAGE_APP"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+cp "$BIN_SRC" "$STAGE_APP/Contents/MacOS/lanremote"
+chmod 755 "$STAGE_APP/Contents/MacOS/lanremote"
 
 # Build AppIcon.icns from icon.png
 if [[ -f "$ICON_SRC" ]]; then
-  ICONSET="$(mktemp -d)/AppIcon.iconset"
+  ICONSET="$STAGE_DIR/AppIcon.iconset"
   mkdir -p "$ICONSET"
   for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
     sz2=$((sz * 2))
     sips -z "$sz2" "$sz2" "$ICON_SRC" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
   done
-  iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
-  rm -rf "$(dirname "$ICONSET")"
+  iconutil -c icns "$ICONSET" -o "$STAGE_APP/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -66,9 +117,77 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Ad-hoc signing $APP_DIR"
-codesign --force --deep --sign - "$APP_DIR"
-codesign --verify --deep --strict "$APP_DIR"
+# Do not enable Hardened Runtime (--options runtime) because macos_bridge.m
+# dynamically loads private frameworks (DisplayServices.framework) via dlopen.
+ACTUAL_SIGN_KIND="adhoc"
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  echo "==> Signing $STAGE_APP with identity $SIGN_IDENTITY"
+  if codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_APP"; then
+    ACTUAL_SIGN_KIND="cert"
+  elif [[ "$SIGN_IDENTITY_EXPLICIT" == "true" ]]; then
+    echo "Error: failed to sign with explicit CODESIGN_IDENTITY=$SIGN_IDENTITY" >&2
+    exit 1
+  else
+    echo "Warning: failed to sign with $SIGN_IDENTITY; falling back to ad-hoc signing" >&2
+    codesign --force --deep --sign - "$STAGE_APP"
+    ACTUAL_SIGN_KIND="adhoc"
+  fi
+else
+  echo "==> Ad-hoc signing $STAGE_APP (no valid signing certificate found)"
+  codesign --force --deep --sign - "$STAGE_APP"
+  ACTUAL_SIGN_KIND="adhoc"
+fi
+
+codesign --verify --deep --strict "$STAGE_APP"
+SIGN_INFO="$(codesign -dv --verbose=2 "$STAGE_APP" 2>&1)"
+SIGN_IDENTIFIER="$(sed -n 's/^Identifier=//p' <<<"$SIGN_INFO" | head -n 1)"
+if [[ "$SIGN_IDENTIFIER" != "$BUNDLE_ID" ]]; then
+  echo "Error: expected signed identifier $BUNDLE_ID, got ${SIGN_IDENTIFIER:-<empty>}" >&2
+  exit 1
+fi
+NEW_AUTHORITY="$(sed -n 's/^Authority=//p' <<<"$SIGN_INFO" | head -n 1)"
+
+echo "==> Installing $APP_DIR"
+BACKUP_APP=""
+if [[ -d "$APP_DIR" ]]; then
+  BACKUP_APP="$APP_DIR.bak.$$"
+  mv "$APP_DIR" "$BACKUP_APP"
+fi
+rollback_app() {
+  if [[ -n "$BACKUP_APP" && -d "$BACKUP_APP" && ! -d "$APP_DIR" ]]; then
+    mv "$BACKUP_APP" "$APP_DIR" || true
+  fi
+  rm -rf "$STAGE_DIR"
+}
+trap rollback_app EXIT
+mv "$STAGE_APP" "$APP_DIR"
+if [[ -n "$BACKUP_APP" && -d "$BACKUP_APP" ]]; then
+  rm -rf "$BACKUP_APP"
+  BACKUP_APP=""
+fi
+
+NEED_TCC_RESET=false
+if [[ "$RESET_TCC" == "true" ]]; then
+  NEED_TCC_RESET=true
+elif [[ "$ACTUAL_SIGN_KIND" == "cert" && ( "$PREV_SIGN_KIND" == "invalid" || "$PREV_SIGN_KIND" == "adhoc" ) ]]; then
+  NEED_TCC_RESET=true
+elif [[ "$ACTUAL_SIGN_KIND" == "cert" && "$PREV_SIGN_KIND" == "cert" && "$PREV_AUTHORITY" != "$NEW_AUTHORITY" ]]; then
+  NEED_TCC_RESET=true
+fi
+
+if [[ "$NEED_TCC_RESET" == "true" ]]; then
+  echo "==> Resetting stale TCC entries for $BUNDLE_ID (previous=$PREV_SIGN_KIND, current=$ACTUAL_SIGN_KIND)"
+  tccutil reset ScreenCapture "$BUNDLE_ID" || true
+  tccutil reset Accessibility "$BUNDLE_ID" || true
+  echo "Note: Please grant Screen Recording and Accessibility once in System Settings for $APP_DIR."
+  if [[ "$ACTUAL_SIGN_KIND" == "cert" ]]; then
+    echo "      Future rebuilds signed with the same certificate will preserve these permissions."
+  fi
+elif [[ "$ACTUAL_SIGN_KIND" == "adhoc" ]]; then
+  echo "Warning: Ad-hoc signing binds TCC permissions to CDHash, so rebuilds invalidate them." >&2
+  echo "         If macOS still denies permission after toggling it on, run:" >&2
+  echo "           tccutil reset ScreenCapture $BUNDLE_ID && tccutil reset Accessibility $BUNDLE_ID" >&2
+fi
 
 echo "==> Linking CLI to $LOCAL_BIN"
 mkdir -p "$HOME/.local/bin"
