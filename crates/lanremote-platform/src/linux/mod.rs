@@ -5,6 +5,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::slice;
+use std::sync::Arc;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -82,8 +83,16 @@ type LRLinuxEncodedPacketCb = extern "C" fn(
     is_hevc: bool,
 );
 
-type LRLinuxDecodedFrameCb =
-    extern "C" fn(ctx: *mut c_void, rgba: *const u8, width: u32, height: u32, pts_us: u64);
+type LRLinuxDecodedNv12Cb = extern "C" fn(
+    ctx: *mut c_void,
+    y_plane: *const u8,
+    y_stride: u32,
+    uv_plane: *const u8,
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+    pts_us: u64,
+);
 
 #[repr(C)]
 struct LRLinuxH264Encoder {
@@ -98,6 +107,39 @@ struct LRLinuxH264Decoder {
 #[repr(C)]
 struct LRLinuxCaptureSession {
     _private: [u8; 0],
+}
+
+type LRLinuxHotkeyCb = extern "C" fn(ctx: *mut c_void);
+type LRLinuxTrayEventCb = extern "C" fn(ctx: *mut c_void, event_kind: i32);
+
+#[repr(C)]
+struct LRLinuxTrayHandle {
+    _private: [u8; 0],
+}
+
+static EMERGENCY_EXIT_CB: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>> =
+    parking_lot::Mutex::new(None);
+
+extern "C" fn emergency_exit_trampoline(_ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = EMERGENCY_EXIT_CB.lock().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }));
+}
+
+static DISCONNECT_HOTKEY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DISCONNECT_HOTKEY_CB: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>> =
+    parking_lot::Mutex::new(None);
+
+extern "C" fn disconnect_hotkey_trampoline(_ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = DISCONNECT_HOTKEY_CB.lock().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }));
 }
 
 extern "C" {
@@ -121,11 +163,28 @@ extern "C" {
     fn lr_linux_restore_display_mode(display_id: u32) -> bool;
     fn lr_linux_restore_all_display_modes();
 
-    fn lr_linux_privacy_enable(display_id: u32) -> LRLinuxPrivacyStatus;
+    fn lr_linux_privacy_enable(
+        display_id: u32,
+        block_local_input: bool,
+        emergency_cb: Option<LRLinuxHotkeyCb>,
+        ctx: *mut c_void,
+    ) -> LRLinuxPrivacyStatus;
     fn lr_linux_privacy_disable() -> LRLinuxPrivacyStatus;
     fn lr_linux_privacy_status() -> LRLinuxPrivacyStatus;
+    fn lr_linux_privacy_set_mode(mode: i32);
+    fn lr_linux_nvenc_set_preset(preset: i32);
+    fn lr_linux_privacy_get_excluded_window_ids(out: *mut u32, max_count: i32) -> i32;
 
-    #[allow(dead_code)]
+    fn lr_linux_hotkey_configure(display_label: *const c_char);
+    fn lr_linux_hotkey_start(
+        logical_key: *const c_char,
+        mod_bits: u32,
+        cb: LRLinuxHotkeyCb,
+        ctx: *mut c_void,
+    ) -> bool;
+    fn lr_linux_hotkey_stop();
+
+    #[cfg(test)]
     fn lr_linux_h264_encoder_create(
         width: u32,
         height: u32,
@@ -136,9 +195,9 @@ extern "C" {
         cb: LRLinuxEncodedPacketCb,
         ctx: *mut c_void,
     ) -> *mut LRLinuxH264Encoder;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn lr_linux_h264_encoder_name(enc: *const LRLinuxH264Encoder) -> *const c_char;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn lr_linux_h264_encoder_encode_bgra(
         enc: *mut LRLinuxH264Encoder,
         bgra: *const u8,
@@ -148,13 +207,13 @@ extern "C" {
         pts_us: u64,
         force_keyframe: bool,
     ) -> bool;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn lr_linux_h264_encoder_destroy(enc: *mut LRLinuxH264Encoder);
 
-    fn lr_linux_h264_decoder_create(
+    fn lr_linux_h264_decoder_create_nv12(
         gpu_pref: i32,
         is_hevc: bool,
-        cb: LRLinuxDecodedFrameCb,
+        cb: LRLinuxDecodedNv12Cb,
         ctx: *mut c_void,
     ) -> *mut LRLinuxH264Decoder;
     fn lr_linux_h264_decoder_name(dec: *const LRLinuxH264Decoder) -> *const c_char;
@@ -179,7 +238,11 @@ extern "C" {
         err_buf: *mut c_char,
         err_buf_len: i32,
     ) -> *mut LRLinuxCaptureSession;
-    fn lr_linux_capture_encoder_name(sess: *const LRLinuxCaptureSession) -> *const c_char;
+    fn lr_linux_capture_get_encoder_name(
+        sess: *const LRLinuxCaptureSession,
+        buf: *mut c_char,
+        buf_len: usize,
+    );
     fn lr_linux_capture_reconfigure(
         sess: *mut LRLinuxCaptureSession,
         display_id: u32,
@@ -212,6 +275,7 @@ extern "C" {
         alt: bool,
         meta: bool,
     ) -> bool;
+    fn lr_linux_input_release_all();
 
     fn lr_linux_audio_capture_start(
         cb: LRLinuxAudioPacketCb,
@@ -245,6 +309,23 @@ extern "C" {
     fn lr_linux_clipboard_write_text(utf8: *const c_char) -> bool;
     fn lr_linux_clipboard_write_png(png_data: *const u8, len: usize) -> bool;
     fn lr_linux_clipboard_write_file_urls(paths: *const *const c_char, count: i32) -> bool;
+
+    fn lr_linux_tray_create(
+        icon_png: *const u8,
+        icon_len: usize,
+        tooltip: *const c_char,
+        show_label: *const c_char,
+        quit_label: *const c_char,
+        cb: LRLinuxTrayEventCb,
+        ctx: *mut c_void,
+    ) -> *mut LRLinuxTrayHandle;
+    fn lr_linux_tray_set_labels(
+        handle: *mut LRLinuxTrayHandle,
+        tooltip: *const c_char,
+        show_label: *const c_char,
+        quit_label: *const c_char,
+    );
+    fn lr_linux_tray_destroy(handle: *mut LRLinuxTrayHandle);
 }
 
 impl From<LRLinuxPrivacyStatus> for PrivacyStatus {
@@ -275,20 +356,22 @@ extern "C" fn encoded_packet_trampoline(
     if ctx.is_null() || data.is_null() || len == 0 {
         return;
     }
-    let holder = unsafe { &*(ctx as *const PacketCallbackBox) };
-    let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
-    (holder.cb)(EncodedPacket {
-        width,
-        height,
-        pts_us,
-        codec: if is_hevc {
-            VideoCodec::H265AnnexB
-        } else {
-            VideoCodec::H264AnnexB
-        },
-        is_keyframe,
-        data: bytes,
-    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let holder = unsafe { &*(ctx as *const PacketCallbackBox) };
+        let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
+        (holder.cb)(EncodedPacket {
+            width,
+            height,
+            pts_us,
+            codec: if is_hevc {
+                VideoCodec::H265AnnexB
+            } else {
+                VideoCodec::H264AnnexB
+            },
+            is_keyframe,
+            data: bytes,
+        });
+    }));
 }
 
 struct DecodeOutputSlot {
@@ -296,26 +379,66 @@ struct DecodeOutputSlot {
     last_frame: Option<DecodedFrame>,
 }
 
-extern "C" fn decoded_frame_trampoline(
+extern "C" fn decoded_nv12_trampoline(
     ctx: *mut c_void,
-    rgba: *const u8,
+    y_plane: *const u8,
+    y_stride: u32,
+    uv_plane: *const u8,
+    uv_stride: u32,
     width: u32,
     height: u32,
     pts_us: u64,
 ) {
-    if ctx.is_null() || rgba.is_null() || width == 0 || height == 0 {
+    if ctx.is_null() || y_plane.is_null() || uv_plane.is_null() || width == 0 || height == 0 {
         return;
     }
-    let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
-    let len = (width as usize) * (height as usize) * 4;
-    let buf = unsafe { slice::from_raw_parts(rgba, len) }.to_vec();
-    slot.last_frame = Some(DecodedFrame {
-        width,
-        height,
-        pts_us,
-        codec: slot.codec,
-        data: FramePixelData::CpuRgba(buf),
-    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let w = width as usize;
+        let h = height as usize;
+        let uv_h = h.div_ceil(2);
+        let uv_row_bytes = w.div_ceil(2) * 2;
+        let ys = y_stride as usize;
+        let uvs = uv_stride as usize;
+        if ys < w || uvs < uv_row_bytes {
+            return;
+        }
+
+        let mut y_dst = Vec::with_capacity(w * h);
+        if ys == w {
+            let src = unsafe { slice::from_raw_parts(y_plane, w * h) };
+            y_dst.extend_from_slice(src);
+        } else {
+            for row in 0..h {
+                let src = unsafe { slice::from_raw_parts(y_plane.add(row * ys), w) };
+                y_dst.extend_from_slice(src);
+            }
+        }
+
+        let mut uv_dst = Vec::with_capacity(uv_row_bytes * uv_h);
+        if uvs == uv_row_bytes {
+            let src = unsafe { slice::from_raw_parts(uv_plane, uv_row_bytes * uv_h) };
+            uv_dst.extend_from_slice(src);
+        } else {
+            for row in 0..uv_h {
+                let src = unsafe { slice::from_raw_parts(uv_plane.add(row * uvs), uv_row_bytes) };
+                uv_dst.extend_from_slice(src);
+            }
+        }
+
+        let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
+        slot.last_frame = Some(DecodedFrame {
+            width,
+            height,
+            pts_us,
+            codec: slot.codec,
+            data: FramePixelData::CpuNv12(Arc::new(CpuNv12Frame {
+                y_plane: y_dst,
+                uv_plane: uv_dst,
+                y_stride: width,
+                uv_stride: uv_row_bytes as u32,
+            })),
+        });
+    }));
 }
 
 /// Active X11 MIT-SHM + NVENC/x264/x265 capture pipeline.
@@ -334,7 +457,15 @@ impl CapturePipeline for LinuxCapturePipeline {
     }
 
     fn encoder_name(&self) -> &'static str {
-        self.enc_name
+        if self.handle.is_null() {
+            return self.enc_name;
+        }
+        let mut name_buf = [0 as c_char; 64];
+        unsafe {
+            lr_linux_capture_get_encoder_name(self.handle, name_buf.as_mut_ptr(), name_buf.len())
+        };
+        let raw_name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }.to_string_lossy();
+        static_codec_name(&raw_name)
     }
 
     fn reconfigure(
@@ -414,7 +545,8 @@ impl Drop for LinuxCapturePipeline {
 /// Low-delay H.264/H.265 decoder powered by `libavcodec` (iGPU VA-API when available, slice-threaded CPU fallback).
 pub struct LinuxH264Decoder {
     handle: *mut LRLinuxH264Decoder,
-    slot: Box<DecodeOutputSlot>,
+    // Heap-pinned raw pointer avoids Stacked Borrows / noalias invalidation across FFI.
+    slot: *mut DecodeOutputSlot,
     dec_name: &'static str,
     codec: VideoCodec,
 }
@@ -429,6 +561,8 @@ fn static_codec_name(raw: &str) -> &'static str {
             "iGPU QSV H.265"
         } else if raw.contains("dGPU VAAPI") {
             "dGPU VAAPI H.265"
+        } else if raw.contains("NVDEC") {
+            "dGPU NVDEC H.265"
         } else if raw.contains("NVENC") {
             "dGPU NVENC H.265"
         } else if raw.contains("x265") {
@@ -442,6 +576,8 @@ fn static_codec_name(raw: &str) -> &'static str {
         "iGPU QSV H.264"
     } else if raw.contains("dGPU VAAPI") {
         "dGPU VAAPI H.264"
+    } else if raw.contains("NVDEC") {
+        "dGPU NVDEC H.264"
     } else if raw.contains("NVENC") {
         "dGPU NVENC H.264"
     } else if raw.contains("x264") {
@@ -459,20 +595,20 @@ impl LinuxH264Decoder {
         } else {
             VideoCodec::H264AnnexB
         };
-        let mut slot = Box::new(DecodeOutputSlot {
+        let slot_ptr = Box::into_raw(Box::new(DecodeOutputSlot {
             codec: normalized,
             last_frame: None,
-        });
-        let slot_ptr: *mut DecodeOutputSlot = &mut *slot;
+        }));
         let handle = unsafe {
-            lr_linux_h264_decoder_create(
+            lr_linux_h264_decoder_create_nv12(
                 gpu_pref.as_i32(),
                 is_hevc,
-                decoded_frame_trampoline,
+                decoded_nv12_trampoline,
                 slot_ptr as *mut c_void,
             )
         };
         if handle.is_null() {
+            unsafe { drop(Box::from_raw(slot_ptr)) };
             return Err(PlatformError::Codec(format!(
                 "failed to create libavcodec {} decoder",
                 if is_hevc { "H.265" } else { "H.264" }
@@ -483,7 +619,7 @@ impl LinuxH264Decoder {
         let dec_name = static_codec_name(&raw_name);
         Ok(Self {
             handle,
-            slot,
+            slot: slot_ptr,
             dec_name,
             codec: normalized,
         })
@@ -502,14 +638,14 @@ impl VideoDecoder for LinuxH264Decoder {
         if codec != self.codec {
             return Err(PlatformError::Codec(format!("unexpected codec {:?}", codec)));
         }
-        self.slot.last_frame = None;
+        unsafe { (*self.slot).last_frame = None };
         let ok = unsafe {
             lr_linux_h264_decoder_decode_annexb(self.handle, data.as_ptr(), data.len(), pts_us)
         };
         if !ok {
             return Err(PlatformError::Codec("libavcodec decode failed".into()));
         }
-        Ok(self.slot.last_frame.take())
+        Ok(unsafe { (*self.slot).last_frame.take() })
     }
 
     fn decoder_name(&self) -> &'static str {
@@ -522,6 +658,10 @@ impl Drop for LinuxH264Decoder {
         if !self.handle.is_null() {
             unsafe { lr_linux_h264_decoder_destroy(self.handle) };
             self.handle = std::ptr::null_mut();
+        }
+        if !self.slot.is_null() {
+            unsafe { drop(Box::from_raw(self.slot)) };
+            self.slot = std::ptr::null_mut();
         }
     }
 }
@@ -639,14 +779,25 @@ impl PrivacyController for LinuxPlatformBackend {
     fn enable(
         &self,
         display_id: u32,
-        _block_local_input: bool,
-        _on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
+        block_local_input: bool,
+        on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
     ) -> Result<PrivacyStatus, PlatformError> {
-        Ok(unsafe { lr_linux_privacy_enable(display_id) }.into())
+        *EMERGENCY_EXIT_CB.lock() = Some(Arc::from(on_emergency_exit));
+        Ok(unsafe {
+            lr_linux_privacy_enable(
+                display_id,
+                block_local_input,
+                Some(emergency_exit_trampoline),
+                std::ptr::null_mut(),
+            )
+        }
+        .into())
     }
 
     fn disable(&self) -> Result<PrivacyStatus, PlatformError> {
-        Ok(unsafe { lr_linux_privacy_disable() }.into())
+        let st = unsafe { lr_linux_privacy_disable() }.into();
+        *EMERGENCY_EXIT_CB.lock() = None;
+        Ok(st)
     }
 
     fn status(&self) -> PrivacyStatus {
@@ -654,7 +805,10 @@ impl PrivacyController for LinuxPlatformBackend {
     }
 
     fn excluded_window_ids(&self) -> Vec<u32> {
-        Vec::new()
+        let mut ids = [0u32; 16];
+        let n =
+            unsafe { lr_linux_privacy_get_excluded_window_ids(ids.as_mut_ptr(), ids.len() as i32) };
+        ids[..n.max(0) as usize].to_vec()
     }
 }
 
@@ -713,6 +867,10 @@ impl InputInjector for LinuxPlatformBackend {
             Err(PlatformError::Input("XTest input injection failed".into()))
         }
     }
+
+    fn release_all(&self) {
+        unsafe { lr_linux_input_release_all() };
+    }
 }
 
 impl ClipboardMonitor for LinuxPlatformBackend {
@@ -725,6 +883,9 @@ impl ClipboardMonitor for LinuxPlatformBackend {
         let mut len: usize = 0;
         let kind = unsafe { lr_linux_clipboard_read(&mut ptr, &mut len) };
         if kind == 0 || ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                unsafe { lr_linux_clipboard_free_buffer(ptr) };
+            }
             return Ok(None);
         }
         let bytes = unsafe { slice::from_raw_parts(ptr, len) }.to_vec();
@@ -874,8 +1035,9 @@ impl PlatformBackend for LinuxPlatformBackend {
                 .into_owned();
             return Err(PlatformError::Capture(msg));
         }
-        let raw_name = unsafe { CStr::from_ptr(lr_linux_capture_encoder_name(handle)) }
-            .to_string_lossy();
+        let mut name_buf = [0 as c_char; 64];
+        unsafe { lr_linux_capture_get_encoder_name(handle, name_buf.as_mut_ptr(), name_buf.len()) };
+        let raw_name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }.to_string_lossy();
         let enc_name = static_codec_name(&raw_name);
         let active_codec = if enc_name.contains("H.265") {
             VideoCodec::H265AnnexB
@@ -947,6 +1109,144 @@ impl PlatformBackend for LinuxPlatformBackend {
     fn virtual_gamepad(&self) -> &dyn VirtualGamepad {
         self
     }
+
+    fn set_privacy_hotkey(&self, hotkey: &DisconnectHotkey) {
+        if let Ok(label) = CString::new(hotkey.display_string()) {
+            unsafe { lr_linux_hotkey_configure(label.as_ptr()) };
+        }
+    }
+
+    fn set_privacy_mode(&self, mode: PrivacyDisplayMode) {
+        unsafe { lr_linux_privacy_set_mode(mode.as_i32()) };
+    }
+
+    fn set_nvenc_config(&self, cfg: NvencConfig) {
+        unsafe { lr_linux_nvenc_set_preset(cfg.preset.as_i32()) };
+    }
+
+    fn start_disconnect_hotkey(
+        &self,
+        hotkey: &DisconnectHotkey,
+        on_trigger: Box<dyn Fn() + Send + Sync + 'static>,
+    ) -> Option<DisconnectHotkeyGuard> {
+        if !hotkey.is_valid() {
+            return None;
+        }
+        let ckey = CString::new(hotkey.key.as_str()).ok()?;
+        if let Ok(label) = CString::new(hotkey.display_string()) {
+            unsafe { lr_linux_hotkey_configure(label.as_ptr()) };
+        }
+        let my_gen = DISCONNECT_HOTKEY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *DISCONNECT_HOTKEY_CB.lock() = Some(Arc::from(on_trigger));
+        let ok = unsafe {
+            lr_linux_hotkey_start(
+                ckey.as_ptr(),
+                hotkey.mod_bits(),
+                disconnect_hotkey_trampoline,
+                std::ptr::null_mut(),
+            )
+        };
+        if !ok {
+            if DISCONNECT_HOTKEY_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                *DISCONNECT_HOTKEY_CB.lock() = None;
+            }
+            return None;
+        }
+        Some(DisconnectHotkeyGuard::new(move || {
+            if DISCONNECT_HOTKEY_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                unsafe { lr_linux_hotkey_stop() };
+                *DISCONNECT_HOTKEY_CB.lock() = None;
+            }
+        }))
+    }
+
+    fn create_system_tray(
+        &self,
+        icon_png: &[u8],
+        labels: &TrayLabels,
+        on_event: Box<dyn Fn(TrayEvent) + Send + Sync + 'static>,
+    ) -> Option<Box<dyn SystemTray>> {
+        let tooltip = CString::new(labels.tooltip.as_str()).ok()?;
+        let show = CString::new(labels.show_window.as_str()).ok()?;
+        let quit = CString::new(labels.quit.as_str()).ok()?;
+        let cb_box = Box::into_raw(Box::new(TrayCallbackBox { cb: on_event }));
+        let handle = unsafe {
+            lr_linux_tray_create(
+                icon_png.as_ptr(),
+                icon_png.len(),
+                tooltip.as_ptr(),
+                show.as_ptr(),
+                quit.as_ptr(),
+                linux_tray_event_trampoline,
+                cb_box as *mut c_void,
+            )
+        };
+        if handle.is_null() {
+            unsafe { drop(Box::from_raw(cb_box)) };
+            return None;
+        }
+        Some(Box::new(LinuxSystemTray { handle, cb_box }))
+    }
+}
+
+struct TrayCallbackBox {
+    cb: Box<dyn Fn(TrayEvent) + Send + Sync + 'static>,
+}
+
+extern "C" fn linux_tray_event_trampoline(ctx: *mut c_void, event_kind: i32) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let holder = unsafe { &*(ctx as *const TrayCallbackBox) };
+        let ev = match event_kind {
+            0 => TrayEvent::ShowWindow,
+            1 => TrayEvent::Quit,
+            _ => return,
+        };
+        (holder.cb)(ev);
+    }));
+}
+
+struct LinuxSystemTray {
+    handle: *mut LRLinuxTrayHandle,
+    cb_box: *mut TrayCallbackBox,
+}
+
+unsafe impl Send for LinuxSystemTray {}
+unsafe impl Sync for LinuxSystemTray {}
+
+impl SystemTray for LinuxSystemTray {
+    fn set_labels(&self, labels: &TrayLabels) {
+        if self.handle.is_null() {
+            return;
+        }
+        let Ok(tooltip) = CString::new(labels.tooltip.as_str()) else {
+            return;
+        };
+        let Ok(show) = CString::new(labels.show_window.as_str()) else {
+            return;
+        };
+        let Ok(quit) = CString::new(labels.quit.as_str()) else {
+            return;
+        };
+        unsafe {
+            lr_linux_tray_set_labels(self.handle, tooltip.as_ptr(), show.as_ptr(), quit.as_ptr());
+        }
+    }
+}
+
+impl Drop for LinuxSystemTray {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { lr_linux_tray_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.cb_box.is_null() {
+            unsafe { drop(Box::from_raw(self.cb_box)) };
+            self.cb_box = std::ptr::null_mut();
+        }
+    }
 }
 
 struct AudioCallbackBox {
@@ -957,9 +1257,11 @@ extern "C" fn audio_packet_trampoline(ctx: *mut c_void, pcm: *const i16, frames:
     if ctx.is_null() || pcm.is_null() || frames == 0 {
         return;
     }
-    let holder = unsafe { &*(ctx as *const AudioCallbackBox) };
-    let slice = unsafe { slice::from_raw_parts(pcm, frames * 2) };
-    (holder.cb)(slice);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let holder = unsafe { &*(ctx as *const AudioCallbackBox) };
+        let slice = unsafe { slice::from_raw_parts(pcm, frames * 2) };
+        (holder.cb)(slice);
+    }));
 }
 
 struct LinuxAudioCapture {
@@ -1083,9 +1385,12 @@ impl VirtualGamepad for LinuxPlatformBackend {
 impl Drop for LinuxPlatformBackend {
     fn drop(&mut self) {
         unsafe {
+            lr_linux_hotkey_stop();
             let _ = lr_linux_privacy_disable();
             lr_linux_restore_all_display_modes();
         }
+        *DISCONNECT_HOTKEY_CB.lock() = None;
+        *EMERGENCY_EXIT_CB.lock() = None;
     }
 }
 

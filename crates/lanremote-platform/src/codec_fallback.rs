@@ -65,9 +65,27 @@ impl VideoDecoder for RgbaLz4Decoder {
                 codec
             )));
         }
-        let rgba = lz4_flex::decompress_size_prepended(data)
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| PlatformError::Codec("frame dimensions overflow".into()))?;
+        const MAX_RGBA_BYTES: usize = 256 * 1024 * 1024;
+        if expected == 0 || expected > MAX_RGBA_BYTES {
+            return Err(PlatformError::Codec(format!(
+                "invalid decoded RGBA size: {expected}"
+            )));
+        }
+        if data.len() < 4 {
+            return Err(PlatformError::Codec("lz4 payload truncated".into()));
+        }
+        let declared = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        if declared != expected {
+            return Err(PlatformError::Codec(format!(
+                "decompressed size mismatch: declared {declared}, expected {expected}"
+            )));
+        }
+        let rgba = lz4_flex::decompress(&data[4..], expected)
             .map_err(|e| PlatformError::Codec(format!("lz4 decompress failed: {e}")))?;
-        let expected = (width as usize) * (height as usize) * 4;
         if rgba.len() != expected {
             return Err(PlatformError::Codec(format!(
                 "decompressed size mismatch: got {}, expected {}",
@@ -100,7 +118,7 @@ mod tests {
         let width = 64u32;
         let height = 36u32;
         let mut rgba = vec![0u8; (width * height * 4) as usize];
-        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i % 256) as u8;
             px[1] = ((i * 3) % 256) as u8;
             px[2] = 180;

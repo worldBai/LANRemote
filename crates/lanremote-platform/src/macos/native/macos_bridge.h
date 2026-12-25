@@ -107,7 +107,19 @@ LRPrivacyStatus lr_privacy_enable(
 );
 LRPrivacyStatus lr_privacy_disable(void);
 LRPrivacyStatus lr_privacy_status(void);
+void lr_privacy_set_mode(int32_t mode); // 0 = Hint, 1 = FullBlack
 int32_t lr_privacy_get_excluded_window_ids(uint32_t *out, int32_t max_count);
+
+// Session-wide global disconnect hotkey (works with or without privacy blackout)
+void lr_hotkey_configure(uint16_t keycode, uint32_t mod_bits, const char *display_label);
+bool lr_hotkey_start(
+    uint16_t keycode,
+    uint32_t mod_bits,
+    const char *display_label,
+    LREmergencyExitCb cb,
+    void *ctx
+);
+void lr_hotkey_stop(void);
 
 // VideoToolbox Hardware H.264 Encoder
 typedef struct LRH264Encoder LRH264Encoder;
@@ -202,6 +214,7 @@ bool lr_capture_reconfigure(
 void lr_capture_request_keyframe(LRCaptureSession *sess);
 bool lr_capture_set_show_cursor(LRCaptureSession *sess, bool show);
 bool lr_capture_set_codec(LRCaptureSession *sess, bool is_hevc);
+bool lr_capture_is_hevc(LRCaptureSession *sess);
 void lr_capture_stop(LRCaptureSession *sess);
 
 // Input Injection
@@ -211,6 +224,7 @@ bool lr_input_mouse_button(uint32_t display_id, float norm_x, float norm_y, int3
 bool lr_input_mouse_button_relative(int32_t button, bool pressed);
 bool lr_input_mouse_wheel(float dx, float dy);
 bool lr_input_key(uint16_t vk_code, bool pressed, bool shift, bool ctrl, bool alt, bool meta);
+void lr_input_release_all(void);
 
 // System audio capture (ScreenCaptureKit macOS 13+) & playback (AudioQueue)
 typedef struct LRAudioCaptureSession LRAudioCaptureSession;
@@ -240,6 +254,27 @@ void lr_clipboard_free_buffer(uint8_t *buf);
 bool lr_clipboard_write_text(const char *utf8);
 bool lr_clipboard_write_png(const uint8_t *png_data, size_t len);
 bool lr_clipboard_write_file_urls(const char *const *paths, int32_t count);
+
+// System tray / menu bar status item & Dock reopen support
+typedef void (*LRTrayEventCb)(void *ctx, int32_t event_kind); // 0 = ShowWindow, 1 = Quit
+typedef struct LRTrayHandle LRTrayHandle;
+LRTrayHandle *lr_tray_create(
+    const uint8_t *icon_png,
+    size_t icon_len,
+    const char *tooltip,
+    const char *show_label,
+    const char *quit_label,
+    LRTrayEventCb cb,
+    void *ctx
+);
+void lr_tray_set_labels(
+    LRTrayHandle *handle,
+    const char *tooltip,
+    const char *show_label,
+    const char *quit_label
+);
+void lr_tray_activate_main_window(void);
+void lr_tray_destroy(LRTrayHandle *handle);
 
 #ifdef __cplusplus
 }

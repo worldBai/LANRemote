@@ -83,9 +83,6 @@ type LREncodedPacketCb = extern "C" fn(
     is_hevc: bool,
 );
 
-type LRDecodedFrameCb =
-    extern "C" fn(ctx: *mut c_void, rgba: *const u8, width: u32, height: u32, pts_us: u64);
-
 type LRDecodedSurfaceCb = extern "C" fn(
     ctx: *mut c_void,
     cv_pixel_buffer_retained: *mut c_void,
@@ -95,7 +92,14 @@ type LRDecodedSurfaceCb = extern "C" fn(
 );
 
 type LREmergencyExitCb = extern "C" fn(ctx: *mut c_void);
+type LRTrayEventCb = extern "C" fn(ctx: *mut c_void, event_kind: i32);
 
+#[repr(C)]
+struct LRTrayHandle {
+    _private: [u8; 0],
+}
+
+#[cfg(test)]
 #[repr(C)]
 struct LRH264Encoder {
     _private: [u8; 0],
@@ -132,9 +136,20 @@ extern "C" {
     ) -> LRPrivacyStatus;
     fn lr_privacy_disable() -> LRPrivacyStatus;
     fn lr_privacy_status() -> LRPrivacyStatus;
+    fn lr_privacy_set_mode(mode: i32);
     fn lr_privacy_get_excluded_window_ids(out: *mut u32, max_count: i32) -> i32;
 
-    #[allow(dead_code)]
+    fn lr_hotkey_configure(keycode: u16, mod_bits: u32, display_label: *const c_char);
+    fn lr_hotkey_start(
+        keycode: u16,
+        mod_bits: u32,
+        display_label: *const c_char,
+        cb: LREmergencyExitCb,
+        ctx: *mut c_void,
+    ) -> bool;
+    fn lr_hotkey_stop();
+
+    #[cfg(test)]
     fn lr_h264_encoder_create(
         width: u32,
         height: u32,
@@ -145,7 +160,7 @@ extern "C" {
         cb: LREncodedPacketCb,
         ctx: *mut c_void,
     ) -> *mut LRH264Encoder;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn lr_h264_encoder_encode_bgra(
         enc: *mut LRH264Encoder,
         bgra: *const u8,
@@ -155,15 +170,9 @@ extern "C" {
         pts_us: u64,
         force_keyframe: bool,
     ) -> bool;
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn lr_h264_encoder_destroy(enc: *mut LRH264Encoder);
 
-    #[allow(dead_code)]
-    fn lr_h264_decoder_create(
-        is_hevc: bool,
-        cb: LRDecodedFrameCb,
-        ctx: *mut c_void,
-    ) -> *mut LRH264Decoder;
     fn lr_h264_decoder_create_nv12(
         gpu_pref: i32,
         is_hevc: bool,
@@ -220,6 +229,7 @@ extern "C" {
     fn lr_capture_request_keyframe(sess: *mut LRCaptureSession);
     fn lr_capture_set_show_cursor(sess: *mut LRCaptureSession, show: bool) -> bool;
     fn lr_capture_set_codec(sess: *mut LRCaptureSession, is_hevc: bool) -> bool;
+    fn lr_capture_is_hevc(sess: *mut LRCaptureSession) -> bool;
     fn lr_capture_stop(sess: *mut LRCaptureSession);
 
     fn lr_input_mouse_move(display_id: u32, norm_x: f32, norm_y: f32) -> bool;
@@ -235,6 +245,7 @@ extern "C" {
     fn lr_input_mouse_wheel(dx: f32, dy: f32) -> bool;
     fn lr_input_key(vk_code: u16, pressed: bool, shift: bool, ctrl: bool, alt: bool, meta: bool)
         -> bool;
+    fn lr_input_release_all();
 
     fn lr_audio_capture_start(
         cb: LRAudioPacketCb,
@@ -258,6 +269,24 @@ extern "C" {
     fn lr_clipboard_write_text(utf8: *const c_char) -> bool;
     fn lr_clipboard_write_png(png_data: *const u8, len: usize) -> bool;
     fn lr_clipboard_write_file_urls(paths: *const *const c_char, count: i32) -> bool;
+
+    fn lr_tray_create(
+        icon_png: *const u8,
+        icon_len: usize,
+        tooltip: *const c_char,
+        show_label: *const c_char,
+        quit_label: *const c_char,
+        cb: LRTrayEventCb,
+        ctx: *mut c_void,
+    ) -> *mut LRTrayHandle;
+    fn lr_tray_set_labels(
+        handle: *mut LRTrayHandle,
+        tooltip: *const c_char,
+        show_label: *const c_char,
+        quit_label: *const c_char,
+    );
+    fn lr_tray_activate_main_window();
+    fn lr_tray_destroy(handle: *mut LRTrayHandle);
 }
 
 impl From<LRPrivacyStatus> for PrivacyStatus {
@@ -288,20 +317,22 @@ extern "C" fn encoded_packet_trampoline(
     if ctx.is_null() || data.is_null() || len == 0 {
         return;
     }
-    let holder = unsafe { &*(ctx as *const PacketCallbackBox) };
-    let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
-    (holder.cb)(EncodedPacket {
-        width,
-        height,
-        pts_us,
-        codec: if is_hevc {
-            VideoCodec::H265AnnexB
-        } else {
-            VideoCodec::H264AnnexB
-        },
-        is_keyframe,
-        data: bytes,
-    });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let holder = unsafe { &*(ctx as *const PacketCallbackBox) };
+        let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
+        (holder.cb)(EncodedPacket {
+            width,
+            height,
+            pts_us,
+            codec: if is_hevc {
+                VideoCodec::H265AnnexB
+            } else {
+                VideoCodec::H264AnnexB
+            },
+            is_keyframe,
+            data: bytes,
+        });
+    }));
 }
 
 /// RAII wrapper around a retained IOSurface-backed NV12 `CVPixelBufferRef`.
@@ -320,15 +351,16 @@ impl MacosNv12Surface {
 
     /// Create zero-copy Metal `R8Unorm` (Y) and `RG8Unorm` (UV) textures directly from the IOSurface.
     /// Returned pointers are `+1` retained (`__bridge_retained`) Objective-C `id<MTLTexture>` objects.
-    pub fn create_metal_nv12_textures(
+    ///
+    /// # Safety
+    /// `mtl_device_ptr` must be a valid Objective-C `id<MTLDevice>` pointer.
+    pub unsafe fn create_metal_nv12_textures(
         &self,
         mtl_device_ptr: *mut c_void,
     ) -> Option<(*mut c_void, *mut c_void)> {
         let mut y_tex: *mut c_void = std::ptr::null_mut();
         let mut uv_tex: *mut c_void = std::ptr::null_mut();
-        let ok = unsafe {
-            lr_metal_create_nv12_textures(mtl_device_ptr, self.pb, &mut y_tex, &mut uv_tex)
-        };
+        let ok = lr_metal_create_nv12_textures(mtl_device_ptr, self.pb, &mut y_tex, &mut uv_tex);
         if ok && !y_tex.is_null() && !uv_tex.is_null() {
             Some((y_tex, uv_tex))
         } else {
@@ -338,7 +370,9 @@ impl MacosNv12Surface {
 
     /// CPU readback helper (BT.709 NV12 -> RGBA) used by tests and non-wgpu fallbacks.
     pub fn to_rgba(&self, width: u32, height: u32) -> Option<Vec<u8>> {
-        let len = (width as usize) * (height as usize) * 4;
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         let mut out = vec![0u8; len];
         let ok = unsafe { lr_cvpixelbuffer_nv12_to_rgba(self.pb, out.as_mut_ptr(), out.len()) };
         ok.then_some(out)
@@ -379,51 +413,47 @@ extern "C" fn decoded_surface_trampoline(
         }
         return;
     }
-    let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
-    slot.last_frame = Some(DecodedFrame {
-        width,
-        height,
-        pts_us,
-        codec: slot.codec,
-        data: FramePixelData::MacosNv12(MacosNv12Surface {
-            pb: cv_pixel_buffer_retained,
-        }),
-    });
-}
-
-#[allow(dead_code)]
-extern "C" fn decoded_frame_trampoline(
-    ctx: *mut c_void,
-    rgba: *const u8,
-    width: u32,
-    height: u32,
-    pts_us: u64,
-) {
-    if ctx.is_null() || rgba.is_null() || width == 0 || height == 0 {
-        return;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
+        slot.last_frame = Some(DecodedFrame {
+            width,
+            height,
+            pts_us,
+            codec: slot.codec,
+            data: FramePixelData::MacosNv12(MacosNv12Surface {
+                pb: cv_pixel_buffer_retained,
+            }),
+        });
+    }));
+    if res.is_err() {
+        unsafe { lr_cvpixelbuffer_release(cv_pixel_buffer_retained) };
     }
-    let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
-    let len = (width as usize) * (height as usize) * 4;
-    let buf = unsafe { slice::from_raw_parts(rgba, len) }.to_vec();
-    slot.last_frame = Some(DecodedFrame {
-        width,
-        height,
-        pts_us,
-        codec: slot.codec,
-        data: FramePixelData::CpuRgba(buf),
-    });
 }
 
-struct EmergencyCallbackBox {
-    cb: Arc<dyn Fn() + Send + Sync + 'static>,
+type SharedHotkeyCallback = parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>;
+
+static EMERGENCY_EXIT_CB: SharedHotkeyCallback = parking_lot::Mutex::new(None);
+
+extern "C" fn emergency_exit_trampoline(_ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = EMERGENCY_EXIT_CB.lock().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }));
 }
 
-extern "C" fn emergency_exit_trampoline(ctx: *mut c_void) {
-    if ctx.is_null() {
-        return;
-    }
-    let holder = unsafe { &*(ctx as *const EmergencyCallbackBox) };
-    (holder.cb)();
+// Serializes hotkey start/stop/drop across generations so an older guard cannot race a newer start.
+static DISCONNECT_HOTKEY_LIFECYCLE: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+static DISCONNECT_HOTKEY_CB: SharedHotkeyCallback = parking_lot::Mutex::new(None);
+
+extern "C" fn disconnect_hotkey_trampoline(_ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = DISCONNECT_HOTKEY_CB.lock().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }));
 }
 
 /// Active ScreenCaptureKit + VideoToolbox capture pipeline handle.
@@ -500,7 +530,8 @@ impl CapturePipeline for MacosCapturePipeline {
         let is_hevc = codec == VideoCodec::H265AnnexB;
         let ok = unsafe { lr_capture_set_codec(self.handle, is_hevc) };
         if ok {
-            self.codec = if is_hevc {
+            let actual_hevc = unsafe { lr_capture_is_hevc(self.handle) };
+            self.codec = if actual_hevc {
                 VideoCodec::H265AnnexB
             } else {
                 VideoCodec::H264AnnexB
@@ -536,7 +567,8 @@ impl Drop for MacosCapturePipeline {
 /// Hardware-accelerated VideoToolbox H.264/H.265 decoder.
 pub struct MacosH264Decoder {
     handle: *mut LRH264Decoder,
-    slot: Box<DecodeOutputSlot>,
+    // Heap-pinned raw pointer avoids Stacked Borrows / noalias invalidation across FFI.
+    slot: *mut DecodeOutputSlot,
     codec: VideoCodec,
 }
 
@@ -550,11 +582,10 @@ impl MacosH264Decoder {
         } else {
             VideoCodec::H264AnnexB
         };
-        let mut slot = Box::new(DecodeOutputSlot {
+        let slot_ptr = Box::into_raw(Box::new(DecodeOutputSlot {
             codec: normalized,
             last_frame: None,
-        });
-        let slot_ptr: *mut DecodeOutputSlot = &mut *slot;
+        }));
         let handle = unsafe {
             lr_h264_decoder_create_nv12(
                 gpu_pref.as_i32(),
@@ -564,6 +595,7 @@ impl MacosH264Decoder {
             )
         };
         if handle.is_null() {
+            unsafe { drop(Box::from_raw(slot_ptr)) };
             return Err(PlatformError::Codec(format!(
                 "failed to create VideoToolbox {} decoder",
                 if is_hevc { "H.265" } else { "H.264" }
@@ -571,7 +603,7 @@ impl MacosH264Decoder {
         }
         Ok(Self {
             handle,
-            slot,
+            slot: slot_ptr,
             codec: normalized,
         })
     }
@@ -589,14 +621,14 @@ impl VideoDecoder for MacosH264Decoder {
         if codec != self.codec {
             return Err(PlatformError::Codec(format!("unexpected codec {:?}", codec)));
         }
-        self.slot.last_frame = None;
+        unsafe { (*self.slot).last_frame = None };
         let ok = unsafe {
             lr_h264_decoder_decode_annexb(self.handle, data.as_ptr(), data.len(), pts_us)
         };
         if !ok {
             return Err(PlatformError::Codec("VideoToolbox decode failed".into()));
         }
-        Ok(self.slot.last_frame.take())
+        Ok(unsafe { (*self.slot).last_frame.take() })
     }
 
     fn decoder_name(&self) -> &'static str {
@@ -614,19 +646,21 @@ impl Drop for MacosH264Decoder {
             unsafe { lr_h264_decoder_destroy(self.handle) };
             self.handle = std::ptr::null_mut();
         }
+        if !self.slot.is_null() {
+            unsafe { drop(Box::from_raw(self.slot)) };
+            self.slot = std::ptr::null_mut();
+        }
     }
 }
 
 /// Native macOS platform backend powered by ScreenCaptureKit, VideoToolbox,
 /// CoreGraphics, AppKit, DisplayServices, and NSPasteboard.
 #[derive(Default)]
-pub struct MacosPlatformBackend {
-    emergency_holder: parking_lot::Mutex<Option<usize>>,
-}
+pub struct MacosPlatformBackend;
 
 impl MacosPlatformBackend {
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
@@ -738,22 +772,13 @@ impl PrivacyController for MacosPlatformBackend {
         block_local_input: bool,
         on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
     ) -> Result<PrivacyStatus, PlatformError> {
-        let holder = Box::new(EmergencyCallbackBox {
-            cb: Arc::from(on_emergency_exit),
-        });
-        let raw = Box::into_raw(holder);
-        {
-            let mut slot = self.emergency_holder.lock();
-            if let Some(old) = slot.replace(raw as usize) {
-                unsafe { drop(Box::from_raw(old as *mut EmergencyCallbackBox)) };
-            }
-        }
+        *EMERGENCY_EXIT_CB.lock() = Some(Arc::from(on_emergency_exit));
         let st = unsafe {
             lr_privacy_enable(
                 display_id,
                 block_local_input,
                 Some(emergency_exit_trampoline),
-                raw as *mut c_void,
+                std::ptr::null_mut(),
             )
         };
         Ok(st.into())
@@ -761,6 +786,7 @@ impl PrivacyController for MacosPlatformBackend {
 
     fn disable(&self) -> Result<PrivacyStatus, PlatformError> {
         let st = unsafe { lr_privacy_disable() };
+        *EMERGENCY_EXIT_CB.lock() = None;
         Ok(st.into())
     }
 
@@ -850,6 +876,15 @@ fn logical_key_to_macos_vk(logical_key: &str) -> Option<u16> {
         "ArrowRight" => 124,
         "ArrowDown" => 125,
         "ArrowUp" => 126,
+        "ShiftLeft" | "Shift" => 56,
+        "ShiftRight" => 60,
+        "ControlLeft" | "Control" => 59,
+        "ControlRight" => 62,
+        "AltLeft" | "Alt" => 58,
+        "AltRight" => 61,
+        "MetaLeft" | "Meta" => 55,
+        "MetaRight" => 54,
+        "CapsLock" => 57,
         _ => return None,
     };
     Some(vk)
@@ -891,7 +926,11 @@ impl InputInjector for MacosPlatformBackend {
             }
             InputEvent::MouseWheel { dx, dy } => unsafe { lr_input_mouse_wheel(*dx, *dy) },
             InputEvent::Key(ev) => {
-                let vk = logical_key_to_macos_vk(&ev.logical_key).unwrap_or(ev.vk_code);
+                let Some(vk) = logical_key_to_macos_vk(&ev.logical_key).or_else(|| {
+                    (ev.logical_key.is_empty() && ev.vk_code < 128).then_some(ev.vk_code)
+                }) else {
+                    return Ok(());
+                };
                 unsafe {
                     lr_input_key(
                         vk,
@@ -909,6 +948,10 @@ impl InputInjector for MacosPlatformBackend {
         } else {
             Err(PlatformError::Input("CGEventPost failed".into()))
         }
+    }
+
+    fn release_all(&self) {
+        unsafe { lr_input_release_all() };
     }
 }
 
@@ -1053,11 +1096,6 @@ impl PlatformBackend for MacosPlatformBackend {
         on_packet: Box<dyn Fn(EncodedPacket) + Send + Sync + 'static>,
     ) -> Result<Box<dyn CapturePipeline>, PlatformError> {
         let is_hevc = codec == VideoCodec::H265AnnexB;
-        let active_codec = if is_hevc {
-            VideoCodec::H265AnnexB
-        } else {
-            VideoCodec::H264AnnexB
-        };
         let cb_box = Box::into_raw(Box::new(PacketCallbackBox { cb: on_packet }));
         let mut err_buf = [0 as c_char; 256];
         let handle = unsafe {
@@ -1084,6 +1122,12 @@ impl PlatformBackend for MacosPlatformBackend {
                 .into_owned();
             return Err(PlatformError::Capture(msg));
         }
+        let actual_hevc = unsafe { lr_capture_is_hevc(handle) };
+        let active_codec = if actual_hevc {
+            VideoCodec::H265AnnexB
+        } else {
+            VideoCodec::H264AnnexB
+        };
         Ok(Box::new(MacosCapturePipeline {
             handle,
             cb_box,
@@ -1147,19 +1191,169 @@ impl PlatformBackend for MacosPlatformBackend {
     fn virtual_gamepad(&self) -> &dyn VirtualGamepad {
         self
     }
+
+    fn set_privacy_hotkey(&self, hotkey: &DisconnectHotkey) {
+        if !hotkey.is_valid() {
+            return;
+        }
+        if let Some(vk) = logical_key_to_macos_vk(&hotkey.key) {
+            let label = CString::new(hotkey.display_string()).unwrap_or_default();
+            unsafe {
+                lr_hotkey_configure(vk, hotkey.mod_bits(), label.as_ptr());
+            }
+        }
+    }
+
+    fn set_privacy_mode(&self, mode: PrivacyDisplayMode) {
+        unsafe { lr_privacy_set_mode(mode.as_i32()) };
+    }
+
+    fn start_disconnect_hotkey(
+        &self,
+        hotkey: &DisconnectHotkey,
+        on_trigger: Box<dyn Fn() + Send + Sync + 'static>,
+    ) -> Option<DisconnectHotkeyGuard> {
+        if !hotkey.is_valid() {
+            return None;
+        }
+        let vk = logical_key_to_macos_vk(&hotkey.key)?;
+        let label = CString::new(hotkey.display_string()).ok()?;
+        let mut gen_guard = DISCONNECT_HOTKEY_LIFECYCLE.lock();
+        *gen_guard += 1;
+        let my_gen = *gen_guard;
+        *DISCONNECT_HOTKEY_CB.lock() = Some(Arc::from(on_trigger));
+        let ok = unsafe {
+            lr_hotkey_start(
+                vk,
+                hotkey.mod_bits(),
+                label.as_ptr(),
+                disconnect_hotkey_trampoline,
+                std::ptr::null_mut(),
+            )
+        };
+        if !ok {
+            *DISCONNECT_HOTKEY_CB.lock() = None;
+            return None;
+        }
+        drop(gen_guard);
+        Some(DisconnectHotkeyGuard::new(move || {
+            let gen_guard = DISCONNECT_HOTKEY_LIFECYCLE.lock();
+            if *gen_guard == my_gen {
+                unsafe { lr_hotkey_stop() };
+                *DISCONNECT_HOTKEY_CB.lock() = None;
+            }
+        }))
+    }
+
+    fn create_system_tray(
+        &self,
+        icon_png: &[u8],
+        labels: &TrayLabels,
+        on_event: Box<dyn Fn(TrayEvent) + Send + Sync + 'static>,
+    ) -> Option<Box<dyn SystemTray>> {
+        let tooltip = CString::new(labels.tooltip.as_str()).ok()?;
+        let show = CString::new(labels.show_window.as_str()).ok()?;
+        let quit = CString::new(labels.quit.as_str()).ok()?;
+        let cb_box = Box::into_raw(Box::new(TrayCallbackBox { cb: on_event }));
+        let handle = unsafe {
+            lr_tray_create(
+                icon_png.as_ptr(),
+                icon_png.len(),
+                tooltip.as_ptr(),
+                show.as_ptr(),
+                quit.as_ptr(),
+                tray_event_trampoline,
+                cb_box as *mut c_void,
+            )
+        };
+        if handle.is_null() {
+            unsafe { drop(Box::from_raw(cb_box)) };
+            return None;
+        }
+        Some(Box::new(MacosSystemTray { handle, cb_box }))
+    }
 }
 
+struct TrayCallbackBox {
+    cb: Box<dyn Fn(TrayEvent) + Send + Sync + 'static>,
+}
+
+extern "C" fn tray_event_trampoline(ctx: *mut c_void, event_kind: i32) {
+    if ctx.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let holder = unsafe { &*(ctx as *const TrayCallbackBox) };
+        let ev = match event_kind {
+            0 => TrayEvent::ShowWindow,
+            1 => TrayEvent::Quit,
+            _ => return,
+        };
+        (holder.cb)(ev);
+    }));
+}
+
+struct MacosSystemTray {
+    handle: *mut LRTrayHandle,
+    cb_box: *mut TrayCallbackBox,
+}
+
+unsafe impl Send for MacosSystemTray {}
+unsafe impl Sync for MacosSystemTray {}
+
+impl SystemTray for MacosSystemTray {
+    fn set_labels(&self, labels: &TrayLabels) {
+        if self.handle.is_null() {
+            return;
+        }
+        let Ok(tooltip) = CString::new(labels.tooltip.as_str()) else {
+            return;
+        };
+        let Ok(show) = CString::new(labels.show_window.as_str()) else {
+            return;
+        };
+        let Ok(quit) = CString::new(labels.quit.as_str()) else {
+            return;
+        };
+        unsafe {
+            lr_tray_set_labels(self.handle, tooltip.as_ptr(), show.as_ptr(), quit.as_ptr());
+        }
+    }
+
+    fn activate_main_window(&self) {
+        unsafe { lr_tray_activate_main_window() };
+    }
+}
+
+impl Drop for MacosSystemTray {
+    fn drop(&mut self) {
+        // Destroy native tray synchronously on main thread before freeing the Rust callback box.
+        if !self.handle.is_null() {
+            unsafe { lr_tray_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        if !self.cb_box.is_null() {
+            unsafe { drop(Box::from_raw(self.cb_box)) };
+            self.cb_box = std::ptr::null_mut();
+        }
+    }
+}
+
+type AudioPacketCallback = Box<dyn Fn(&[i16]) + Send + Sync + 'static>;
+
 struct AudioCallbackBox {
-    cb: Box<dyn Fn(&[i16]) + Send + Sync + 'static>,
+    cb: AudioPacketCallback,
 }
 
 extern "C" fn audio_packet_trampoline(ctx: *mut c_void, pcm: *const i16, frames: usize) {
     if ctx.is_null() || pcm.is_null() || frames == 0 {
         return;
     }
-    let holder = unsafe { &*(ctx as *const AudioCallbackBox) };
-    let slice = unsafe { slice::from_raw_parts(pcm, frames * 2) };
-    (holder.cb)(slice);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let holder = unsafe { &*(ctx as *const AudioCallbackBox) };
+        let slice = unsafe { slice::from_raw_parts(pcm, frames * 2) };
+        (holder.cb)(slice);
+    }));
 }
 
 struct MacosAudioCapture {
@@ -1256,13 +1450,17 @@ impl VirtualGamepad for MacosPlatformBackend {
 
 impl Drop for MacosPlatformBackend {
     fn drop(&mut self) {
+        {
+            let mut gen_guard = DISCONNECT_HOTKEY_LIFECYCLE.lock();
+            *gen_guard += 1;
+            unsafe { lr_hotkey_stop() };
+            *DISCONNECT_HOTKEY_CB.lock() = None;
+        }
         unsafe {
             let _ = lr_privacy_disable();
             lr_restore_all_display_modes();
         }
-        if let Some(old) = self.emergency_holder.lock().take() {
-            unsafe { drop(Box::from_raw(old as *mut EmergencyCallbackBox)) };
-        }
+        *EMERGENCY_EXIT_CB.lock() = None;
     }
 }
 
@@ -1282,9 +1480,9 @@ mod tests {
     }
 
     fn run_videotoolbox_roundtrip(codec: VideoCodec) {
+        type EncodedPacketVec = Vec<(Vec<u8>, u32, u32, u64)>;
         let is_hevc = codec == VideoCodec::H265AnnexB;
-        let packets: Arc<Mutex<Vec<(Vec<u8>, u32, u32, u64)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let packets: Arc<Mutex<EncodedPacketVec>> = Arc::new(Mutex::new(Vec::new()));
         let packets_ptr = Arc::as_ptr(&packets) as *mut c_void;
 
         extern "C" fn capture_pkt(
@@ -1297,7 +1495,7 @@ mod tests {
             _kf: bool,
             _is_hevc: bool,
         ) {
-            let arc = unsafe { &*(ctx as *const Mutex<Vec<(Vec<u8>, u32, u32, u64)>>) };
+            let arc = unsafe { &*(ctx as *const Mutex<EncodedPacketVec>) };
             let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
             arc.lock().unwrap().push((bytes, w, h, pts));
         }
@@ -1347,8 +1545,7 @@ mod tests {
             if let Some(frame) = dec.decode(codec, w, h, pts, &bytes).unwrap() {
                 assert!(frame.is_zero_copy(), "expected zero-copy NV12 CVPixelBuffer");
                 if let FramePixelData::MacosNv12(ref surf) = frame.data {
-                    let (y_tex, uv_tex) = surf
-                        .create_metal_nv12_textures(mtl_dev)
+                    let (y_tex, uv_tex) = unsafe { surf.create_metal_nv12_textures(mtl_dev) }
                         .expect("expected zero-copy Metal IOSurface NV12 textures");
                     unsafe {
                         lr_metal_release_obj(y_tex);

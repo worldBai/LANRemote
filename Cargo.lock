@@ -1951,6 +1951,7 @@ dependencies = [
  "lanremote-protocol",
  "lz4_flex",
  "parking_lot",
+ "png",
  "serde",
  "sha2",
  "thiserror 2.0.21",

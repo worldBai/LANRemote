@@ -27,10 +27,14 @@ pub struct MockSharedState {
     pub mock_gamepad_input: Option<GamepadState>,
 }
 
+type EmergencyExitCallback = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync + 'static>>>>;
+
 /// Deterministic in-memory platform backend for headless tests and non-macOS smoke runs.
 pub struct MockPlatformBackend {
     pub shared: Arc<Mutex<MockSharedState>>,
     privacy_status: Arc<Mutex<PrivacyStatus>>,
+    // Mirror real macOS backend retention so strong sender leaks fail E2E tests.
+    emergency_exit_cb: EmergencyExitCallback,
     clipboard_seq: Arc<AtomicU64>,
     default_width: u32,
     default_height: u32,
@@ -48,6 +52,7 @@ impl MockPlatformBackend {
         Self {
             shared: Arc::new(Mutex::new(shared)),
             privacy_status: Arc::new(Mutex::new(PrivacyStatus::default())),
+            emergency_exit_cb: Arc::new(Mutex::new(None)),
             clipboard_seq: Arc::new(AtomicU64::new(0)),
             default_width: width,
             default_height: height,
@@ -141,8 +146,9 @@ impl PrivacyController for MockPlatformBackend {
         &self,
         _display_id: u32,
         block_local_input: bool,
-        _on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
+        on_emergency_exit: Box<dyn Fn() + Send + Sync + 'static>,
     ) -> Result<PrivacyStatus, PlatformError> {
+        *self.emergency_exit_cb.lock() = Some(on_emergency_exit);
         self.shared.lock().privacy_enable_calls += 1;
         let st = PrivacyStatus {
             active: true,
@@ -155,6 +161,7 @@ impl PrivacyController for MockPlatformBackend {
     }
 
     fn disable(&self) -> Result<PrivacyStatus, PlatformError> {
+        *self.emergency_exit_cb.lock() = None;
         self.shared.lock().privacy_disable_calls += 1;
         let st = PrivacyStatus::default();
         *self.privacy_status.lock() = st;
@@ -206,11 +213,18 @@ impl ClipboardMonitor for MockPlatformBackend {
 
 struct MockCapturePipeline {
     stop_flag: Arc<AtomicBool>,
-    width: Arc<AtomicU32>,
-    height: Arc<AtomicU32>,
+    dims: Arc<AtomicU64>,
     fps: Arc<AtomicU32>,
     shared: Arc<Mutex<MockSharedState>>,
     worker: Option<JoinHandle<()>>,
+}
+
+fn pack_dims(w: u32, h: u32) -> u64 {
+    ((w as u64) << 32) | (h as u64)
+}
+
+fn unpack_dims(v: u64) -> (u32, u32) {
+    ((v >> 32) as u32, v as u32)
 }
 
 impl CapturePipeline for MockCapturePipeline {
@@ -231,8 +245,7 @@ impl CapturePipeline for MockCapturePipeline {
         _bitrate_kbps: u32,
         excluded_window_ids: &[u32],
     ) -> Result<(), PlatformError> {
-        self.width.store(width, Ordering::Relaxed);
-        self.height.store(height, Ordering::Relaxed);
+        self.dims.store(pack_dims(width, height), Ordering::Release);
         if fps > 0 {
             self.fps.store(fps.clamp(1, 240), Ordering::Relaxed);
         }
@@ -318,8 +331,7 @@ impl PlatformBackend for MockPlatformBackend {
         on_packet: Box<dyn Fn(EncodedPacket) + Send + Sync + 'static>,
     ) -> Result<Box<dyn CapturePipeline>, PlatformError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let cur_w = Arc::new(AtomicU32::new(width));
-        let cur_h = Arc::new(AtomicU32::new(height));
+        let cur_dims = Arc::new(AtomicU64::new(pack_dims(width, height)));
         let cur_fps = Arc::new(AtomicU32::new(fps.clamp(1, 240)));
         {
             let mut s = self.shared.lock();
@@ -329,8 +341,7 @@ impl PlatformBackend for MockPlatformBackend {
         }
 
         let stop_clone = Arc::clone(&stop_flag);
-        let w_clone = Arc::clone(&cur_w);
-        let h_clone = Arc::clone(&cur_h);
+        let dims_clone = Arc::clone(&cur_dims);
         let fps_clone = Arc::clone(&cur_fps);
 
         let worker = std::thread::spawn(move || {
@@ -338,15 +349,20 @@ impl PlatformBackend for MockPlatformBackend {
             let start = Instant::now();
             let mut frame_idx = 0u64;
             while !stop_clone.load(Ordering::Relaxed) {
-                let w = w_clone.load(Ordering::Relaxed);
-                let h = h_clone.load(Ordering::Relaxed);
-                let mut rgba = vec![0u8; (w * h * 4) as usize];
+                let (w, h) = unpack_dims(dims_clone.load(Ordering::Acquire));
+                let Some(buf_len) = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|v| v.checked_mul(4))
+                else {
+                    break;
+                };
+                let mut rgba = vec![0u8; buf_len];
                 let shift = (frame_idx * 7) as u32;
                 for y in 0..h {
-                    let row = (y * w * 4) as usize;
+                    let row = (y as usize) * (w as usize) * 4;
                     let g = ((y.wrapping_add(shift)) % 256) as u8;
                     for x in 0..w {
-                        let idx = row + (x * 4) as usize;
+                        let idx = row + (x as usize) * 4;
                         rgba[idx] = ((x.wrapping_add(shift)) % 256) as u8;
                         rgba[idx + 1] = g;
                         rgba[idx + 2] = 160;
@@ -365,8 +381,7 @@ impl PlatformBackend for MockPlatformBackend {
 
         Ok(Box::new(MockCapturePipeline {
             stop_flag,
-            width: cur_w,
-            height: cur_h,
+            dims: cur_dims,
             fps: cur_fps,
             shared: Arc::clone(&self.shared),
             worker: Some(worker),
