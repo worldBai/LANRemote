@@ -25,7 +25,7 @@ pub struct DiscoveredDevice {
 
 impl DiscoveredDevice {
     pub fn endpoint(&self) -> String {
-        format!("{}:{}", self.addr, self.port)
+        std::net::SocketAddr::new(self.addr, self.port).to_string()
     }
 }
 
@@ -41,7 +41,7 @@ pub struct LanDiscovery {
 impl LanDiscovery {
     pub fn new(self_id: String) -> Result<Self> {
         let daemon = ServiceDaemon::new()?;
-        let devices = Arc::new(RwLock::new(HashMap::new()));
+        let devices = Arc::new(RwLock::new(HashMap::<String, DiscoveredDevice>::new()));
         let (events_tx, _) = broadcast::channel(32);
 
         let receiver = daemon.browse(MDNS_SERVICE_TYPE)?;
@@ -66,8 +66,14 @@ impl LanDiscovery {
                             let preferred_ip = info
                                 .get_addresses()
                                 .iter()
-                                .find(|ip| ip.is_ipv4())
+                                .find(|ip| ip.is_ipv4() && !ip.is_loopback() && !is_link_local(ip))
                                 .copied()
+                                .or_else(|| {
+                                    info.get_addresses()
+                                        .iter()
+                                        .find(|ip| !ip.is_loopback() && !is_link_local(ip))
+                                        .copied()
+                                })
                                 .or_else(|| info.get_addresses().iter().next().copied());
                             let Some(addr) = preferred_ip else {
                                 continue;
@@ -101,8 +107,17 @@ impl LanDiscovery {
                             };
                             let snapshot = {
                                 let mut map = dev_map.write();
+                                if !map.contains_key(&id) && map.len() >= 256 {
+                                    if let Some(oldest_k) = map
+                                        .iter()
+                                        .min_by_key(|(_, d)| d.last_seen)
+                                        .map(|(k, _)| k.clone())
+                                    {
+                                        map.remove(&oldest_k);
+                                    }
+                                }
                                 map.insert(id, device);
-                                map.values().cloned().collect::<Vec<_>>()
+                                sorted_snapshot(&map)
                             };
                             let _ = tx.send(snapshot);
                         }
@@ -110,7 +125,7 @@ impl LanDiscovery {
                             let snapshot = {
                                 let mut map = dev_map.write();
                                 map.retain(|_, d| d.fullname != fullname);
-                                map.values().cloned().collect::<Vec<_>>()
+                                sorted_snapshot(&map)
                             };
                             let _ = tx.send(snapshot);
                         }
@@ -139,14 +154,21 @@ impl LanDiscovery {
         has_password: bool,
         resolution: &str,
     ) -> Result<()> {
-        let short_id = &self.self_id[..self.self_id.len().min(8)];
-        let instance_name = format!(
-            "{}-{}",
-            device_name.replace('.', "-").chars().take(24).collect::<String>(),
+        self.unadvertise();
+        let short_id: String = self
+            .self_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(8)
+            .collect();
+        let short_id = if short_id.is_empty() {
+            "node".to_string()
+        } else {
             short_id
-        );
+        };
+        let instance_name = build_instance_name(device_name, &short_id);
         let host_label = format!("lanremote-{short_id}.local.");
-        let fp_short: String = fingerprint.chars().take(16).collect();
+        let fp_full = fingerprint.trim().to_ascii_lowercase();
         let auth = match (has_pin, has_password) {
             (true, true) => "pin,pwd",
             (true, false) => "pin",
@@ -158,7 +180,7 @@ impl LanDiscovery {
             ("name", device_name),
             ("os", os),
             ("ver", "1"),
-            ("fp", fp_short.as_str()),
+            ("fp", fp_full.as_str()),
             ("auth", auth),
             ("res", resolution),
         ];
@@ -200,5 +222,48 @@ impl Drop for LanDiscovery {
     fn drop(&mut self) {
         self.unadvertise();
         let _ = self.daemon.shutdown();
+    }
+}
+
+fn is_link_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn sorted_snapshot(map: &HashMap<String, DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    let mut list: Vec<DiscoveredDevice> = map.values().cloned().collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    list
+}
+
+/// Build a DNS-SD instance label guaranteed to be <= 63 UTF-8 bytes so `mdns-sd` never panics.
+fn build_instance_name(device_name: &str, short_id: &str) -> String {
+    let max_prefix_bytes = 63usize.saturating_sub(1 + short_id.len());
+    let sanitized = device_name.replace('.', "-");
+    let mut prefix = String::new();
+    for ch in sanitized.chars() {
+        let len = ch.len_utf8();
+        if prefix.len() + len > max_prefix_bytes {
+            break;
+        }
+        prefix.push(ch);
+    }
+    if prefix.is_empty() {
+        prefix.push_str("node");
+    }
+    format!("{prefix}-{short_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_name_stays_within_dns_label_byte_limit() {
+        let name = build_instance_name(&"测试设备中文名称".repeat(4), "12345678");
+        assert!(name.len() <= 63, "len={}", name.len());
+        assert!(name.ends_with("-12345678"));
     }
 }

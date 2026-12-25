@@ -2,10 +2,13 @@ use crate::file_transfer::collect_entries;
 use lanremote_platform::{ClipboardContent, ClipboardMonitor};
 use lanremote_protocol::ClipboardMessage;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
+
+const MAX_PENDING_OFFERS: usize = 16;
+const MAX_CLIPBOARD_CONTROL_BYTES: usize = lanremote_protocol::MAX_CONTROL_FRAME_BYTES - 4096;
 
 /// Tracks local clipboard changes, prevents echo loops, and resolves offered file transfers.
 pub struct ClipboardSyncState {
@@ -13,6 +16,7 @@ pub struct ClipboardSyncState {
     last_change_count: u64,
     last_applied_hash: Option<[u8; 32]>,
     outgoing_offers: HashMap<String, Vec<PathBuf>>,
+    offer_order: VecDeque<String>,
 }
 
 impl ClipboardSyncState {
@@ -22,6 +26,7 @@ impl ClipboardSyncState {
             last_change_count: initial_change_count,
             last_applied_hash: None,
             outgoing_offers: HashMap::new(),
+            offer_order: VecDeque::new(),
         }
     }
 
@@ -41,20 +46,40 @@ impl ClipboardSyncState {
         self.last_applied_hash = Some(hash);
 
         match content {
-            ClipboardContent::Text(text) => Some(ClipboardMessage::Text {
-                origin_id: self.node_id.clone(),
-                text,
-            }),
+            ClipboardContent::Text(text) => {
+                if text.len() > MAX_CLIPBOARD_CONTROL_BYTES {
+                    tracing::warn!(
+                        "skipping oversized clipboard text ({} bytes > {} limit)",
+                        text.len(),
+                        MAX_CLIPBOARD_CONTROL_BYTES
+                    );
+                    return None;
+                }
+                Some(ClipboardMessage::Text {
+                    origin_id: self.node_id.clone(),
+                    text,
+                })
+            }
             ClipboardContent::ImagePng {
                 width,
                 height,
                 png_bytes,
-            } => Some(ClipboardMessage::ImagePng {
-                origin_id: self.node_id.clone(),
-                width,
-                height,
-                png_bytes,
-            }),
+            } => {
+                if png_bytes.len() > MAX_CLIPBOARD_CONTROL_BYTES {
+                    tracing::warn!(
+                        "skipping oversized clipboard PNG ({} bytes > {} limit)",
+                        png_bytes.len(),
+                        MAX_CLIPBOARD_CONTROL_BYTES
+                    );
+                    return None;
+                }
+                Some(ClipboardMessage::ImagePng {
+                    origin_id: self.node_id.clone(),
+                    width,
+                    height,
+                    png_bytes,
+                })
+            }
             ClipboardContent::Files(paths) => {
                 let (entries, total_bytes) = collect_entries(&paths).ok()?;
                 if entries.is_empty() {
@@ -62,6 +87,12 @@ impl ClipboardSyncState {
                 }
                 let transfer_id = Uuid::new_v4().to_string();
                 self.outgoing_offers.insert(transfer_id.clone(), paths);
+                self.offer_order.push_back(transfer_id.clone());
+                while self.offer_order.len() > MAX_PENDING_OFFERS {
+                    if let Some(old_id) = self.offer_order.pop_front() {
+                        self.outgoing_offers.remove(&old_id);
+                    }
+                }
                 Some(ClipboardMessage::FileOffer {
                     origin_id: self.node_id.clone(),
                     transfer_id,
@@ -85,9 +116,10 @@ impl ClipboardSyncState {
         self.last_change_count = monitor.change_count();
     }
 
-    /// Take the local paths registered for an outgoing `FileOffer` transfer ID.
+    /// Take and consume the local paths registered for an outgoing `FileOffer` transfer ID.
     pub fn take_offer(&mut self, transfer_id: &str) -> Option<Vec<PathBuf>> {
-        self.outgoing_offers.get(transfer_id).cloned()
+        self.offer_order.retain(|id| id != transfer_id);
+        self.outgoing_offers.remove(transfer_id)
     }
 }
 

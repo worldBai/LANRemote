@@ -3,13 +3,58 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, ServerConfig, TransportConfig};
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::DigitallySignedStruct;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
+
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tls");
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}", Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to rename into {}", path.display()));
+    }
+    Ok(())
+}
 
 /// Self-signed TLS 1.3 identity with persistent SHA-256 fingerprint pinning.
 #[derive(Clone)]
@@ -22,7 +67,14 @@ pub struct TlsIdentity {
 impl TlsIdentity {
     pub fn generate_ephemeral(device_name: &str) -> Result<Self> {
         let mut names = vec!["localhost".to_string(), "lanremote.local".to_string()];
-        if !device_name.is_empty() {
+        // rcgen only accepts valid ASCII DNS names (Ia5String) in SAN entries.
+        let is_ascii_dns = !device_name.is_empty()
+            && device_name.len() <= 63
+            && device_name.is_ascii()
+            && device_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+        if is_ascii_dns && !names.iter().any(|n| n.eq_ignore_ascii_case(device_name)) {
             names.push(device_name.to_string());
         }
         let CertifiedKey { cert, key_pair } =
@@ -44,16 +96,19 @@ impl TlsIdentity {
         if cert_path.exists() && key_path.exists() {
             let cert_der = fs::read(&cert_path)?;
             let key_der = fs::read(&key_path)?;
-            let fingerprint = cert_sha256_hex(&cert_der);
-            return Ok(Self {
+            let id = Self {
+                fingerprint: cert_sha256_hex(&cert_der),
                 cert_der,
                 key_der,
-                fingerprint,
-            });
+            };
+            // Fail clearly if a persisted cert/key pair is truncated or mismatched.
+            id.build_server_config()
+                .context("persisted TLS identity is corrupt or mismatched")?;
+            return Ok(id);
         }
         let id = Self::generate_ephemeral(device_name)?;
-        fs::write(&cert_path, &id.cert_der)?;
-        fs::write(&key_path, &id.key_der)?;
+        write_atomic_0600(&cert_path, &id.cert_der)?;
+        write_atomic_0600(&key_path, &id.key_der)?;
         Ok(id)
     }
 
@@ -61,7 +116,9 @@ impl TlsIdentity {
         crate::init_crypto();
         let certs = vec![CertificateDer::from(self.cert_der.clone())];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
-        let mut tls_cfg = rustls::ServerConfig::builder()
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .context("failed to configure TLS versions")?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .context("invalid server TLS certificate")?;
@@ -81,22 +138,45 @@ pub fn cert_sha256_hex(cert_der: &[u8]) -> String {
 }
 
 pub fn short_fingerprint(fp: &str) -> String {
-    if fp.len() <= 16 {
+    let count = fp.chars().count();
+    if count <= 16 {
         fp.to_string()
     } else {
-        format!("{}…{}", &fp[..8], &fp[fp.len() - 8..])
+        let prefix: String = fp.chars().take(8).collect();
+        let suffix: String = fp.chars().skip(count - 8).collect();
+        format!("{prefix}…{suffix}")
     }
 }
 
+pub fn normalize_expected_fingerprint(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "null")
+}
+
+/// Minimum accepted fingerprint prefix length (supports legacy 16-char mDNS TXT prefixes).
+const MIN_FINGERPRINT_PREFIX_LEN: usize = 16;
+
 pub fn build_client_config(expected_fingerprint: Option<String>) -> Result<ClientConfig> {
+    build_client_config_with_verifier(expected_fingerprint).map(|(cfg, _)| cfg)
+}
+
+pub fn build_client_config_with_verifier(
+    expected_fingerprint: Option<String>,
+) -> Result<(ClientConfig, Arc<FingerprintVerifier>)> {
     crate::init_crypto();
+    let provider = ring_provider();
     let verifier = Arc::new(FingerprintVerifier {
-        expected_fingerprint: expected_fingerprint.map(|s| s.to_lowercase()),
+        expected_fingerprint: normalize_expected_fingerprint(expected_fingerprint),
         observed_fingerprint: Arc::new(parking_lot::Mutex::new(None)),
+        algorithms: provider.signature_verification_algorithms,
     });
-    let mut tls_cfg = rustls::ClientConfig::builder()
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("failed to configure TLS versions")?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
+        .with_custom_certificate_verifier(
+            Arc::clone(&verifier) as Arc<dyn rustls::client::danger::ServerCertVerifier>
+        )
         .with_no_client_auth();
     tls_cfg.alpn_protocols = vec![b"lanremote/1".to_vec()];
 
@@ -104,7 +184,7 @@ pub fn build_client_config(expected_fingerprint: Option<String>) -> Result<Clien
         .context("failed to create QUIC client TLS config")?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(Arc::new(low_latency_transport()));
-    Ok(client_cfg)
+    Ok((client_cfg, verifier))
 }
 
 fn low_latency_transport() -> TransportConfig {
@@ -129,17 +209,24 @@ fn low_latency_transport() -> TransportConfig {
     cfg.datagram_send_buffer_size(64 * 1024);
     cfg.max_concurrent_bidi_streams(64u32.into());
     cfg.max_concurrent_uni_streams(256u32.into());
-    // Cap per-stream receive window to 1 MiB to avoid stale video queuing under Wi-Fi jitter.
-    cfg.stream_receive_window((1024 * 1024u32).into());
+    // Cap per-stream receive window to 4 MiB so 4K@120fps bursts don't stall on flow control.
+    cfg.stream_receive_window((4 * 1024 * 1024u32).into());
     cfg.receive_window((32 * 1024 * 1024u32).into());
     cfg.send_window(32 * 1024 * 1024u64);
     cfg
 }
 
 #[derive(Debug)]
-struct FingerprintVerifier {
+pub struct FingerprintVerifier {
     expected_fingerprint: Option<String>,
     observed_fingerprint: Arc<parking_lot::Mutex<Option<String>>>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl FingerprintVerifier {
+    pub fn observed_fingerprint(&self) -> Option<String> {
+        self.observed_fingerprint.lock().clone()
+    }
 }
 
 impl ServerCertVerifier for FingerprintVerifier {
@@ -154,7 +241,13 @@ impl ServerCertVerifier for FingerprintVerifier {
         let fp = cert_sha256_hex(end_entity.as_ref());
         *self.observed_fingerprint.lock() = Some(fp.clone());
         if let Some(expected) = &self.expected_fingerprint {
-            // Allow prefix match when mDNS TXT carries truncated fingerprint
+            let valid_hex = expected.bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_hex || expected.len() < MIN_FINGERPRINT_PREFIX_LEN || expected.len() > 64 {
+                return Err(rustls::Error::General(format!(
+                    "invalid expected TLS fingerprint format/length: {expected}"
+                )));
+            }
+            // Allow prefix match (>= 16 hex chars) for legacy mDNS TXT records.
             if !fp.eq_ignore_ascii_case(expected) && !fp.starts_with(expected) {
                 return Err(rustls::Error::General(format!(
                     "TLS fingerprint mismatch: expected {expected}, got {fp}"
@@ -166,25 +259,89 @@ impl ServerCertVerifier for FingerprintVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_expected_fingerprint_drops_empty_and_null_literal() {
+        assert_eq!(normalize_expected_fingerprint(None), None);
+        assert_eq!(normalize_expected_fingerprint(Some("".into())), None);
+        assert_eq!(normalize_expected_fingerprint(Some("   ".into())), None);
+        assert_eq!(normalize_expected_fingerprint(Some("null".into())), None);
+        assert_eq!(normalize_expected_fingerprint(Some("NULL".into())), None);
+        assert_eq!(normalize_expected_fingerprint(Some(" Null ".into())), None);
+        assert_eq!(
+            normalize_expected_fingerprint(Some("  AbCdEf0123  ".into())),
+            Some("abcdef0123".into())
+        );
+    }
+
+    #[test]
+    fn short_fingerprint_handles_multibyte_utf8() {
+        let s = "中文指纹测试超过十六个字符的一段文本测试内容";
+        let out = short_fingerprint(s);
+        assert!(out.contains('…'));
+    }
+
+    #[test]
+    fn verifier_rejects_short_and_non_hex_fingerprints() {
+        let id = TlsIdentity::generate_ephemeral("test-node").unwrap();
+        let cert = CertificateDer::from(id.cert_der.clone());
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let algorithms = ring_provider().signature_verification_algorithms;
+
+        for bad in [&id.fingerprint[..8], "not-valid-hex-123456"] {
+            let v = FingerprintVerifier {
+                expected_fingerprint: Some(bad.to_string()),
+                observed_fingerprint: Arc::new(parking_lot::Mutex::new(None)),
+                algorithms,
+            };
+            assert!(v
+                .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+                .is_err());
+        }
+
+        let exact_verifier = FingerprintVerifier {
+            expected_fingerprint: Some(id.fingerprint.clone()),
+            observed_fingerprint: Arc::new(parking_lot::Mutex::new(None)),
+            algorithms,
+        };
+        assert!(exact_verifier
+            .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+            .is_ok());
+
+        // load_or_create rejects corrupt persisted keypair files.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("cert.der"), &id.cert_der).unwrap();
+        std::fs::write(tmp.path().join("key.der"), b"truncated-key").unwrap();
+        assert!(TlsIdentity::load_or_create(tmp.path(), "test-node").is_err());
+    }
+
+    #[test]
+    fn generate_ephemeral_allows_non_ascii_device_name() {
+        let id = TlsIdentity::generate_ephemeral("白’s MacBook 中文").unwrap();
+        assert_eq!(id.fingerprint.len(), 64);
     }
 }

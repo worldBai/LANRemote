@@ -95,6 +95,10 @@ impl AuthManager {
 
     pub fn check_rate_limit(&self, ip: IpAddr) -> Result<(), AuthFailureReason> {
         let mut st = self.state.lock();
+        if st.failures.len() > 256 {
+            st.failures
+                .retain(|_, (_, since)| since.elapsed() < RATE_LIMIT_WINDOW);
+        }
         if let Some((count, since)) = st.failures.get(&ip).copied() {
             let elapsed = since.elapsed();
             if count >= MAX_FAILED_ATTEMPTS && elapsed < RATE_LIMIT_WINDOW {
@@ -109,53 +113,125 @@ impl AuthManager {
         Ok(())
     }
 
+    /// Reserve an auth attempt slot atomically before running expensive verification.
+    /// Increments the failure counter upfront so parallel attempts cannot bypass rate limiting;
+    /// callers clear it on success.
+    fn reserve_attempt(&self, ip: IpAddr) -> Result<(bool, String, Option<String>), AuthFailureReason> {
+        let mut st = self.state.lock();
+        if st.failures.len() > 256 {
+            st.failures
+                .retain(|_, (_, since)| since.elapsed() < RATE_LIMIT_WINDOW);
+        }
+        if let Some((count, since)) = st.failures.get(&ip).copied() {
+            let elapsed = since.elapsed();
+            if count >= MAX_FAILED_ATTEMPTS && elapsed < RATE_LIMIT_WINDOW {
+                return Err(AuthFailureReason::RateLimited {
+                    retry_after_secs: (RATE_LIMIT_WINDOW - elapsed).as_secs().max(1),
+                });
+            }
+            if elapsed >= RATE_LIMIT_WINDOW {
+                st.failures.remove(&ip);
+            }
+        }
+        let entry = st.failures.entry(ip).or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        // Anchor lockout window to the most recent failure so staggered guesses get a full lockout.
+        entry.1 = Instant::now();
+        Ok((st.pin_enabled, st.pin.clone(), st.password_hash.clone()))
+    }
+
     pub fn verify_credentials(
         &self,
         ip: IpAddr,
         creds: &AuthCredentials,
     ) -> Result<bool, AuthFailureReason> {
-        self.check_rate_limit(ip)?;
-        let (pin_enabled, pin, pwd_hash) = {
-            let st = self.state.lock();
-            (st.pin_enabled, st.pin.clone(), st.password_hash.clone())
-        };
+        let (pin_enabled, pin, pwd_hash) = self.reserve_attempt(ip)?;
+        self.check_credentials_inner(ip, creds, pin_enabled, &pin, pwd_hash.as_deref())
+    }
 
+    /// Async verification that offloads Argon2id password verification to `spawn_blocking`.
+    pub async fn verify_credentials_async(
+        &self,
+        ip: IpAddr,
+        creds: AuthCredentials,
+    ) -> Result<bool, AuthFailureReason> {
+        let (pin_enabled, pin, pwd_hash) = self.reserve_attempt(ip)?;
         match creds {
             AuthCredentials::Pin { code, .. } => {
                 if !pin_enabled {
+                    self.undo_reserved_failure(ip);
                     return Err(AuthFailureReason::MethodDisabled);
                 }
                 if constant_time_eq(code.trim().as_bytes(), pin.as_bytes()) {
                     self.clear_failures(ip);
-                    // Returns Ok(true) when host UI approval is still needed
                     Ok(!self.auto_approve_pin)
                 } else {
-                    self.record_failure(ip);
                     Err(AuthFailureReason::InvalidPin)
                 }
             }
             AuthCredentials::Password { password, .. } => {
                 let Some(hash) = pwd_hash else {
+                    self.undo_reserved_failure(ip);
                     return Err(AuthFailureReason::MethodDisabled);
                 };
-                if verify_password(password, &hash) {
+                let ok = tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+                    .await
+                    .unwrap_or(false);
+                if ok {
                     self.clear_failures(ip);
-                    Ok(false) // Unattended password requires no interactive prompt
+                    Ok(false)
                 } else {
-                    self.record_failure(ip);
                     Err(AuthFailureReason::InvalidPassword)
                 }
             }
         }
     }
 
-    fn record_failure(&self, ip: IpAddr) {
+    fn check_credentials_inner(
+        &self,
+        ip: IpAddr,
+        creds: &AuthCredentials,
+        pin_enabled: bool,
+        pin: &str,
+        pwd_hash: Option<&str>,
+    ) -> Result<bool, AuthFailureReason> {
+        match creds {
+            AuthCredentials::Pin { code, .. } => {
+                if !pin_enabled {
+                    self.undo_reserved_failure(ip);
+                    return Err(AuthFailureReason::MethodDisabled);
+                }
+                if constant_time_eq(code.trim().as_bytes(), pin.as_bytes()) {
+                    self.clear_failures(ip);
+                    // Returns Ok(true) when host UI approval is still needed.
+                    Ok(!self.auto_approve_pin)
+                } else {
+                    Err(AuthFailureReason::InvalidPin)
+                }
+            }
+            AuthCredentials::Password { password, .. } => {
+                let Some(hash) = pwd_hash else {
+                    self.undo_reserved_failure(ip);
+                    return Err(AuthFailureReason::MethodDisabled);
+                };
+                if verify_password(password, hash) {
+                    self.clear_failures(ip);
+                    Ok(false) // Unattended password requires no interactive prompt.
+                } else {
+                    Err(AuthFailureReason::InvalidPassword)
+                }
+            }
+        }
+    }
+
+    fn undo_reserved_failure(&self, ip: IpAddr) {
         let mut st = self.state.lock();
-        let entry = st.failures.entry(ip).or_insert((0, Instant::now()));
-        if entry.1.elapsed() >= RATE_LIMIT_WINDOW {
-            *entry = (1, Instant::now());
-        } else {
-            entry.0 += 1;
+        if let Some((count, _)) = st.failures.get_mut(&ip) {
+            if *count <= 1 {
+                st.failures.remove(&ip);
+            } else {
+                *count -= 1;
+            }
         }
     }
 
@@ -165,7 +241,7 @@ impl AuthManager {
 }
 
 pub fn generate_pin() -> String {
-    let n: u32 = rand::thread_rng().gen_range(0..1_000_000);
+    let n: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
     format!("{n:06}")
 }
 
@@ -193,4 +269,44 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_window_resets_to_latest_failure() {
+        let auth = AuthManager::new(true, None, false);
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let bad = AuthCredentials::Pin {
+            code: "000000".into(),
+            client_name: "attacker".into(),
+        };
+        auth.set_pin_for_test("123456");
+
+        // Simulate first failure 25s ago, then 4 more right now: lockout must still be ~30s.
+        for _ in 0..4 {
+            assert!(matches!(
+                auth.verify_credentials(ip, &bad),
+                Err(AuthFailureReason::InvalidPin)
+            ));
+        }
+        if let Some((_, since)) = auth.state.lock().failures.get_mut(&ip) {
+            *since = Instant::now() - Duration::from_secs(25);
+        }
+        assert!(matches!(
+            auth.verify_credentials(ip, &bad),
+            Err(AuthFailureReason::InvalidPin)
+        ));
+        match auth.verify_credentials(ip, &bad) {
+            Err(AuthFailureReason::RateLimited { retry_after_secs }) => {
+                assert!(
+                    retry_after_secs >= 25,
+                    "expected full lockout window, got {retry_after_secs}s"
+                );
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
 }

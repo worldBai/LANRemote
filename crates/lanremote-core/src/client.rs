@@ -1,6 +1,9 @@
 use crate::clipboard_sync::ClipboardSyncState;
-use crate::file_transfer::{receive_files_from_stream, send_files_over_quic, TransferProgress};
-use crate::tls::build_client_config;
+use crate::file_transfer::{
+    receive_files_from_stream, send_files_over_quic, ReceiveLimits, TransferProgress,
+    DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_MAX_TRANSFER_ENTRIES,
+};
+use crate::tls::{build_client_config_with_verifier, FingerprintVerifier};
 use anyhow::{anyhow, Context, Result};
 use lanremote_platform::{
     AudioPlayer, ClipboardContent, DecodedFrame, GpuPreference, PlatformBackend, VideoDecoder,
@@ -9,10 +12,12 @@ use lanremote_protocol::{
     read_frame, read_video_frame, unpack_audio_datagram, write_frame, AuthCredentials,
     AuthFailureReason, ClipboardMessage, ControlMessage, DisplayDescriptor, FileEntryMeta,
     GamepadState, HostInfo, InputEvent, ResolutionMode, ResolutionRequest, StreamKind, VideoCodec,
-    AUDIO_DGRAM_TAG, MOUSE_MOVE_SEQ_DGRAM_TAG, MOUSE_REL_DGRAM_TAG, PROTOCOL_VERSION,
+    AUDIO_DGRAM_TAG, DGRAM_TAG_PING, DGRAM_TAG_PONG, MOUSE_MOVE_SEQ_DGRAM_TAG, MOUSE_REL_DGRAM_TAG,
+    PROTOCOL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use quinn::{Connection, Endpoint};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -21,6 +26,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
+
+fn push_client_task(tasks: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>, h: tokio::task::JoinHandle<()>) {
+    let mut guard = tasks.lock();
+    guard.retain(|t| !t.is_finished());
+    guard.push(h);
+}
 
 /// Client session options configuring codec GPU preference and gaming features.
 #[derive(Debug, Clone)]
@@ -96,10 +107,39 @@ pub enum ClientEvent {
     Disconnected(String),
 }
 
+const MAX_APPROVED_TRANSFERS: usize = 64;
+
+#[derive(Default)]
+struct TransferAllowlist {
+    approved: HashMap<String, u64>,
+    order: VecDeque<String>,
+}
+
+impl TransferAllowlist {
+    fn approve(&mut self, id: String, max_bytes: u64) {
+        if !self.approved.contains_key(&id) {
+            self.order.push_back(id.clone());
+            while self.order.len() > MAX_APPROVED_TRANSFERS {
+                if let Some(old) = self.order.pop_front() {
+                    self.approved.remove(&old);
+                }
+            }
+        }
+        self.approved.insert(id, max_bytes);
+    }
+
+    fn take(&mut self, id: &str) -> Option<u64> {
+        self.order.retain(|x| x != id);
+        self.approved.remove(id)
+    }
+}
+
 /// Active client connection to a remote LANRemote host.
 pub struct LanRemoteClient {
+    rt: tokio::runtime::Handle,
     conn: Connection,
     endpoint: Endpoint,
+    verifier: Arc<FingerprintVerifier>,
     ctrl_out_tx: mpsc::UnboundedSender<ControlMessage>,
     input_out_tx: mpsc::UnboundedSender<InputEvent>,
     mouse_seq: AtomicU32,
@@ -107,10 +147,16 @@ pub struct LanRemoteClient {
     frame_seq: Arc<AtomicU64>,
     telemetry: Arc<RwLock<ClientTelemetry>>,
     connected: Arc<AtomicBool>,
+    cleaned_up: AtomicBool,
     receive_dir: PathBuf,
     xfer_tx: mpsc::UnboundedSender<TransferProgress>,
     audio_player: Option<Arc<dyn AudioPlayer>>,
     audio_enabled: Arc<AtomicBool>,
+    approved_transfers: Arc<Mutex<HashMap<String, u64>>>,
+    approved_order: Arc<Mutex<VecDeque<String>>>,
+    pending_offer_sizes: Arc<Mutex<TransferAllowlist>>,
+    max_receive_bytes: u64,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl LanRemoteClient {
@@ -126,103 +172,164 @@ impl LanRemoteClient {
         event_tx: mpsc::UnboundedSender<ClientEvent>,
         on_frame_wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) -> Result<Self> {
+        let rt = tokio::runtime::Handle::current();
         let receive_dir = options.receive_dir;
         let clipboard_auto_sync_mb = options.clipboard_auto_sync_mb;
         let gpu_pref = options.gpu_pref;
         let enable_audio = options.enable_audio;
         let enable_gamepad = options.enable_gamepad;
-        let client_cfg = build_client_config(expected_fingerprint)?;
+        let (client_cfg, verifier) = build_client_config_with_verifier(expected_fingerprint)?;
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let mut endpoint = Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_cfg);
 
-        let connecting = endpoint
-            .connect(server_addr, "lanremote.local")
-            .context("QUIC connect failed")?;
-        let conn = tokio::time::timeout(Duration::from_secs(8), connecting)
-            .await
-            .map_err(|_| {
-                anyhow!("连接超时 ({server_addr})：请确认远端 LANRemote 已启动且 IP/端口正确")
-            })?
-            .context("QUIC handshake failed")?;
+        let connecting = match endpoint.connect(server_addr, "lanremote.local") {
+            Ok(c) => c,
+            Err(e) => {
+                endpoint.close(0u32.into(), b"connect failed");
+                return Err(e).context("QUIC connect failed");
+            }
+        };
+        let conn = match tokio::time::timeout(Duration::from_secs(8), connecting).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                endpoint.close(0u32.into(), b"handshake failed");
+                return Err(e).context("QUIC handshake failed");
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"connect timeout");
+                return Err(anyhow!(
+                    "连接超时 ({server_addr})：请确认远端 LANRemote 已启动且 IP/端口正确"
+                ));
+            }
+        };
 
-        let (mut ctrl_send, mut ctrl_recv) = conn
-            .open_bi()
-            .await
-            .context("failed to open control stream")?;
-        ctrl_send.write_u8(StreamKind::Control as u8).await?;
+        let auth_res = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut s, mut r) = conn.open_bi().await.context("failed to open control stream")?;
+            s.write_u8(StreamKind::Control as u8).await?;
+            write_frame(
+                &mut s,
+                &ControlMessage::AuthHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_id: client_id.clone(),
+                    client_name,
+                },
+            )
+            .await?;
+            let challenge: ControlMessage =
+                lanremote_protocol::read_frame_with_limit(&mut r, 4096).await?;
+            if !matches!(challenge, ControlMessage::AuthChallenge { .. }) {
+                return Err(anyhow!("unexpected handshake response from host"));
+            }
+            write_frame(&mut s, &ControlMessage::AuthSubmit { credentials }).await?;
+            Ok::<_, anyhow::Error>((s, r))
+        })
+        .await;
+        let (mut ctrl_send, mut ctrl_recv) = match auth_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                conn.close(1u32.into(), b"auth handshake failed");
+                endpoint.close(1u32.into(), b"auth handshake failed");
+                return Err(e);
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"auth handshake timeout");
+                endpoint.close(1u32.into(), b"auth handshake timeout");
+                return Err(anyhow!("认证握手超时 ({server_addr})"));
+            }
+        };
 
-        // 1. Auth handshake
-        write_frame(
-            &mut ctrl_send,
-            &ControlMessage::AuthHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_id: client_id.clone(),
-                client_name,
-            },
+        let result: ControlMessage = match tokio::time::timeout(
+            Duration::from_secs(70),
+            lanremote_protocol::read_frame_with_limit(&mut ctrl_recv, 4096),
         )
-        .await?;
-
-        let challenge: ControlMessage = read_frame(&mut ctrl_recv).await?;
-        if !matches!(challenge, ControlMessage::AuthChallenge { .. }) {
-            return Err(anyhow!("unexpected handshake response from host"));
-        }
-
-        write_frame(&mut ctrl_send, &ControlMessage::AuthSubmit { credentials }).await?;
-
-        let result: ControlMessage = read_frame(&mut ctrl_recv).await?;
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                conn.close(1u32.into(), b"auth result read failed");
+                endpoint.close(1u32.into(), b"auth result read failed");
+                return Err(e.into());
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"auth result timeout");
+                endpoint.close(1u32.into(), b"auth result timeout");
+                return Err(anyhow!("等待主机认证响应超时"));
+            }
+        };
         match result {
             ControlMessage::AuthResult { ok: true, .. } => {}
             ControlMessage::AuthResult { ok: false, reason } => {
                 let msg = format_auth_error(reason);
                 conn.close(1u32.into(), b"auth failed");
+                endpoint.close(1u32.into(), b"auth failed");
                 return Err(anyhow!(msg));
             }
-            _ => return Err(anyhow!("invalid AuthResult from host")),
+            _ => {
+                conn.close(1u32.into(), b"invalid auth result");
+                endpoint.close(1u32.into(), b"invalid auth result");
+                return Err(anyhow!("invalid AuthResult from host"));
+            }
         }
+
+        let tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let approved_transfers = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+        let approved_order = Arc::new(Mutex::new(VecDeque::<String>::new()));
+        let pending_offer_sizes = Arc::new(Mutex::new(TransferAllowlist::default()));
 
         let _ = ctrl_send.set_priority(50);
         let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let writer_tx_copy = ctrl_out_tx.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = ctrl_out_rx.recv().await {
-                if write_frame(&mut ctrl_send, &msg).await.is_err() {
-                    break;
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                while let Some(msg) = ctrl_out_rx.recv().await {
+                    match write_frame(&mut ctrl_send, &msg).await {
+                        Ok(()) => {}
+                        Err(lanremote_protocol::ProtocolError::FrameTooLarge { len, max }) => {
+                            tracing::warn!("dropping oversized client control frame ({len} > {max})");
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
                 }
-            }
-        });
+            }),
+        );
 
         // Dedicated highest-priority unidirectional input stream (zero HoL behind clipboard/control RPCs)
         let (input_out_tx, mut input_out_rx) = mpsc::unbounded_channel::<InputEvent>();
         let input_conn = conn.clone();
         let input_fallback_tx = ctrl_out_tx.clone();
-        tokio::spawn(async move {
-            let mut input_send = match input_conn.open_uni().await {
-                Ok(mut s) => {
-                    let _ = s.set_priority(100);
-                    if s.write_u8(StreamKind::Input as u8).await.is_ok() {
-                        Some(s)
-                    } else {
-                        None
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                let mut input_send = match input_conn.open_uni().await {
+                    Ok(mut s) => {
+                        let _ = s.set_priority(100);
+                        if s.write_u8(StreamKind::Input as u8).await.is_ok() {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                };
+                while let Some(ev) = input_out_rx.recv().await {
+                    if let Some(s) = input_send.as_mut() {
+                        if write_frame(s, &ev).await.is_ok() {
+                            continue;
+                        }
+                        input_send = None;
+                    }
+                    if input_fallback_tx
+                        .send(ControlMessage::Input(ev))
+                        .is_err()
+                    {
+                        break;
                     }
                 }
-                Err(_) => None,
-            };
-            while let Some(ev) = input_out_rx.recv().await {
-                if let Some(s) = input_send.as_mut() {
-                    if write_frame(s, &ev).await.is_ok() {
-                        continue;
-                    }
-                    input_send = None;
-                }
-                if input_fallback_tx
-                    .send(ControlMessage::Input(ev))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+            }),
+        );
 
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_seq = Arc::new(AtomicU64::new(0));
@@ -268,39 +375,45 @@ impl LanRemoteClient {
 
         let (xfer_tx, mut xfer_rx) = mpsc::unbounded_channel::<TransferProgress>();
         let ev_xfer = event_tx.clone();
-        tokio::spawn(async move {
-            while let Some(p) = xfer_rx.recv().await {
-                let _ = ev_xfer.send(ClientEvent::TransferProgress(p));
-            }
-        });
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                while let Some(p) = xfer_rx.recv().await {
+                    let _ = ev_xfer.send(ClientEvent::TransferProgress(p));
+                }
+            }),
+        );
 
         // Unreliable datagram Ping/Pong fast path (200ms cadence, monotonic clock, zero HoL)
         let session_start = Instant::now();
         let ping_conn = conn.clone();
         let ping_tx = ctrl_out_tx.clone();
         let ping_connected = Arc::clone(&connected);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(200));
-            while ping_connected.load(Ordering::Relaxed) {
-                ticker.tick().await;
-                let ts_us = session_start.elapsed().as_micros() as u64;
-                let mut dgram = [0u8; 9];
-                dgram[0] = 0x01;
-                dgram[1..9].copy_from_slice(&ts_us.to_be_bytes());
-                if ping_conn
-                    .send_datagram(bytes::Bytes::copy_from_slice(&dgram))
-                    .is_err()
-                {
-                    let wall_us = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_micros() as u64)
-                        .unwrap_or(0);
-                    if ping_tx.send(ControlMessage::Ping { ts_us: wall_us }).is_err() {
-                        break;
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(200));
+                while ping_connected.load(Ordering::Relaxed) {
+                    ticker.tick().await;
+                    let ts_us = session_start.elapsed().as_micros() as u64;
+                    let mut dgram = [0u8; 9];
+                    dgram[0] = DGRAM_TAG_PING;
+                    dgram[1..9].copy_from_slice(&ts_us.to_be_bytes());
+                    if ping_conn
+                        .send_datagram(bytes::Bytes::copy_from_slice(&dgram))
+                        .is_err()
+                    {
+                        let wall_us = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_micros() as u64)
+                            .unwrap_or(0);
+                        if ping_tx.send(ControlMessage::Ping { ts_us: wall_us }).is_err() {
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            }),
+        );
 
         let pong_conn = conn.clone();
         let pong_tel = Arc::clone(&telemetry);
@@ -308,40 +421,51 @@ impl LanRemoteClient {
         let dgram_audio_player = audio_player.clone();
         let dgram_audio_flag = Arc::clone(&audio_enabled);
         let dgram_audio_bytes = Arc::clone(&audio_bytes_acc);
-        tokio::spawn(async move {
-            while pong_connected.load(Ordering::Relaxed) {
-                let Ok(pkt) = pong_conn.read_datagram().await else {
-                    break;
-                };
-                if pkt.len() == 9 && pkt[0] == 0x02 {
-                    let sent_us = u64::from_be_bytes([
-                        pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7], pkt[8],
-                    ]);
-                    let now_us = session_start.elapsed().as_micros() as u64;
-                    if now_us >= sent_us {
-                        let rtt = (now_us - sent_us) as f32 / 1000.0;
-                        let mut t = pong_tel.write();
-                        t.rtt_ms = rtt;
-                        if t.min_rtt_ms == 0.0 || rtt < t.min_rtt_ms {
-                            t.min_rtt_ms = rtt;
-                        }
-                    }
-                } else if !pkt.is_empty() && pkt[0] == AUDIO_DGRAM_TAG {
-                    if let Some((_seq, _codec, pcm)) = unpack_audio_datagram(&pkt) {
-                        dgram_audio_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                        {
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                let mut last_audio_seq: Option<u32> = None;
+                while pong_connected.load(Ordering::Relaxed) {
+                    let Ok(pkt) = pong_conn.read_datagram().await else {
+                        break;
+                    };
+                    if pkt.len() == 9 && pkt[0] == DGRAM_TAG_PONG {
+                        let sent_us = u64::from_be_bytes([
+                            pkt[1], pkt[2], pkt[3], pkt[4], pkt[5], pkt[6], pkt[7], pkt[8],
+                        ]);
+                        let now_us = session_start.elapsed().as_micros() as u64;
+                        if now_us >= sent_us {
+                            let rtt = (now_us - sent_us) as f32 / 1000.0;
                             let mut t = pong_tel.write();
-                            t.audio_packets_received += 1;
+                            t.rtt_ms = rtt;
+                            if t.min_rtt_ms == 0.0 || rtt < t.min_rtt_ms {
+                                t.min_rtt_ms = rtt;
+                            }
                         }
-                        if dgram_audio_flag.load(Ordering::Relaxed) {
-                            if let Some(player) = &dgram_audio_player {
-                                player.push_pcm(&pcm);
+                    } else if !pkt.is_empty() && pkt[0] == AUDIO_DGRAM_TAG {
+                        if let Some((seq, _codec, pcm)) = unpack_audio_datagram(&pkt) {
+                            let is_newer = last_audio_seq
+                                .map(|prev| (seq.wrapping_sub(prev) as i32) > 0)
+                                .unwrap_or(true);
+                            if !is_newer {
+                                continue;
+                            }
+                            last_audio_seq = Some(seq);
+                            dgram_audio_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                            {
+                                let mut t = pong_tel.write();
+                                t.audio_packets_received += 1;
+                            }
+                            if dgram_audio_flag.load(Ordering::Relaxed) {
+                                if let Some(player) = &dgram_audio_player {
+                                    player.push_pcm(&pcm);
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            }),
+        );
 
         // 120 Hz physical gamepad polling task sending compact 0x06 datagrams on change or keepalive
         if enable_gamepad {
@@ -349,27 +473,34 @@ impl LanRemoteClient {
             let gp_plat = Arc::clone(&platform);
             let gp_tel = Arc::clone(&telemetry);
             let gp_flag = Arc::clone(&connected);
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(8));
-                let mut last_state: Option<GamepadState> = None;
-                let mut last_sent = Instant::now();
-                while gp_flag.load(Ordering::Relaxed) {
-                    ticker.tick().await;
-                    if let Some(st) = gp_plat.gamepad_reader().poll(0) {
-                        gp_tel.write().gamepad_connected = true;
-                        let changed = last_state != Some(st);
-                        if changed || last_sent.elapsed() >= Duration::from_millis(250) {
-                            let dgram = st.to_datagram();
-                            let _ = gp_conn.send_datagram(bytes::Bytes::copy_from_slice(&dgram));
-                            last_state = Some(st);
-                            last_sent = Instant::now();
+            push_client_task(
+                &tasks,
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_millis(8));
+                    let mut last_state: Option<GamepadState> = None;
+                    let mut last_sent = Instant::now();
+                    while gp_flag.load(Ordering::Relaxed) {
+                        ticker.tick().await;
+                        if let Some(st) = gp_plat.gamepad_reader().poll(0) {
+                            if last_state.is_none() {
+                                gp_tel.write().gamepad_connected = true;
+                            }
+                            let changed = last_state != Some(st);
+                            if changed || last_sent.elapsed() >= Duration::from_millis(250) {
+                                let dgram = st.to_datagram();
+                                let _ = gp_conn.send_datagram(bytes::Bytes::copy_from_slice(&dgram));
+                                last_state = Some(st);
+                                last_sent = Instant::now();
+                            }
+                        } else if last_state.is_some() {
+                            last_state = None;
+                            gp_tel.write().gamepad_connected = false;
+                            let neutral = GamepadState::default().to_datagram();
+                            let _ = gp_conn.send_datagram(bytes::Bytes::copy_from_slice(&neutral));
                         }
-                    } else if last_state.is_some() {
-                        last_state = None;
-                        gp_tel.write().gamepad_connected = false;
                     }
-                }
-            });
+                }),
+            );
         }
 
         // Clipboard sync state & watcher
@@ -381,18 +512,26 @@ impl LanRemoteClient {
         let clip_state = Arc::clone(&clip_sync);
         let clip_ctrl = ctrl_out_tx.clone();
         let clip_connected = Arc::clone(&connected);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(250));
-            while clip_connected.load(Ordering::Relaxed) {
-                ticker.tick().await;
-                let msg = clip_state.lock().poll_local(clip_plat.clipboard());
-                if let Some(m) = msg {
-                    if clip_ctrl.send(ControlMessage::Clipboard(m)).is_err() {
-                        break;
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                while clip_connected.load(Ordering::Relaxed) {
+                    ticker.tick().await;
+                    let cs = Arc::clone(&clip_state);
+                    let cp = Arc::clone(&clip_plat);
+                    let msg = tokio::task::spawn_blocking(move || cs.lock().poll_local(cp.clipboard()))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(m) = msg {
+                        if clip_ctrl.send(ControlMessage::Clipboard(m)).is_err() {
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            }),
+        );
 
         // Incoming video GOP streams task (cancels stale GOP on new keyframe stream)
         let vid_conn = conn.clone();
@@ -401,61 +540,209 @@ impl LanRemoteClient {
         let vid_seq = Arc::clone(&frame_seq);
         let vid_tel = Arc::clone(&telemetry);
         let vid_conn_flag = Arc::clone(&connected);
-        tokio::spawn(async move {
-            let (gop_tx, gop_rx) = watch::channel(0u64);
-            let mut gop_id = 0u64;
-            let bytes_acc = Arc::new(AtomicU64::new(0));
-            let frames_acc = Arc::new(AtomicU64::new(0));
-
-            // FPS & bitrate reporter (video + audio)
-            let tel_rep = Arc::clone(&vid_tel);
-            let bytes_rep = Arc::clone(&bytes_acc);
-            let frames_rep = Arc::clone(&frames_acc);
-            let audio_bytes_rep = Arc::clone(&audio_bytes_acc);
-            let flag_rep = Arc::clone(&vid_conn_flag);
+        let vid_tasks = Arc::clone(&tasks);
+        let vid_kf_tx = ctrl_out_tx.clone();
+        push_client_task(
+            &tasks,
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(1));
-                while flag_rep.load(Ordering::Relaxed) {
-                    ticker.tick().await;
-                    let b = bytes_rep.swap(0, Ordering::Relaxed);
-                    let f = frames_rep.swap(0, Ordering::Relaxed);
-                    let ab = audio_bytes_rep.swap(0, Ordering::Relaxed);
-                    let mut t = tel_rep.write();
-                    t.fps = f as f32;
-                    t.bitrate_kbps = ((b * 8) / 1000) as u32;
-                    t.audio_kbps = ((ab * 8) / 1000) as u32;
+                let latest_gop = Arc::new(AtomicU64::new(0));
+                let mut gop_id = 0u64;
+                let bytes_acc = Arc::new(AtomicU64::new(0));
+                let frames_acc = Arc::new(AtomicU64::new(0));
+
+                // FPS & bitrate reporter (video + audio)
+                let tel_rep = Arc::clone(&vid_tel);
+                let bytes_rep = Arc::clone(&bytes_acc);
+                let frames_rep = Arc::clone(&frames_acc);
+                let audio_bytes_rep = Arc::clone(&audio_bytes_acc);
+                let flag_rep = Arc::clone(&vid_conn_flag);
+                push_client_task(
+                    &vid_tasks,
+                    tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                        while flag_rep.load(Ordering::Relaxed) {
+                            ticker.tick().await;
+                            let b = bytes_rep.swap(0, Ordering::Relaxed);
+                            let f = frames_rep.swap(0, Ordering::Relaxed);
+                            let ab = audio_bytes_rep.swap(0, Ordering::Relaxed);
+                            let mut t = tel_rep.write();
+                            t.fps = f as f32;
+                            t.bitrate_kbps = ((b * 8) / 1000) as u32;
+                            t.audio_kbps = ((ab * 8) / 1000) as u32;
+                        }
+                    }),
+                );
+
+                // Dedicated OS decode thread keeps Tokio workers free for QUIC datagrams/mouse input
+                // and purges queued backlog up to the newest keyframe.
+                struct DecodeJob {
+                    gop: u64,
+                    uni_frame: u64,
+                    hdr: lanremote_protocol::VideoFrameHeader,
+                    payload: Vec<u8>,
                 }
-            });
+                let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(16);
+            let dec_latest_gop = Arc::clone(&latest_gop);
+            let dec_plat = Arc::clone(&vid_plat);
+            let dec_slot = Arc::clone(&vid_slot);
+            let dec_seq = Arc::clone(&vid_seq);
+            let dec_tel = Arc::clone(&vid_tel);
+            let dec_frames = Arc::clone(&frames_acc);
+            let dec_wake = on_frame_wake.clone();
+            let dec_kf_tx = vid_kf_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lanremote-video-dec".into())
+                .spawn(move || {
+                    const MAX_PENDING_DEC_FRAMES: usize = 16;
+                    let mut decoder_slot: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
+                    let mut pending = std::collections::VecDeque::<DecodeJob>::new();
+                    let mut waiting_for_kf = false;
+                    let mut last_kf_req = Instant::now() - Duration::from_secs(1);
+                    loop {
+                        if pending.is_empty() {
+                            match dec_rx.recv() {
+                                Ok(job) => pending.push_back(job),
+                                Err(_) => break,
+                            }
+                        }
+                        while pending.len() < MAX_PENDING_DEC_FRAMES {
+                            match dec_rx.try_recv() {
+                                Ok(newer) => pending.push_back(newer),
+                                Err(_) => break,
+                            }
+                        }
+                        let cur_gop = dec_latest_gop.load(Ordering::Acquire);
+                        pending.retain(|j| j.gop >= cur_gop);
+                        if let Some(kf_idx) = pending.iter().rposition(|j| j.hdr.is_keyframe) {
+                            if kf_idx > 0 {
+                                pending.drain(0..kf_idx);
+                            }
+                            waiting_for_kf = false;
+                        } else if pending.len() >= MAX_PENDING_DEC_FRAMES {
+                            pending.clear();
+                            waiting_for_kf = true;
+                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                                last_kf_req = Instant::now();
+                                let _ = dec_kf_tx.send(ControlMessage::RequestKeyFrame);
+                            }
+                            continue;
+                        }
+                        let Some(job) = pending.pop_front() else {
+                            continue;
+                        };
+                        if waiting_for_kf && !job.hdr.is_keyframe {
+                            continue;
+                        }
+                        waiting_for_kf = false;
+                        let t0 = Instant::now();
+                        let need_new = decoder_slot
+                            .as_ref()
+                            .map(|(c, _)| *c != job.hdr.codec)
+                            .unwrap_or(true);
+                        if need_new {
+                            match dec_plat.create_decoder(job.hdr.codec, gpu_pref) {
+                                Ok(d) => decoder_slot = Some((job.hdr.codec, d)),
+                                Err(e) => {
+                                    tracing::warn!("decoder init failed: {e}");
+                                    continue;
+                                }
+                            }
+                        }
+                        let decoded = if let Some((_, dec)) = decoder_slot.as_mut() {
+                            let dname = dec.decoder_name();
+                            dec.decode(
+                                job.hdr.codec,
+                                job.hdr.width as u32,
+                                job.hdr.height as u32,
+                                job.hdr.pts_us,
+                                &job.payload,
+                            )
+                            .map(|opt| (opt, dname))
+                        } else {
+                            Ok((None, ""))
+                        };
+                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        match decoded {
+                            Ok((Some(frame), dname)) => {
+                                dec_frames.fetch_add(1, Ordering::Relaxed);
+                                let w = frame.width;
+                                let h = frame.height;
+                                let cname = if frame.is_zero_copy() {
+                                    match frame.codec {
+                                        VideoCodec::H265AnnexB => "HW H.265 (零拷贝)".to_string(),
+                                        _ => "HW H.264 (零拷贝)".to_string(),
+                                    }
+                                } else if !dname.is_empty() {
+                                    dname.to_string()
+                                } else {
+                                    frame.codec.display_name().to_string()
+                                };
+                                *dec_slot.lock() = Some(frame);
+                                dec_seq.fetch_add(1, Ordering::Release);
+                                {
+                                    let mut t = dec_tel.write();
+                                    t.decode_ms = decode_ms;
+                                    if t.avg_decode_ms == 0.0 {
+                                        t.avg_decode_ms = decode_ms;
+                                    } else {
+                                        t.avg_decode_ms = t.avg_decode_ms * 0.8 + decode_ms * 0.2;
+                                    }
+                                    if t.min_decode_ms == 0.0 || decode_ms < t.min_decode_ms {
+                                        t.min_decode_ms = decode_ms;
+                                    }
+                                    t.width = w;
+                                    t.height = h;
+                                    t.codec_name = cname;
+                                    t.frames_received += 1;
+                                }
+                                if let Some(cb) = &dec_wake {
+                                    cb();
+                                }
+                            }
+                            Ok((None, _)) => {
+                                if job.gop <= 3 && job.uni_frame <= 3 {
+                                    tracing::warn!(
+                                        "decoder returned Ok(None) on gop#{} frame#{}",
+                                        job.gop,
+                                        job.uni_frame
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "decoder error on gop#{} frame#{}: {e}",
+                                    job.gop,
+                                    job.uni_frame
+                                );
+                            }
+                        }
+                    }
+                });
 
-            let mut decoder_slot: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
-            let shared_decoder = Arc::new(Mutex::new(decoder_slot.take()));
-
+            let (gop_tx, gop_rx) = watch::channel(0u64);
             while vid_conn_flag.load(Ordering::Relaxed) {
                 let Ok(mut uni) = vid_conn.accept_uni().await else {
                     break;
                 };
-                let Ok(kind_b) = uni.read_u8().await else {
-                    continue;
-                };
-                if StreamKind::from_byte(kind_b).ok() != Some(StreamKind::VideoGop) {
-                    continue;
-                }
-                gop_id += 1;
-                let my_gop = gop_id;
-                let _ = gop_tx.send(my_gop);
-
+                let latest_gop_ref = Arc::clone(&latest_gop);
+                let gop_tx_ref = gop_tx.clone();
                 let mut rx_watch = gop_rx.clone();
-                let dec_holder = Arc::clone(&shared_decoder);
-                let plat = Arc::clone(&vid_plat);
-                let slot = Arc::clone(&vid_slot);
-                let seq_counter = Arc::clone(&vid_seq);
-                let tel = Arc::clone(&vid_tel);
                 let b_acc = Arc::clone(&bytes_acc);
-                let f_acc = Arc::clone(&frames_acc);
-                let wake = on_frame_wake.clone();
-
-                let mut uni_frames = 0u64;
-                tokio::spawn(async move {
+                let tx_job = dec_tx.clone();
+                let kf_tx = vid_kf_tx.clone();
+                let gop_child = tokio::spawn(async move {
+                    let Ok(Ok(kind_b)) =
+                        tokio::time::timeout(Duration::from_secs(5), uni.read_u8()).await
+                    else {
+                        return;
+                    };
+                    if StreamKind::from_byte(kind_b).ok() != Some(StreamKind::VideoGop) {
+                        return;
+                    }
+                    let my_gop = latest_gop_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = gop_tx_ref.send(my_gop);
+                    let mut uni_frames = 0u64;
+                    let mut last_kf_req = Instant::now() - Duration::from_secs(1);
                     loop {
                         if *rx_watch.borrow() > my_gop {
                             break;
@@ -485,89 +772,29 @@ impl LanRemoteClient {
                             );
                         }
                         b_acc.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                        let t0 = Instant::now();
-                        let decoded = {
-                            let mut guard = dec_holder.lock();
-                            let need_new = guard
-                                .as_ref()
-                                .map(|(c, _)| *c != hdr.codec)
-                                .unwrap_or(true);
-                            if need_new {
-                                match plat.create_decoder(hdr.codec, gpu_pref) {
-                                    Ok(d) => *guard = Some((hdr.codec, d)),
-                                    Err(e) => {
-                                        tracing::warn!("decoder init failed: {e}");
-                                        break;
-                                    }
+                        match tx_job.try_send(DecodeJob {
+                            gop: my_gop,
+                            uni_frame: uni_frames,
+                            hdr,
+                            payload,
+                        }) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                                    last_kf_req = Instant::now();
+                                    let _ = kf_tx.send(ControlMessage::RequestKeyFrame);
                                 }
                             }
-                            if let Some((_, dec)) = guard.as_mut() {
-                                let dname = dec.decoder_name();
-                                let res = dec.decode(
-                                    hdr.codec,
-                                    hdr.width as u32,
-                                    hdr.height as u32,
-                                    hdr.pts_us,
-                                    &payload,
-                                );
-                                res.map(|opt| (opt, dname))
-                            } else {
-                                Ok((None, ""))
-                            }
-                        };
-                        let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                        match decoded {
-                            Ok((Some(frame), dname)) => {
-                                f_acc.fetch_add(1, Ordering::Relaxed);
-                                let w = frame.width;
-                                let h = frame.height;
-                                let cname = if frame.is_zero_copy() {
-                                    match frame.codec {
-                                        VideoCodec::H265AnnexB => "HW H.265 (零拷贝)".to_string(),
-                                        _ => "HW H.264 (零拷贝)".to_string(),
-                                    }
-                                } else if !dname.is_empty() {
-                                    dname.to_string()
-                                } else {
-                                    frame.codec.display_name().to_string()
-                                };
-                                *slot.lock() = Some(frame);
-                                seq_counter.fetch_add(1, Ordering::Release);
-                                {
-                                    let mut t = tel.write();
-                                    t.decode_ms = decode_ms;
-                                    if t.avg_decode_ms == 0.0 {
-                                        t.avg_decode_ms = decode_ms;
-                                    } else {
-                                        t.avg_decode_ms = t.avg_decode_ms * 0.8 + decode_ms * 0.2;
-                                    }
-                                    if t.min_decode_ms == 0.0 || decode_ms < t.min_decode_ms {
-                                        t.min_decode_ms = decode_ms;
-                                    }
-                                    t.width = w;
-                                    t.height = h;
-                                    t.codec_name = cname;
-                                    t.frames_received += 1;
-                                }
-                                if let Some(cb) = &wake {
-                                    cb();
-                                }
-                            }
-                            Ok((None, _)) => {
-                                if my_gop <= 3 && uni_frames <= 3 {
-                                    tracing::warn!("decoder returned Ok(None) on gop#{my_gop} frame#{uni_frames}");
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("decoder error on gop#{my_gop} frame#{uni_frames}: {e}");
-                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
                 });
+                let _ = &mut gop_id;
+                push_client_task(&vid_tasks, gop_child);
             }
-        });
+        }));
 
-        // Incoming file transfer streams (clipboard file pulls from host)
+        // Incoming file transfer streams (only explicitly requested clipboard file pulls allowed)
         let ft_conn = conn.clone();
         let ft_dir = receive_dir.clone();
         let ft_plat = Arc::clone(&platform);
@@ -575,43 +802,67 @@ impl LanRemoteClient {
         let ft_xfer = xfer_tx.clone();
         let ft_ev = event_tx.clone();
         let ft_flag = Arc::clone(&connected);
-        tokio::spawn(async move {
-            while ft_flag.load(Ordering::Relaxed) {
-                let Ok((send, mut recv)) = ft_conn.accept_bi().await else {
-                    break;
-                };
-                let Ok(b) = recv.read_u8().await else { continue };
-                if StreamKind::from_byte(b).ok() != Some(StreamKind::FileTransfer) {
-                    continue;
-                }
-                let dir = ft_dir.clone();
-                let plat = Arc::clone(&ft_plat);
-                let clip = Arc::clone(&ft_clip);
-                let ptx = ft_xfer.clone();
-                let ev = ft_ev.clone();
-                tokio::spawn(async move {
-                    match receive_files_from_stream(send, recv, dir, ptx).await {
-                        Ok((_id, roots)) => {
-                            if !roots.is_empty() {
-                                clip.lock().apply_remote_content(
-                                    plat.clipboard(),
-                                    &ClipboardContent::Files(roots.clone()),
-                                );
+        let ft_allowed = Arc::clone(&approved_transfers);
+        let ft_tasks = Arc::clone(&tasks);
+        let auto_limit_bytes = clipboard_auto_sync_mb.saturating_mul(1024 * 1024);
+        let max_receive_bytes = auto_limit_bytes.max(DEFAULT_MAX_TRANSFER_BYTES);
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                while ft_flag.load(Ordering::Relaxed) {
+                    let Ok((send, mut recv)) = ft_conn.accept_bi().await else {
+                        break;
+                    };
+                    let dir = ft_dir.clone();
+                    let plat = Arc::clone(&ft_plat);
+                    let clip = Arc::clone(&ft_clip);
+                    let ptx = ft_xfer.clone();
+                    let ev = ft_ev.clone();
+                    let allowed = Arc::clone(&ft_allowed);
+                    let child = tokio::spawn(async move {
+                        let Ok(Ok(b)) =
+                            tokio::time::timeout(Duration::from_secs(5), recv.read_u8()).await
+                        else {
+                            return;
+                        };
+                        if StreamKind::from_byte(b).ok() != Some(StreamKind::FileTransfer) {
+                            return;
+                        }
+                        let limits = ReceiveLimits {
+                            max_entries: DEFAULT_MAX_TRANSFER_ENTRIES,
+                            max_total_bytes: max_receive_bytes,
+                            allowed_transfer_ids: Some(allowed),
+                        };
+                        match receive_files_from_stream(send, recv, dir, limits, ptx).await {
+                            Ok((_id, roots)) => {
+                                if !roots.is_empty() {
+                                    let clip_c = Arc::clone(&clip);
+                                    let plat_c = Arc::clone(&plat);
+                                    let roots_c = roots.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        clip_c.lock().apply_remote_content(
+                                            plat_c.clipboard(),
+                                            &ClipboardContent::Files(roots_c),
+                                        );
+                                    })
+                                    .await;
+                                    let _ = ev.send(ClientEvent::ClipboardNotice(format!(
+                                        "已同步 {} 个远端文件到本地剪切板 (可 Cmd/Ctrl+V 粘贴)",
+                                        roots.len()
+                                    )));
+                                }
+                            }
+                            Err(e) => {
                                 let _ = ev.send(ClientEvent::ClipboardNotice(format!(
-                                    "已同步 {} 个远端文件到本地剪切板 (可 Cmd/Ctrl+V 粘贴)",
-                                    roots.len()
+                                    "文件同步失败: {e}"
                                 )));
                             }
                         }
-                        Err(e) => {
-                            let _ = ev.send(ClientEvent::ClipboardNotice(format!(
-                                "文件同步失败: {e}"
-                            )));
-                        }
-                    }
-                });
-            }
-        });
+                    });
+                    push_client_task(&ft_tasks, child);
+                }
+            }),
+        );
 
         // Control receive loop
         let conn_for_ctrl = conn.clone();
@@ -621,148 +872,183 @@ impl LanRemoteClient {
         let ctrl_plat = Arc::clone(&platform);
         let ctrl_clip = Arc::clone(&clip_sync);
         let ctrl_xfer = xfer_tx.clone();
-        let auto_limit_bytes = clipboard_auto_sync_mb * 1024 * 1024;
-        tokio::spawn(async move {
-            while ctrl_flag.load(Ordering::Relaxed) {
-                let msg: ControlMessage = match read_frame(&mut ctrl_recv).await {
-                    Ok(m) => m,
-                    Err(_) => break,
-                };
-                match msg {
-                    ControlMessage::SessionReady {
-                        host_info,
-                        displays,
-                        active_display_id,
-                        privacy_active,
-                        active_width,
-                        active_height,
-                    } => {
-                        ctrl_tel.write().host_encoder_name = host_info.encoder_name.clone();
-                        let _ = ctrl_ev.send(ClientEvent::SessionReady {
+        let ctrl_allowed = Arc::clone(&approved_transfers);
+        let ctrl_order = Arc::clone(&approved_order);
+        let ctrl_pending_offers = Arc::clone(&pending_offer_sizes);
+        let ctrl_tasks = Arc::clone(&tasks);
+        push_client_task(
+            &tasks,
+            tokio::spawn(async move {
+                let mut disconnect_reason = "连接已断开".to_string();
+                while ctrl_flag.load(Ordering::Relaxed) {
+                    let msg: ControlMessage = match read_frame(&mut ctrl_recv).await {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                    match msg {
+                        ControlMessage::SessionReady {
                             host_info,
                             displays,
                             active_display_id,
                             privacy_active,
-                            width: active_width,
-                            height: active_height,
-                        });
-                    }
-                    ControlMessage::GamepadStatus {
-                        supported,
-                        message,
-                        ..
-                    } => {
-                        let _ = ctrl_ev.send(ClientEvent::GamepadStatus { supported, message });
-                    }
-                    ControlMessage::Pong { ts_us } => {
-                        let now_us = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_micros() as u64)
-                            .unwrap_or(0);
-                        if now_us >= ts_us {
-                            let rtt = (now_us - ts_us) as f32 / 1000.0;
-                            ctrl_tel.write().rtt_ms = rtt;
+                            active_width,
+                            active_height,
+                        } => {
+                            ctrl_tel.write().host_encoder_name = host_info.encoder_name.clone();
+                            let _ = ctrl_ev.send(ClientEvent::SessionReady {
+                                host_info,
+                                displays,
+                                active_display_id,
+                                privacy_active,
+                                width: active_width,
+                                height: active_height,
+                            });
                         }
-                    }
-                    ControlMessage::ResolutionApplied {
-                        width,
-                        height,
-                        host_mode_changed,
-                    } => {
-                        let _ = ctrl_ev.send(ClientEvent::ResolutionApplied {
+                        ControlMessage::GamepadStatus {
+                            supported,
+                            message,
+                            ..
+                        } => {
+                            let _ = ctrl_ev.send(ClientEvent::GamepadStatus { supported, message });
+                        }
+                        ControlMessage::Pong { ts_us } => {
+                            let now_us = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_micros() as u64)
+                                .unwrap_or(0);
+                            if now_us >= ts_us {
+                                let rtt = (now_us - ts_us) as f32 / 1000.0;
+                                ctrl_tel.write().rtt_ms = rtt;
+                            }
+                        }
+                        ControlMessage::ResolutionApplied {
                             width,
                             height,
                             host_mode_changed,
-                        });
-                    }
-                    ControlMessage::PrivacyStateChanged {
-                        enabled,
-                        brightness_dimmed,
-                        curtain_active,
-                    } => {
-                        let _ = ctrl_ev.send(ClientEvent::PrivacyStateChanged {
+                        } => {
+                            let _ = ctrl_ev.send(ClientEvent::ResolutionApplied {
+                                width,
+                                height,
+                                host_mode_changed,
+                            });
+                        }
+                        ControlMessage::PrivacyStateChanged {
                             enabled,
                             brightness_dimmed,
                             curtain_active,
-                        });
-                    }
-                    ControlMessage::Clipboard(clip_msg) => match clip_msg {
-                        ClipboardMessage::Text { origin_id, text } if origin_id != client_id => {
-                            ctrl_clip.lock().apply_remote_content(
-                                ctrl_plat.clipboard(),
-                                &ClipboardContent::Text(text),
-                            );
-                            let _ = ctrl_ev.send(ClientEvent::ClipboardNotice(
-                                "已同步远端文本剪切板".into(),
-                            ));
+                        } => {
+                            let _ = ctrl_ev.send(ClientEvent::PrivacyStateChanged {
+                                enabled,
+                                brightness_dimmed,
+                                curtain_active,
+                            });
                         }
-                        ClipboardMessage::ImagePng {
-                            origin_id,
-                            width,
-                            height,
-                            png_bytes,
-                        } if origin_id != client_id => {
-                            ctrl_clip.lock().apply_remote_content(
-                                ctrl_plat.clipboard(),
-                                &ClipboardContent::ImagePng {
-                                    width,
-                                    height,
-                                    png_bytes,
-                                },
-                            );
-                            let _ = ctrl_ev.send(ClientEvent::ClipboardNotice(
-                                "已同步远端图片剪切板".into(),
-                            ));
-                        }
-                        ClipboardMessage::FileOffer {
-                            origin_id,
-                            transfer_id,
-                            entries,
-                            total_bytes,
-                        } if origin_id != client_id => {
-                            if total_bytes <= auto_limit_bytes {
-                                let _ = writer_tx_copy.send(ControlMessage::Clipboard(
-                                    ClipboardMessage::FilePullRequest { transfer_id },
-                                ));
-                                let _ = ctrl_ev.send(ClientEvent::ClipboardNotice(format!(
-                                    "正在自动拉取远端剪切板文件 ({} 项)…",
-                                    entries.len()
-                                )));
-                            } else {
-                                let _ = ctrl_ev.send(ClientEvent::LargeFileOffer(
-                                    ReceivedFileOffer {
-                                        transfer_id,
-                                        entries,
-                                        total_bytes,
-                                    },
+                        ControlMessage::Clipboard(clip_msg) => match clip_msg {
+                            ClipboardMessage::Text { origin_id, text } if origin_id != client_id => {
+                                let cc = Arc::clone(&ctrl_clip);
+                                let cp = Arc::clone(&ctrl_plat);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    cc.lock().apply_remote_content(
+                                        cp.clipboard(),
+                                        &ClipboardContent::Text(text),
+                                    );
+                                })
+                                .await;
+                                let _ = ctrl_ev.send(ClientEvent::ClipboardNotice(
+                                    "已同步远端文本剪切板".into(),
                                 ));
                             }
-                        }
-                        ClipboardMessage::FilePullRequest { transfer_id } => {
-                            if let Some(paths) = ctrl_clip.lock().take_offer(&transfer_id) {
-                                let c = conn_for_ctrl.clone();
-                                let ptx = ctrl_xfer.clone();
-                                tokio::spawn(async move {
-                                    let _ = send_files_over_quic(c, transfer_id, paths, ptx).await;
-                                });
+                            ClipboardMessage::ImagePng {
+                                origin_id,
+                                width,
+                                height,
+                                png_bytes,
+                            } if origin_id != client_id => {
+                                let cc = Arc::clone(&ctrl_clip);
+                                let cp = Arc::clone(&ctrl_plat);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    cc.lock().apply_remote_content(
+                                        cp.clipboard(),
+                                        &ClipboardContent::ImagePng {
+                                            width,
+                                            height,
+                                            png_bytes,
+                                        },
+                                    );
+                                })
+                                .await;
+                                let _ = ctrl_ev.send(ClientEvent::ClipboardNotice(
+                                    "已同步远端图片剪切板".into(),
+                                ));
                             }
+                            ClipboardMessage::FileOffer {
+                                origin_id,
+                                transfer_id,
+                                entries,
+                                total_bytes,
+                            } if origin_id != client_id => {
+                                if total_bytes <= auto_limit_bytes {
+                                    let cap = total_bytes.min(auto_limit_bytes);
+                                    let mut map = ctrl_allowed.lock();
+                                    if !map.contains_key(&transfer_id) {
+                                        let mut ord = ctrl_order.lock();
+                                        ord.push_back(transfer_id.clone());
+                                        while ord.len() > MAX_APPROVED_TRANSFERS {
+                                            if let Some(old) = ord.pop_front() {
+                                                map.remove(&old);
+                                            }
+                                        }
+                                    }
+                                    map.insert(transfer_id.clone(), cap);
+                                    drop(map);
+                                    let _ = writer_tx_copy.send(ControlMessage::Clipboard(
+                                        ClipboardMessage::FilePullRequest { transfer_id },
+                                    ));
+                                    let _ = ctrl_ev.send(ClientEvent::ClipboardNotice(format!(
+                                        "正在自动拉取远端剪切板文件 ({} 项)…",
+                                        entries.len()
+                                    )));
+                                } else {
+                                    let cap = total_bytes.min(max_receive_bytes);
+                                    ctrl_pending_offers.lock().approve(transfer_id.clone(), cap);
+                                    let _ = ctrl_ev.send(ClientEvent::LargeFileOffer(
+                                        ReceivedFileOffer {
+                                            transfer_id,
+                                            entries,
+                                            total_bytes,
+                                        },
+                                    ));
+                                }
+                            }
+                            ClipboardMessage::FilePullRequest { transfer_id } => {
+                                if let Some(paths) = ctrl_clip.lock().take_offer(&transfer_id) {
+                                    let c = conn_for_ctrl.clone();
+                                    let ptx = ctrl_xfer.clone();
+                                    let child = tokio::spawn(async move {
+                                        let _ = send_files_over_quic(c, transfer_id, paths, ptx).await;
+                                    });
+                                    push_client_task(&ctrl_tasks, child);
+                                }
+                            }
+                            _ => {}
+                        },
+                        ControlMessage::Goodbye { reason } => {
+                            disconnect_reason = reason;
+                            break;
                         }
                         _ => {}
-                    },
-                    ControlMessage::Goodbye { reason } => {
-                        let _ = ctrl_ev.send(ClientEvent::Disconnected(reason));
-                        break;
                     }
-                    _ => {}
                 }
-            }
-            ctrl_flag.store(false, Ordering::SeqCst);
-            let _ = ctrl_ev.send(ClientEvent::Disconnected("连接已断开".into()));
-        });
+                ctrl_flag.store(false, Ordering::SeqCst);
+                let _ = ctrl_ev.send(ClientEvent::Disconnected(disconnect_reason));
+            }),
+        );
 
         Ok(Self {
+            rt,
             conn,
             endpoint,
+            verifier,
             ctrl_out_tx,
             input_out_tx,
             mouse_seq: AtomicU32::new(0),
@@ -770,11 +1056,21 @@ impl LanRemoteClient {
             frame_seq,
             telemetry,
             connected,
+            cleaned_up: AtomicBool::new(false),
             receive_dir,
             xfer_tx,
             audio_player,
             audio_enabled,
+            approved_transfers,
+            approved_order,
+            pending_offer_sizes,
+            max_receive_bytes,
+            tasks,
         })
+    }
+
+    pub fn peer_fingerprint(&self) -> Option<String> {
+        self.verifier.observed_fingerprint()
     }
 
     pub fn is_connected(&self) -> bool {
@@ -906,6 +1202,24 @@ impl LanRemoteClient {
     }
 
     pub fn pull_file_offer(&self, transfer_id: String) {
+        let cap = self
+            .pending_offer_sizes
+            .lock()
+            .take(&transfer_id)
+            .unwrap_or(self.max_receive_bytes);
+        {
+            let mut map = self.approved_transfers.lock();
+            if !map.contains_key(&transfer_id) {
+                let mut ord = self.approved_order.lock();
+                ord.push_back(transfer_id.clone());
+                while ord.len() > MAX_APPROVED_TRANSFERS {
+                    if let Some(old) = ord.pop_front() {
+                        map.remove(&old);
+                    }
+                }
+            }
+            map.insert(transfer_id.clone(), cap);
+        }
         let _ = self
             .ctrl_out_tx
             .send(ControlMessage::Clipboard(ClipboardMessage::FilePullRequest {
@@ -919,22 +1233,31 @@ impl LanRemoteClient {
         let conn = self.conn.clone();
         let ptx = self.xfer_tx.clone();
         let tid = transfer_id.clone();
-        tokio::spawn(async move {
+        let child = self.rt.spawn(async move {
             if let Err(e) = send_files_over_quic(conn, tid, paths, ptx).await {
                 tracing::warn!("client send_files failed: {e}");
             }
         });
+        push_client_task(&self.tasks, child);
         transfer_id
     }
 
     pub fn disconnect(&self) {
-        if self.connected.swap(false, Ordering::SeqCst) {
+        let was_connected = self.connected.swap(false, Ordering::SeqCst);
+        if self.cleaned_up.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if was_connected {
             let _ = self.ctrl_out_tx.send(ControlMessage::Goodbye {
                 reason: "控制端主动断开".into(),
             });
-            self.conn.close(0u32.into(), b"client disconnect");
-            self.endpoint.close(0u32.into(), b"client disconnect");
         }
+        // Always abort background tasks and close QUIC resources even after server-initiated disconnect.
+        for h in self.tasks.lock().drain(..) {
+            h.abort();
+        }
+        self.conn.close(0u32.into(), b"client disconnect");
+        self.endpoint.close(0u32.into(), b"client disconnect");
     }
 }
 

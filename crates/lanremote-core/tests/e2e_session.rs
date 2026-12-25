@@ -24,14 +24,16 @@ async fn full_loopback_session_covers_all_five_requirements() {
     let host_platform = Arc::new(MockPlatformBackend::new(640, 360));
     let client_platform = Arc::new(MockPlatformBackend::new(640, 360));
 
-    let mut host_cfg = AppConfig::default();
-    host_cfg.device_id = "host-test-001".into();
-    host_cfg.device_name = "TestHost".into();
-    host_cfg.listen_port = 0; // ephemeral UDP port
-    host_cfg.default_fps = 30;
-    host_cfg.receive_dir = host_recv_dir.clone();
     let pwd_hash = hash_password("secret-123").unwrap();
-    host_cfg.unattended_password_hash = Some(pwd_hash.clone());
+    let host_cfg = AppConfig {
+        device_id: "host-test-001".into(),
+        device_name: "TestHost".into(),
+        listen_port: 0, // ephemeral UDP port
+        default_fps: 30,
+        receive_dir: host_recv_dir.clone(),
+        unattended_password_hash: Some(pwd_hash.clone()),
+        ..Default::default()
+    };
 
     let auth = Arc::new(AuthManager::new(true, Some(pwd_hash), true));
     auth.set_pin_for_test("123456");
@@ -146,13 +148,15 @@ async fn full_loopback_session_covers_all_five_requirements() {
     client.send_gamepad_state(gp);
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let s = host_platform.shared.lock();
-            let got_rel = s
-                .injected_inputs
-                .iter()
-                .any(|(_, ev)| matches!(ev, InputEvent::MouseMoveRelative { .. }));
-            let got_gp = s.last_gamepad == Some(gp);
-            drop(s);
+            let (got_rel, got_gp) = {
+                let s = host_platform.shared.lock();
+                (
+                    s.injected_inputs
+                        .iter()
+                        .any(|(_, ev)| matches!(ev, InputEvent::MouseMoveRelative { .. })),
+                    s.last_gamepad == Some(gp),
+                )
+            };
             let got_audio = client_platform.shared.lock().audio_samples_played > 0;
             if got_rel && got_gp && got_audio {
                 break;
@@ -163,7 +167,7 @@ async fn full_loopback_session_covers_all_five_requirements() {
     .await
     .expect("host/client did not receive relative mouse, gamepad, or audio datagrams");
 
-    // 2. Adaptive & custom resolution switching (with host display mode toggle)
+    // 2. Host native & custom resolution switching (with host display mode toggle)
     client.set_resolution(ResolutionMode::Custom {
         width: 960,
         height: 540,
@@ -185,6 +189,49 @@ async fn full_loopback_session_covers_all_five_requirements() {
     })
     .await
     .expect("did not receive ResolutionApplied");
+    assert_eq!(host_platform.shared.lock().active_mode, (960, 540));
+
+    client.set_resolution(ResolutionMode::Native);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ClientEvent::ResolutionApplied {
+                width,
+                height,
+                host_mode_changed,
+            }) = cli_rx.recv().await
+            {
+                assert_eq!((width, height), (640, 360));
+                assert!(host_mode_changed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("did not receive ResolutionApplied for Native");
+    assert_eq!(host_platform.shared.lock().active_mode, (640, 360));
+
+    // Switch back to a custom mode so disconnect cleanup verifies restoring it.
+    client.set_resolution(ResolutionMode::Custom {
+        width: 960,
+        height: 540,
+        apply_host_mode: true,
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ClientEvent::ResolutionApplied {
+                width,
+                height,
+                host_mode_changed,
+            }) = cli_rx.recv().await
+            {
+                assert_eq!((width, height), (960, 540));
+                assert!(host_mode_changed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("did not receive ResolutionApplied before disconnect check");
     assert_eq!(host_platform.shared.lock().active_mode, (960, 540));
 
     // 4. Shared clipboard text + nested file/directory transfer with SHA-256 verification
@@ -323,11 +370,13 @@ async fn wrong_pin_returns_clear_auth_error_not_connection_lost() {
     let host_platform = Arc::new(MockPlatformBackend::new(640, 360));
     let client_platform = Arc::new(MockPlatformBackend::new(640, 360));
 
-    let mut host_cfg = AppConfig::default();
-    host_cfg.device_id = "host-pin-test".into();
-    host_cfg.device_name = "PinTestHost".into();
-    host_cfg.listen_port = 0;
-    host_cfg.receive_dir = tmp.path().join("host_recv");
+    let host_cfg = AppConfig {
+        device_id: "host-pin-test".into(),
+        device_name: "PinTestHost".into(),
+        listen_port: 0,
+        receive_dir: tmp.path().join("host_recv"),
+        ..Default::default()
+    };
 
     let auth = Arc::new(AuthManager::new(true, None, false));
     auth.set_pin_for_test("123456");
@@ -398,13 +447,16 @@ async fn disconnect_restores_host_state_completely() {
     let host_platform = Arc::new(MockPlatformBackend::new(640, 360));
     let client_platform = Arc::new(MockPlatformBackend::new(640, 360));
 
-    let mut host_cfg = AppConfig::default();
-    host_cfg.device_id = "host-restore-test".into();
-    host_cfg.device_name = "RestoreHost".into();
-    host_cfg.listen_port = 0;
-    host_cfg.receive_dir = tmp.path().join("host_recv");
     let pwd_hash = hash_password("restore-pass").unwrap();
-    host_cfg.unattended_password_hash = Some(pwd_hash.clone());
+    let host_cfg = AppConfig {
+        device_id: "host-restore-test".into(),
+        device_name: "RestoreHost".into(),
+        listen_port: 0,
+        auto_privacy_on_connect: true,
+        receive_dir: tmp.path().join("host_recv"),
+        unattended_password_hash: Some(pwd_hash.clone()),
+        ..Default::default()
+    };
 
     let auth = Arc::new(AuthManager::new(false, Some(pwd_hash), true));
     let identity = TlsIdentity::generate_ephemeral("RestoreHost").unwrap();
@@ -426,7 +478,7 @@ async fn disconnect_restores_host_state_completely() {
     let (cli_tx, mut cli_rx) = mpsc::unbounded_channel::<ClientEvent>();
     let client = LanRemoteClient::connect(
         addr,
-        Some(fp),
+        Some(fp.clone()),
         "client-restore-test".into(),
         "RestoreClient".into(),
         AuthCredentials::Password {
@@ -444,7 +496,7 @@ async fn disconnect_restores_host_state_completely() {
             show_remote_cursor: false,
             video_codec: VideoCodec::H264AnnexB,
         },
-        client_platform,
+        client_platform.clone(),
         cli_tx,
         None,
     )
@@ -515,27 +567,29 @@ async fn disconnect_restores_host_state_completely() {
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let s = host_platform.shared.lock();
-            let got_btn = s.injected_inputs.iter().any(|(_, ev)| {
-                matches!(
-                    ev,
-                    InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            let got_shift = s.injected_inputs.iter().any(|(_, ev)| {
-                matches!(ev, InputEvent::Key(k) if k.logical_key == "Shift" && k.pressed)
-            });
-            let got_w = s.injected_inputs.iter().any(|(_, ev)| {
-                matches!(ev, InputEvent::Key(k) if k.logical_key == "W" && k.pressed)
-            });
-            if got_btn && got_shift && got_w && s.last_gamepad.is_some() {
+            let ready = {
+                let s = host_platform.shared.lock();
+                let got_btn = s.injected_inputs.iter().any(|(_, ev)| {
+                    matches!(
+                        ev,
+                        InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+                let got_shift = s.injected_inputs.iter().any(|(_, ev)| {
+                    matches!(ev, InputEvent::Key(k) if k.logical_key == "Shift" && k.pressed)
+                });
+                let got_w = s.injected_inputs.iter().any(|(_, ev)| {
+                    matches!(ev, InputEvent::Key(k) if k.logical_key == "W" && k.pressed)
+                });
+                got_btn && got_shift && got_w && s.last_gamepad.is_some()
+            };
+            if ready {
                 break;
             }
-            drop(s);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -561,17 +615,18 @@ async fn disconnect_restores_host_state_completely() {
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let s = host_platform.shared.lock();
-        let all_restored = !host.privacy_active()
-            && s.privacy_disable_calls >= 1
-            && s.mode_restored
-            && s.active_mode == (640, 360)
-            && s.gamepad_released
-            && s.input_released;
+        let all_restored = {
+            let s = host_platform.shared.lock();
+            !host.privacy_active()
+                && s.privacy_disable_calls >= 1
+                && s.mode_restored
+                && s.active_mode == (640, 360)
+                && s.gamepad_released
+                && s.input_released
+        };
         if all_restored {
             break;
         }
-        drop(s);
         assert!(
             std::time::Instant::now() < deadline,
             "host state did not fully restore after disconnect"
@@ -579,24 +634,109 @@ async fn disconnect_restores_host_state_completely() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let s = host_platform.shared.lock();
-    assert!(s.injected_inputs.iter().any(|(_, ev)| matches!(
-        ev,
-        InputEvent::MouseButton {
-            button: MouseButton::Left,
-            pressed: false,
-            ..
+    {
+        let s = host_platform.shared.lock();
+        assert!(s.injected_inputs.iter().any(|(_, ev)| matches!(
+            ev,
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+                ..
+            }
+        )));
+        assert!(s.injected_inputs.iter().any(|(_, ev)| matches!(
+            ev,
+            InputEvent::Key(k) if k.logical_key == "Shift" && !k.pressed
+        )));
+        assert!(s.injected_inputs.iter().any(|(_, ev)| matches!(
+            ev,
+            InputEvent::Key(k) if k.logical_key == "W" && !k.pressed
+        )));
+    }
+
+    // Second connect -> host-initiated exit ("退出被控") while the host stays running.
+    let prev_disable_calls = host_platform.shared.lock().privacy_disable_calls;
+    let (cli_tx2, mut cli_rx2) = mpsc::unbounded_channel::<ClientEvent>();
+    let client2 = LanRemoteClient::connect(
+        addr,
+        Some(fp),
+        "client-restore-test-2".into(),
+        "RestoreClient2".into(),
+        AuthCredentials::Password {
+            password: "restore-pass".into(),
+            client_name: "RestoreClient2".into(),
+        },
+        ClientOptions {
+            receive_dir: tmp.path().join("client_recv"),
+            clipboard_auto_sync_mb: 50,
+            gpu_pref: GpuPreference::PreferIntegrated,
+            enable_audio: true,
+            enable_gamepad: true,
+            target_fps: 60,
+            target_bitrate_kbps: 12_000,
+            show_remote_cursor: false,
+            video_codec: VideoCodec::H264AnnexB,
+        },
+        client_platform,
+        cli_tx2,
+        None,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !host.privacy_active() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    )));
-    assert!(s.injected_inputs.iter().any(|(_, ev)| matches!(
-        ev,
-        InputEvent::Key(k) if k.logical_key == "Shift" && !k.pressed
-    )));
-    assert!(s.injected_inputs.iter().any(|(_, ev)| matches!(
-        ev,
-        InputEvent::Key(k) if k.logical_key == "W" && !k.pressed
-    )));
-    drop(s);
+    })
+    .await
+    .expect("auto privacy did not enable on second connection");
+
+    assert!(host.disconnect_client("被控端已退出控制"));
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match host_ev_rx.recv().await {
+                Some(HostEvent::ClientDisconnected { .. }) => break,
+                Some(_) => continue,
+                None => panic!("host event channel closed before second ClientDisconnected"),
+            }
+        }
+    })
+    .await
+    .expect("host did not emit ClientDisconnected after host-initiated exit");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match cli_rx2.recv().await {
+                Some(ClientEvent::Disconnected(_)) => break,
+                Some(_) => continue,
+                None => break,
+            }
+        }
+    })
+    .await
+    .expect("client did not observe disconnect after host-initiated exit");
+    drop(client2);
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let restored = {
+            let s = host_platform.shared.lock();
+            !host.privacy_active()
+                && s.privacy_disable_calls > prev_disable_calls
+                && s.mode_restored
+                && s.active_mode == (640, 360)
+        };
+        if restored {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "host state did not restore on second disconnect before host.stop()"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     host.stop();
 }

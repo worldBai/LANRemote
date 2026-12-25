@@ -16,6 +16,7 @@ pub use host::{HostEvent, LanRemoteHost};
 pub use tls::TlsIdentity;
 
 /// Install the default `rustls` crypto provider (`ring`). Safe to call repeatedly.
+#[allow(deprecated)]
 pub fn init_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

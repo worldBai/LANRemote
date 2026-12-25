@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
-use lanremote_platform::GpuPreference;
+use lanremote_platform::{DisconnectHotkey, GpuPreference, NvencConfig, PrivacyDisplayMode};
+use parking_lot::Mutex;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -17,7 +19,9 @@ fn default_sensitivity() -> f32 {
 }
 
 const VAULT_KEY_FILE: &str = "vault.key";
-const VAULT_PREFIX: &str = "v1";
+const VAULT_PREFIX_V1: &str = "v1";
+const VAULT_PREFIX_V2: &str = "v2";
+static VAULT_KEY_LOCK: Mutex<()> = Mutex::new(());
 
 /// UI display language persisted in `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -40,16 +44,33 @@ pub struct SavedPeer {
     pub saved_password_enc: Option<String>,
 }
 
-fn peer_matches(peer: &SavedPeer, endpoint: &str, fingerprint: Option<&str>) -> bool {
-    if peer.endpoint == endpoint {
+fn non_empty_fp(fp: Option<&str>) -> Option<&str> {
+    fp.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+}
+
+fn is_valid_hex_fp(fp: &str) -> bool {
+    fp.len() >= 16 && fp.len() <= 64 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn fps_match(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
         return true;
     }
-    if let (Some(pf), Some(fp)) = (peer.fingerprint.as_deref(), fingerprint) {
-        if !pf.is_empty() && !fp.is_empty() && pf == fp {
-            return true;
-        }
+    if is_valid_hex_fp(a) && is_valid_hex_fp(b) {
+        let al = a.to_ascii_lowercase();
+        let bl = b.to_ascii_lowercase();
+        return al.starts_with(&bl) || bl.starts_with(&al);
     }
     false
+}
+
+fn peer_matches(peer: &SavedPeer, endpoint: &str, fingerprint: Option<&str>) -> bool {
+    if let (Some(pf), Some(fp)) = (non_empty_fp(peer.fingerprint.as_deref()), non_empty_fp(fingerprint)) {
+        // When both fingerprints are known, require them to match even if DHCP reused the IP.
+        return fps_match(pf, fp);
+    }
+    peer.endpoint.trim().eq_ignore_ascii_case(endpoint.trim())
 }
 
 fn set_owner_only_dir(dir: &Path) {
@@ -77,15 +98,37 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)?;
         set_owner_only_dir(parent);
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    set_owner_only_file(&tmp);
-    fs::rename(&tmp, path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}", Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to rename into {}", path.display()));
+    }
     set_owner_only_file(path);
     Ok(())
 }
 
 fn load_or_create_vault_key(dir: &Path) -> Result<[u8; 32]> {
+    let _guard = VAULT_KEY_LOCK.lock();
     let key_path = dir.join(VAULT_KEY_FILE);
     if key_path.exists() {
         let raw = fs::read(&key_path)
@@ -102,10 +145,36 @@ fn load_or_create_vault_key(dir: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+/// RFC 2104 HMAC-SHA256.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
 fn xor_keystream(key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    let mut block_idx: u64 = 0;
-    for chunk in data.chunks(32) {
+    for (block_idx, chunk) in (0_u64..).zip(data.chunks(32)) {
         let mut h = Sha256::new();
         h.update(key);
         h.update(b"enc");
@@ -115,21 +184,30 @@ fn xor_keystream(key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
         for (&b, &k) in chunk.iter().zip(ks.iter()) {
             out.push(b ^ k);
         }
-        block_idx += 1;
     }
     out
 }
 
-fn compute_mac(key: &[u8; 32], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+fn compute_legacy_mac_v1(key: &[u8; 32], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(key);
     h.update(b"mac");
     h.update(nonce);
     h.update(ciphertext);
-    let digest = h.finalize();
-    let mut tag = [0u8; 32];
-    tag.copy_from_slice(&digest);
-    tag
+    h.finalize().into()
+}
+
+fn compute_mac_v2(mac_key: &[u8; 32], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(nonce.len() + ciphertext.len());
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(ciphertext);
+    hmac_sha256(mac_key, &msg)
+}
+
+fn derive_v2_keys(master: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let enc_key = hmac_sha256(master, b"lanremote-vault-enc-v2");
+    let mac_key = hmac_sha256(master, b"lanremote-vault-mac-v2");
+    (enc_key, mac_key)
 }
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -144,13 +222,14 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn encrypt_peer_password_in_dir(dir: &Path, plaintext: &str) -> Result<String> {
-    let key = load_or_create_vault_key(dir)?;
+    let master = load_or_create_vault_key(dir)?;
+    let (enc_key, mac_key) = derive_v2_keys(&master);
     let mut nonce = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let ct = xor_keystream(&key, &nonce, plaintext.as_bytes());
-    let tag = compute_mac(&key, &nonce, &ct);
+    let ct = xor_keystream(&enc_key, &nonce, plaintext.as_bytes());
+    let tag = compute_mac_v2(&mac_key, &nonce, &ct);
     Ok(format!(
-        "{VAULT_PREFIX}:{}:{}:{}",
+        "{VAULT_PREFIX_V2}:{}:{}:{}",
         hex::encode(nonce),
         hex::encode(ct),
         hex::encode(tag)
@@ -163,7 +242,8 @@ pub fn encrypt_peer_password(plaintext: &str) -> Result<String> {
 
 pub fn decrypt_peer_password_in_dir(dir: &Path, encoded: &str) -> Option<String> {
     let mut parts = encoded.split(':');
-    if parts.next()? != VAULT_PREFIX {
+    let version = parts.next()?;
+    if version != VAULT_PREFIX_V2 && version != VAULT_PREFIX_V1 {
         return None;
     }
     let nonce_bytes = hex::decode(parts.next()?).ok()?;
@@ -180,12 +260,22 @@ pub fn decrypt_peer_password_in_dir(dir: &Path, encoded: &str) -> Option<String>
     key.copy_from_slice(&key_raw);
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&nonce_bytes);
-    let expected = compute_mac(&key, &nonce, &ct_bytes);
-    if !constant_time_eq_bytes(&expected, &tag_bytes) {
-        return None;
+    if version == VAULT_PREFIX_V2 {
+        let (enc_key, mac_key) = derive_v2_keys(&key);
+        let expected = compute_mac_v2(&mac_key, &nonce, &ct_bytes);
+        if !constant_time_eq_bytes(&expected, &tag_bytes) {
+            return None;
+        }
+        let pt = xor_keystream(&enc_key, &nonce, &ct_bytes);
+        String::from_utf8(pt).ok()
+    } else {
+        let expected = compute_legacy_mac_v1(&key, &nonce, &ct_bytes);
+        if !constant_time_eq_bytes(&expected, &tag_bytes) {
+            return None;
+        }
+        let pt = xor_keystream(&key, &nonce, &ct_bytes);
+        String::from_utf8(pt).ok()
     }
-    let pt = xor_keystream(&key, &nonce, &ct_bytes);
-    String::from_utf8(pt).ok()
 }
 
 pub fn decrypt_peer_password(encoded: &str) -> Option<String> {
@@ -213,6 +303,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub gpu_preference: GpuPreference,
     #[serde(default)]
+    pub nvenc: NvencConfig,
+    #[serde(default)]
     pub video_codec: lanremote_protocol::VideoCodec,
     #[serde(default = "default_true")]
     pub enable_audio: bool,
@@ -224,6 +316,10 @@ pub struct AppConfig {
     pub remote_cursor_mode: bool,
     #[serde(default = "default_true")]
     pub sync_host_resolution: bool,
+    #[serde(default)]
+    pub disconnect_hotkey: DisconnectHotkey,
+    #[serde(default)]
+    pub privacy_display_mode: PrivacyDisplayMode,
     #[serde(default)]
     pub saved_peers: Vec<SavedPeer>,
 }
@@ -252,12 +348,15 @@ impl Default for AppConfig {
             dark_mode: Some(true),
             language: AppLanguage::ZhHans,
             gpu_preference: GpuPreference::PreferIntegrated,
+            nvenc: NvencConfig::default(),
             video_codec: lanremote_protocol::VideoCodec::H264AnnexB,
             enable_audio: true,
             enable_gamepad: true,
             fps_mouse_sensitivity: 1.0,
             remote_cursor_mode: false,
             sync_host_resolution: true,
+            disconnect_hotkey: DisconnectHotkey::default(),
+            privacy_display_mode: PrivacyDisplayMode::Hint,
             saved_peers: Vec::new(),
         }
     }
@@ -359,6 +458,8 @@ impl AppConfig {
         fingerprint: Option<String>,
         password_update: Option<Option<&str>>,
     ) -> Result<()> {
+        let endpoint = endpoint.trim().to_string();
+        let fingerprint = non_empty_fp(fingerprint.as_deref()).map(|s| s.to_ascii_lowercase());
         let encrypted_update = match password_update {
             None => None,
             Some(Some(pwd)) if !pwd.is_empty() => {
@@ -379,8 +480,13 @@ impl AppConfig {
             if !os.is_empty() && os != "unknown" {
                 existing.os = os;
             }
-            if fingerprint.as_ref().is_some_and(|fp| !fp.is_empty()) {
-                existing.fingerprint = fingerprint;
+            if let Some(fp) = fingerprint {
+                let cur_len = non_empty_fp(existing.fingerprint.as_deref())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                if cur_len == 0 || fp.len() >= cur_len {
+                    existing.fingerprint = Some(fp);
+                }
             }
             if let Some(new_pwd) = encrypted_update {
                 existing.saved_password_enc = new_pwd;
@@ -446,10 +552,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let secret = "S3cr3t!密码#2026";
         let enc = encrypt_peer_password_in_dir(tmp.path(), secret).unwrap();
-        assert!(enc.starts_with("v1:"));
+        assert!(enc.starts_with("v2:"));
         assert!(!enc.contains(secret));
         assert_eq!(
             decrypt_peer_password_in_dir(tmp.path(), &enc).as_deref(),
+            Some(secret)
+        );
+
+        // Legacy v1 ciphertext remains readable for smooth upgrades.
+        let key = load_or_create_vault_key(tmp.path()).unwrap();
+        let nonce = [7u8; 16];
+        let ct = xor_keystream(&key, &nonce, secret.as_bytes());
+        let tag = compute_legacy_mac_v1(&key, &nonce, &ct);
+        let legacy_v1 = format!("v1:{}:{}:{}", hex::encode(nonce), hex::encode(ct), hex::encode(tag));
+        assert_eq!(
+            decrypt_peer_password_in_dir(tmp.path(), &legacy_v1).as_deref(),
             Some(secret)
         );
 
@@ -459,7 +576,21 @@ mod tests {
         tampered.pop();
         tampered.push(last);
         assert_eq!(decrypt_peer_password_in_dir(tmp.path(), &tampered), None);
-        assert_eq!(decrypt_peer_password_in_dir(tmp.path(), "v1:demo"), None);
+        assert_eq!(decrypt_peer_password_in_dir(tmp.path(), "v2:demo"), None);
+    }
+
+    #[test]
+    fn peer_matches_rejects_mismatched_fingerprint_on_same_endpoint() {
+        let peer = SavedPeer {
+            name: "host".into(),
+            endpoint: "192.168.1.100:29480".into(),
+            os: "linux".into(),
+            fingerprint: Some("aaaa1111bbbb2222".into()),
+            saved_password_enc: None,
+        };
+        assert!(!peer_matches(&peer, "192.168.1.100:29480", Some("cccc3333dddd4444")));
+        assert!(peer_matches(&peer, "192.168.1.200:29480", Some("AAAA1111BBBB2222")));
+        assert!(peer_matches(&peer, "192.168.1.100:29480", None));
     }
 
     #[test]
@@ -537,6 +668,34 @@ mod tests {
         assert_eq!(cfg.unattended_password_hash.as_deref(), Some("$argon2id$dummy"));
         assert_eq!(cfg.saved_peers[0].saved_password_enc, None);
         assert!(cfg.sync_host_resolution);
+        assert_eq!(cfg.disconnect_hotkey, DisconnectHotkey::default());
+        assert_eq!(
+            cfg.disconnect_hotkey.display_string(),
+            "Ctrl + Shift + Alt + Esc"
+        );
+        assert_eq!(cfg.privacy_display_mode, PrivacyDisplayMode::Hint);
+        assert_eq!(cfg.nvenc, NvencConfig::default());
+    }
+
+    #[test]
+    fn nvenc_config_roundtrips_custom_values_and_ignores_legacy_enabled() {
+        let cfg = AppConfig {
+            nvenc: NvencConfig {
+                preset: lanremote_platform::NvencPreset::Quality,
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.nvenc, cfg.nvenc);
+
+        let mut legacy_val = serde_json::to_value(&cfg).unwrap();
+        legacy_val["nvenc"] = serde_json::json!({"enabled": false, "preset": "Quality"});
+        let legacy_parsed: AppConfig = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(
+            legacy_parsed.nvenc.preset,
+            lanremote_platform::NvencPreset::Quality
+        );
     }
 
     #[test]
@@ -561,5 +720,55 @@ mod tests {
         assert_eq!(cfg.saved_peers.len(), 1);
         assert_eq!(cfg.saved_peers[0].endpoint, "192.168.1.102:29480");
         assert!(!cfg.remove_saved_peer("10.0.2.2:29489"));
+    }
+
+    #[test]
+    fn upsert_saved_peer_ignores_null_fp_and_upgrades_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        let prefix = "0123456789abcdef";
+        let full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        cfg.upsert_saved_peer_in_dir(
+            tmp.path(),
+            "host".into(),
+            "192.168.1.10:29480".into(),
+            "linux".into(),
+            Some(prefix.into()),
+            Some(Some("pw123")),
+        )
+        .unwrap();
+        // "null" or whitespace must not erase an existing pinned fingerprint.
+        cfg.upsert_saved_peer_in_dir(
+            tmp.path(),
+            "host".into(),
+            "192.168.1.10:29480".into(),
+            "linux".into(),
+            Some("null".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.saved_peers[0].fingerprint.as_deref(), Some(prefix));
+
+        // 64-char fingerprint matches 16-char prefix without duplicating and upgrades in place.
+        cfg.upsert_saved_peer_in_dir(
+            tmp.path(),
+            "host".into(),
+            "192.168.1.10:29480".into(),
+            "linux".into(),
+            Some(full.into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.saved_peers.len(), 1);
+        assert_eq!(cfg.saved_peers[0].fingerprint.as_deref(), Some(full));
+        assert_eq!(
+            decrypt_peer_password_in_dir(
+                tmp.path(),
+                cfg.saved_peers[0].saved_password_enc.as_deref().unwrap()
+            )
+            .as_deref(),
+            Some("pw123")
+        );
     }
 }
