@@ -652,13 +652,15 @@ pub fn segmented_control<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
-            let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+            let (track_rect, track_resp) =
+                ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
             let mut x = track_rect.left();
-            for (val, active, text_color, galley, w) in items {
+            for (idx, (val, active, text_color, galley, w)) in items.into_iter().enumerate() {
                 let rect = Rect::from_min_size(Pos2::new(x, track_rect.top()), Vec2::new(w, h));
                 let resp = ui.interact(
                     rect,
-                    ui.id().with(("seg_opt", x.to_bits(), val_tag(val, options))),
+                    // Anchor each segment ID to track_resp.id so sibling controls never collide.
+                    track_resp.id.with(idx),
                     Sense::click(),
                 );
                 if active {
@@ -679,13 +681,6 @@ pub fn segmented_control<T: Copy + PartialEq>(
             }
         });
     changed
-}
-
-fn val_tag<T: Copy + PartialEq>(val: T, options: &[(T, &str)]) -> usize {
-    options
-        .iter()
-        .position(|(v, _)| *v == val)
-        .unwrap_or(0)
 }
 
 /// Aligned two-column settings row with vertically centered right-hand control.
@@ -758,4 +753,89 @@ pub fn toast_banner(ctx: &egui::Context, p: &Palette, text: &str) {
                     });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{segmented_control, setting_row};
+    use crate::theme::Palette;
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+    fn render_and_click(
+        ctx: &egui::Context,
+        p: &Palette,
+        first: &mut u32,
+        second: &mut u32,
+        click_pos: Option<Pos2>,
+    ) -> (Rect, Rect) {
+        let mut rect_first = Rect::NOTHING;
+        let mut rect_second = Rect::NOTHING;
+
+        let mut run_pass = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.begin_pass(input);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                setting_row(ui, p, "First", None, |ui| {
+                    let r = ui.scope(|ui| {
+                        segmented_control(ui, p, first, &[(1, "A"), (2, "B")]);
+                    });
+                    rect_first = r.response.rect;
+                });
+                setting_row(ui, p, "Second", None, |ui| {
+                    let r = ui.scope(|ui| {
+                        segmented_control(ui, p, second, &[(1, "X"), (2, "Y")]);
+                    });
+                    rect_second = r.response.rect;
+                });
+            });
+            let _ = ctx.end_pass();
+        };
+
+        if let Some(pos) = click_pos {
+            run_pass(vec![Event::PointerMoved(pos)]);
+            run_pass(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            run_pass(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        } else {
+            run_pass(vec![]);
+        }
+        (rect_first, rect_second)
+    }
+
+    #[test]
+    fn segmented_control_siblings_have_distinct_ids_and_both_respond_to_clicks() {
+        let ctx = egui::Context::default();
+        let p = Palette::dark();
+        let mut first = 1u32;
+        let mut second = 1u32;
+
+        // First layout pass captures bounding rects for both sibling controls.
+        let (r1, r2) = render_and_click(&ctx, &p, &mut first, &mut second, None);
+        assert!(r1.width() > 40.0 && r2.width() > 40.0);
+
+        // Click the second option ("B") in the FIRST control.
+        let click_first = Pos2::new(r1.right() - 16.0, r1.center().y);
+        render_and_click(&ctx, &p, &mut first, &mut second, Some(click_first));
+        assert_eq!(first, 2, "first segmented_control should respond to click");
+        assert_eq!(second, 1, "second segmented_control must remain unaffected");
+
+        // Click the second option ("Y") in the SECOND control.
+        let click_second = Pos2::new(r2.right() - 16.0, r2.center().y);
+        render_and_click(&ctx, &p, &mut first, &mut second, Some(click_second));
+        assert_eq!(first, 2, "first segmented_control must remain unchanged");
+        assert_eq!(second, 2, "second segmented_control should respond to click");
+    }
 }

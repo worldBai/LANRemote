@@ -1,8 +1,13 @@
 use eframe::egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
 use eframe::wgpu;
+use lanremote_platform::CpuNv12Frame;
+#[cfg(target_os = "macos")]
 use lanremote_platform::macos::MacosNv12Surface;
+#[cfg(target_os = "macos")]
 use metal::foreign_types::ForeignType;
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
+use std::sync::Arc;
 
 const NV12_WGSL: &str = r#"
 struct VsOut {
@@ -57,12 +62,45 @@ pub struct Nv12RenderResources {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    #[cfg(target_os = "macos")]
     last_surface_ptr: usize,
+    #[cfg(target_os = "macos")]
     current_bind_group: Option<wgpu::BindGroup>,
+    #[cfg(target_os = "macos")]
     _y_tex: Option<wgpu::Texture>,
+    #[cfg(target_os = "macos")]
     _uv_tex: Option<wgpu::Texture>,
     // Keep the underlying CVPixelBuffer/IOSurface alive while Metal samples its textures.
+    #[cfg(target_os = "macos")]
     _surface_keepalive: Option<MacosNv12Surface>,
+    // Persistent cross-platform CPU->GPU NV12 textures (Linux CUDA NVDEC / VA-API / CPU fallback).
+    cpu_w: u32,
+    cpu_h: u32,
+    cpu_last_seq: u64,
+    cpu_y_tex: Option<wgpu::Texture>,
+    cpu_uv_tex: Option<wgpu::Texture>,
+    cpu_bind_group: Option<wgpu::BindGroup>,
+}
+
+/// Drop cached NV12 textures and surface keepalives when disconnecting a session.
+pub fn reset_nv12_resources(render_state: &RenderState) {
+    let mut renderer = render_state.renderer.write();
+    if let Some(res) = renderer.callback_resources.get_mut::<Nv12RenderResources>() {
+        #[cfg(target_os = "macos")]
+        {
+            res.last_surface_ptr = 0;
+            res.current_bind_group = None;
+            res._y_tex = None;
+            res._uv_tex = None;
+            res._surface_keepalive = None;
+        }
+        res.cpu_w = 0;
+        res.cpu_h = 0;
+        res.cpu_last_seq = 0;
+        res.cpu_y_tex = None;
+        res.cpu_uv_tex = None;
+        res.cpu_bind_group = None;
+    }
 }
 
 /// Register the zero-copy NV12→RGB Metal/wgpu render pipeline with `egui_wgpu`.
@@ -161,21 +199,199 @@ pub fn init_nv12_renderer(render_state: &RenderState) {
             pipeline,
             bind_group_layout,
             sampler,
+            #[cfg(target_os = "macos")]
             last_surface_ptr: 0,
+            #[cfg(target_os = "macos")]
             current_bind_group: None,
+            #[cfg(target_os = "macos")]
             _y_tex: None,
+            #[cfg(target_os = "macos")]
             _uv_tex: None,
+            #[cfg(target_os = "macos")]
             _surface_keepalive: None,
+            cpu_w: 0,
+            cpu_h: 0,
+            cpu_last_seq: 0,
+            cpu_y_tex: None,
+            cpu_uv_tex: None,
+            cpu_bind_group: None,
         });
 }
 
+/// Cross-platform `egui_wgpu` paint callback uploading a CPU NV12 frame into persistent GPU textures.
+pub struct CpuNv12PaintCallback {
+    pub frame: Arc<CpuNv12Frame>,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+}
+
+impl CallbackTrait for CpuNv12PaintCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(res) = callback_resources.get_mut::<Nv12RenderResources>() else {
+            return Vec::new();
+        };
+        if self.width == 0 || self.height == 0 {
+            return Vec::new();
+        }
+        if self.seq == res.cpu_last_seq
+            && res.cpu_w == self.width
+            && res.cpu_h == self.height
+            && res.cpu_bind_group.is_some()
+        {
+            return Vec::new();
+        }
+
+        let uv_w = self.width.div_ceil(2);
+        let uv_h = self.height.div_ceil(2);
+
+        if res.cpu_w != self.width
+            || res.cpu_h != self.height
+            || res.cpu_y_tex.is_none()
+            || res.cpu_uv_tex.is_none()
+            || res.cpu_bind_group.is_none()
+        {
+            let y_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("lanremote_cpu_nv12_y"),
+                size: wgpu::Extent3d {
+                    width: self.width,
+                    height: self.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("lanremote_cpu_nv12_uv"),
+                size: wgpu::Extent3d {
+                    width: uv_w,
+                    height: uv_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lanremote_cpu_nv12_bg"),
+                layout: &res.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&uv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&res.sampler),
+                    },
+                ],
+            });
+            res.cpu_w = self.width;
+            res.cpu_h = self.height;
+            res.cpu_y_tex = Some(y_tex);
+            res.cpu_uv_tex = Some(uv_tex);
+            res.cpu_bind_group = Some(bg);
+        }
+
+        if let (Some(y_tex), Some(uv_tex)) = (res.cpu_y_tex.as_ref(), res.cpu_uv_tex.as_ref()) {
+            let uv_min_stride = uv_w.saturating_mul(2);
+            if self.frame.y_stride < self.width || self.frame.uv_stride < uv_min_stride {
+                return Vec::new();
+            }
+            let y_needed = (self.frame.y_stride as usize).saturating_mul(self.height as usize);
+            let uv_needed = (self.frame.uv_stride as usize).saturating_mul(uv_h as usize);
+            if self.frame.y_plane.len() >= y_needed && self.frame.uv_plane.len() >= uv_needed {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: y_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.frame.y_plane[..y_needed],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.frame.y_stride),
+                        rows_per_image: Some(self.height),
+                    },
+                    wgpu::Extent3d {
+                        width: self.width,
+                        height: self.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: uv_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.frame.uv_plane[..uv_needed],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.frame.uv_stride),
+                        rows_per_image: Some(uv_h),
+                    },
+                    wgpu::Extent3d {
+                        width: uv_w,
+                        height: uv_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                res.cpu_last_seq = self.seq;
+            }
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &CallbackResources,
+    ) {
+        let Some(res) = callback_resources.get::<Nv12RenderResources>() else {
+            return;
+        };
+        let Some(bg) = res.cpu_bind_group.as_ref() else {
+            return;
+        };
+        render_pass.set_pipeline(&res.pipeline);
+        render_pass.set_bind_group(0, bg, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+}
+
 /// `egui_wgpu` paint callback rendering an IOSurface-backed NV12 `CVPixelBuffer` directly on GPU.
+#[cfg(target_os = "macos")]
 pub struct Nv12PaintCallback {
     pub surface: MacosNv12Surface,
     pub width: u32,
     pub height: u32,
 }
 
+#[cfg(target_os = "macos")]
 impl CallbackTrait for Nv12PaintCallback {
     fn prepare(
         &self,
@@ -203,7 +419,8 @@ impl CallbackTrait for Nv12PaintCallback {
             return Vec::new();
         };
 
-        let Some((y_raw_ptr, uv_raw_ptr)) = self.surface.create_metal_nv12_textures(mtl_dev_ptr)
+        let Some((y_raw_ptr, uv_raw_ptr)) =
+            (unsafe { self.surface.create_metal_nv12_textures(mtl_dev_ptr) })
         else {
             return Vec::new();
         };

@@ -12,6 +12,7 @@ pub fn render_drawer(
     s: &Strings,
     lang: AppLanguage,
     receive_dir: &Path,
+    rt: &tokio::runtime::Handle,
     ui: &mut egui::Ui,
 ) {
     let left_x = ui.max_rect().left() - 16.0;
@@ -76,11 +77,16 @@ pub fn render_drawer(
                     )
                     .clicked()
                     {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            if !files.is_empty() {
-                                sess.client.send_files(files);
+                        let client = std::sync::Arc::clone(&sess.client);
+                        rt.spawn(async move {
+                            if let Some(handles) = rfd::AsyncFileDialog::new().pick_files().await {
+                                let files: Vec<std::path::PathBuf> =
+                                    handles.into_iter().map(|h| h.path().to_path_buf()).collect();
+                                if !files.is_empty() {
+                                    client.send_files(files);
+                                }
                             }
-                        }
+                        });
                     }
                     let w1 = cols[1].available_width();
                     if widgets::secondary_button_sized(

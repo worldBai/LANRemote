@@ -2,9 +2,8 @@ use crate::state::{AuthInputMode, HomeTab, LanRemoteApp};
 use crate::theme::{Palette, ThemeMode};
 use crate::widgets::{self, IconKind};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, RichText, Sense, Stroke, Vec2};
-use lanremote_core::auth::hash_password;
 use lanremote_core::AppLanguage;
-use lanremote_platform::GpuPreference;
+use lanremote_platform::{DisconnectHotkey, GpuPreference, NvencPreset, PrivacyDisplayMode};
 use lanremote_protocol::VideoCodec;
 
 fn format_pin(pin: &str) -> String {
@@ -93,6 +92,7 @@ fn render_sidebar(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palette, ui: 
         None,
     ) {
         app.active_tab = HomeTab::Devices;
+        app.recording_disconnect_hotkey = false;
     }
     ui.add_space(4.0);
     let host_dot = Some(if app.host.is_some() { p.green } else { p.amber });
@@ -106,6 +106,7 @@ fn render_sidebar(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palette, ui: 
         host_dot,
     ) {
         app.active_tab = HomeTab::Host;
+        app.recording_disconnect_hotkey = false;
     }
     ui.add_space(4.0);
     if nav_item(
@@ -677,17 +678,17 @@ fn render_host_tab(
                             &format!("{}: {peer}", s.host_current_client),
                         );
                         if app.host_privacy.active {
+                            let hk_label = app.config.disconnect_hotkey.display_string();
+                            let banner = s.host_privacy_banner(app.language, &hk_label);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if widgets::danger_button(ui, p, s.btn_unblank_now).clicked() {
-                                    if let Ok(st) = app.platform.privacy().disable() {
+                                    if let Some(host) = &app.host {
+                                        host.disable_privacy();
+                                    } else if let Ok(st) = app.platform.privacy().disable() {
                                         app.host_privacy = st;
                                     }
                                 }
-                                ui.label(
-                                    RichText::new(s.host_privacy_banner)
-                                        .size(12.0)
-                                        .color(p.amber),
-                                );
+                                ui.label(RichText::new(banner).size(12.0).color(p.amber));
                             });
                         }
                     });
@@ -733,13 +734,18 @@ fn render_host_tab(
             if (widgets::primary_button(ui, p, s.btn_save_pwd).clicked() || enter)
                 && !app.password_draft.is_empty()
             {
-                if let Ok(hash) = hash_password(&app.password_draft) {
-                    let _ = app.auth.set_password(Some(&app.password_draft));
-                    app.config.unattended_password_hash = Some(hash);
-                    app.save_config();
-                    app.password_draft.clear();
-                    let msg = s.toast_pwd_updated;
-                    app.show_toast(msg);
+                match app.auth.set_password(Some(&app.password_draft)) {
+                    Ok(hash) => {
+                        app.config.unattended_password_hash = hash;
+                        app.save_config();
+                        app.password_draft.clear();
+                        let msg = s.toast_pwd_updated;
+                        app.show_toast(msg);
+                    }
+                    Err(e) => {
+                        let msg = format!("{}{e}", s.toast_pwd_set_failed);
+                        app.show_toast(msg);
+                    }
                 }
             }
             if app.auth.has_password() && widgets::secondary_button(ui, p, s.btn_clear).clicked() {
@@ -790,7 +796,11 @@ fn render_host_tab(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !sr_ok && widgets::secondary_button(ui, p, s.btn_open_settings).clicked() {
-                    app.platform.permissions().open_screen_recording_settings();
+                    if app.platform.permissions().request_screen_recording() {
+                        app.permissions = app.platform.permissions().status();
+                    } else {
+                        app.platform.permissions().open_screen_recording_settings();
+                    }
                 }
             });
         });
@@ -814,6 +824,137 @@ fn render_host_tab(
     if let Some(msg) = &app.host_status_msg {
         ui.add_space(10.0);
         ui.label(RichText::new(msg).size(12.0).color(p.red));
+    }
+}
+
+fn egui_key_to_canonical(key: egui::Key) -> Option<&'static str> {
+    let name = match key {
+        egui::Key::A => "A",
+        egui::Key::B => "B",
+        egui::Key::C => "C",
+        egui::Key::D => "D",
+        egui::Key::E => "E",
+        egui::Key::F => "F",
+        egui::Key::G => "G",
+        egui::Key::H => "H",
+        egui::Key::I => "I",
+        egui::Key::J => "J",
+        egui::Key::K => "K",
+        egui::Key::L => "L",
+        egui::Key::M => "M",
+        egui::Key::N => "N",
+        egui::Key::O => "O",
+        egui::Key::P => "P",
+        egui::Key::Q => "Q",
+        egui::Key::R => "R",
+        egui::Key::S => "S",
+        egui::Key::T => "T",
+        egui::Key::U => "U",
+        egui::Key::V => "V",
+        egui::Key::W => "W",
+        egui::Key::X => "X",
+        egui::Key::Y => "Y",
+        egui::Key::Z => "Z",
+        egui::Key::Num0 => "Num0",
+        egui::Key::Num1 => "Num1",
+        egui::Key::Num2 => "Num2",
+        egui::Key::Num3 => "Num3",
+        egui::Key::Num4 => "Num4",
+        egui::Key::Num5 => "Num5",
+        egui::Key::Num6 => "Num6",
+        egui::Key::Num7 => "Num7",
+        egui::Key::Num8 => "Num8",
+        egui::Key::Num9 => "Num9",
+        egui::Key::F1 => "F1",
+        egui::Key::F2 => "F2",
+        egui::Key::F3 => "F3",
+        egui::Key::F4 => "F4",
+        egui::Key::F5 => "F5",
+        egui::Key::F6 => "F6",
+        egui::Key::F7 => "F7",
+        egui::Key::F8 => "F8",
+        egui::Key::F9 => "F9",
+        egui::Key::F10 => "F10",
+        egui::Key::F11 => "F11",
+        egui::Key::F12 => "F12",
+        egui::Key::Escape => "Escape",
+        egui::Key::Enter => "Enter",
+        egui::Key::Tab => "Tab",
+        egui::Key::Space => "Space",
+        egui::Key::Backspace => "Backspace",
+        egui::Key::Delete => "Delete",
+        egui::Key::Home => "Home",
+        egui::Key::End => "End",
+        egui::Key::PageUp => "PageUp",
+        egui::Key::PageDown => "PageDown",
+        egui::Key::ArrowLeft => "ArrowLeft",
+        egui::Key::ArrowRight => "ArrowRight",
+        egui::Key::ArrowUp => "ArrowUp",
+        egui::Key::ArrowDown => "ArrowDown",
+        egui::Key::Minus => "Minus",
+        egui::Key::Equals => "Equals",
+        egui::Key::OpenBracket => "OpenBracket",
+        egui::Key::CloseBracket => "CloseBracket",
+        egui::Key::Backslash => "Backslash",
+        egui::Key::Semicolon => "Semicolon",
+        egui::Key::Quote => "Quote",
+        egui::Key::Comma => "Comma",
+        egui::Key::Period => "Period",
+        egui::Key::Slash => "Slash",
+        egui::Key::Backtick => "Backtick",
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn capture_disconnect_hotkey_input(app: &mut LanRemoteApp, ui: &egui::Ui) {
+    if ui.ctx().wants_keyboard_input() {
+        return;
+    }
+    let s = app.tr();
+    let events = ui.input(|i| i.events.clone());
+    for ev in events {
+        if let egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = ev
+        {
+            if modifiers.mac_cmd {
+                app.show_toast(s.hotkey_no_mac_cmd);
+                return;
+            }
+            let ctrl = modifiers.ctrl;
+            let shift = modifiers.shift;
+            let alt = modifiers.alt;
+            let key = crate::keymap::normalize_egui_key(key, physical_key);
+            if key == egui::Key::Escape && !ctrl && !shift && !alt {
+                app.recording_disconnect_hotkey = false;
+                return;
+            }
+            let Some(canonical) = egui_key_to_canonical(key) else {
+                continue;
+            };
+            if !ctrl && !shift && !alt {
+                app.show_toast(s.hotkey_need_modifier);
+                return;
+            }
+            let new_hk = DisconnectHotkey {
+                ctrl,
+                shift,
+                alt,
+                key: canonical.to_string(),
+            };
+            let label = new_hk.display_string();
+            app.config.disconnect_hotkey = new_hk;
+            app.recording_disconnect_hotkey = false;
+            app.save_config();
+            app.show_toast(format!("{}{label}", s.toast_hotkey_updated));
+            return;
+        }
     }
 }
 
@@ -943,6 +1084,57 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
 
     ui.add_space(14.0);
 
+    // Card 1b: Dedicated NVIDIA NVENC Settings
+    widgets::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(s.settings_nvenc_title)
+                .size(15.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(12.0);
+        let nvenc_active = app
+            .local_gpus
+            .iter()
+            .any(|g| g.vendor.eq_ignore_ascii_case("NVIDIA") && g.selected_for_codec);
+        let preset_sub = if nvenc_active {
+            s.settings_nvenc_preset_sub
+        } else {
+            s.settings_nvenc_unavailable_sub
+        };
+        ui.add_enabled_ui(nvenc_active, |ui| {
+            widgets::setting_row(
+                ui,
+                p,
+                s.settings_nvenc_preset_title,
+                Some(preset_sub),
+                |ui| {
+                    let mut preset = app.config.nvenc.preset;
+                    if widgets::segmented_control(
+                        ui,
+                        p,
+                        &mut preset,
+                        &[
+                            (NvencPreset::UltraLowLatency, s.nvenc_preset_p1),
+                            (NvencPreset::Performance, s.nvenc_preset_p2),
+                            (NvencPreset::Balanced, s.nvenc_preset_p4),
+                            (NvencPreset::Quality, s.nvenc_preset_p6),
+                        ],
+                    ) {
+                        app.config.nvenc.preset = preset;
+                        app.platform.set_nvenc_config(app.config.nvenc);
+                        app.save_config();
+                        let msg = s.toast_nvenc_preset_set(lang, s.nvenc_preset_label(preset));
+                        app.show_toast(msg);
+                    }
+                },
+            );
+        });
+    });
+
+    ui.add_space(14.0);
+
     // Card 2: Audio & Gaming
     widgets::card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1013,8 +1205,10 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
                         app.save_config();
                         app.stop_host();
                         app.start_host();
-                        let msg = s.toast_port_set(lang, port);
-                        app.show_toast(msg);
+                        if app.host.is_some() {
+                            let msg = s.toast_port_set(lang, port);
+                            app.show_toast(msg);
+                        }
                     }
                 }
             }
@@ -1055,7 +1249,102 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
 
     ui.add_space(14.0);
 
-    // Card 4: Language & Appearance
+    // Card 4: Privacy & Shortcuts
+    if app.recording_disconnect_hotkey {
+        capture_disconnect_hotkey_input(app, ui);
+    }
+    widgets::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(s.settings_shortcuts_title)
+                .size(15.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(12.0);
+        widgets::setting_row(
+            ui,
+            p,
+            s.settings_privacy_mode,
+            Some(s.settings_privacy_mode_sub),
+            |ui| {
+                let mut mode = app.config.privacy_display_mode;
+                if widgets::segmented_control(
+                    ui,
+                    p,
+                    &mut mode,
+                    &[
+                        (PrivacyDisplayMode::Hint, s.privacy_mode_hint),
+                        (PrivacyDisplayMode::FullBlack, s.privacy_mode_full_black),
+                    ],
+                ) {
+                    app.config.privacy_display_mode = mode;
+                    app.save_config();
+                    let label = match mode {
+                        PrivacyDisplayMode::Hint => s.privacy_mode_hint,
+                        PrivacyDisplayMode::FullBlack => s.privacy_mode_full_black,
+                    };
+                    app.show_toast(format!("{}{label}", s.toast_privacy_mode_set));
+                }
+            },
+        );
+        ui.add_space(12.0);
+        widgets::setting_row(
+            ui,
+            p,
+            s.settings_disconnect_hotkey,
+            Some(s.settings_disconnect_hotkey_sub),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if app.recording_disconnect_hotkey {
+                    if widgets::secondary_button(ui, p, s.btn_cancel).clicked() {
+                        app.recording_disconnect_hotkey = false;
+                    }
+                    egui::Frame::new()
+                        .fill(p.accent_soft)
+                        .stroke(Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(s.hotkey_recording_hint)
+                                    .size(12.5)
+                                    .color(p.accent_hover),
+                            );
+                        });
+                } else {
+                    if widgets::secondary_button(ui, p, s.btn_reset_hotkey).clicked() {
+                        let default_hk = DisconnectHotkey::default();
+                        let label = default_hk.display_string();
+                        app.config.disconnect_hotkey = default_hk;
+                        app.save_config();
+                        app.show_toast(format!("{}{label}", s.toast_hotkey_reset));
+                    }
+                    if widgets::primary_button(ui, p, s.btn_edit_hotkey).clicked() {
+                        app.recording_disconnect_hotkey = true;
+                    }
+                    egui::Frame::new()
+                        .fill(p.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, p.border_strong))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(app.config.disconnect_hotkey.display_string())
+                                    .size(12.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                        });
+                }
+            },
+        );
+    });
+
+    ui.add_space(14.0);
+
+    // Card 5: Language & Appearance
     widgets::card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
@@ -1244,7 +1533,9 @@ fn render_connect_dialog(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palett
                                 s.btn_establish_connect
                             };
                             ui.add_enabled_ui(!dlg.connecting, |ui| {
-                                if widgets::primary_button(ui, p, label).clicked() || enter {
+                                if widgets::primary_button(ui, p, label).clicked()
+                                    || (!dlg.connecting && enter)
+                                {
                                     should_submit = true;
                                 }
                             });
@@ -1271,6 +1562,6 @@ fn render_connect_dialog(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palett
     if should_submit {
         app.submit_connect();
     } else if should_close {
-        app.connect_dialog = None;
+        app.cancel_connect();
     }
 }

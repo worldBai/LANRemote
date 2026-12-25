@@ -1,10 +1,10 @@
 use egui::Key;
 
-/// Map an `egui::Key` to a macOS virtual keycode (or best-effort fallback on other OSes).
-pub fn egui_key_to_vk(key: Key) -> u16 {
+/// Map an `egui::Key` to a platform virtual keycode (`None` if unmapped).
+pub fn egui_key_to_vk(key: Key) -> Option<u16> {
     #[cfg(target_os = "macos")]
     {
-        match key {
+        let code = match key {
             Key::A => 0,
             Key::S => 1,
             Key::D => 2,
@@ -87,23 +87,112 @@ pub fn egui_key_to_vk(key: Key) -> u16 {
             Key::ArrowRight => 124,
             Key::ArrowDown => 125,
             Key::ArrowUp => 126,
-            _ => 0,
-        }
+            _ => return None,
+        };
+        Some(code)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        match key {
-            Key::Enter => 13,
-            Key::Escape => 27,
-            Key::Backspace => 8,
-            Key::Tab => 9,
-            Key::Space => 32,
-            Key::ArrowLeft => 37,
-            Key::ArrowUp => 38,
-            Key::ArrowRight => 39,
-            Key::ArrowDown => 40,
-            Key::Delete => 46,
-            _ => key as u16,
-        }
+        let code = match key {
+            Key::A => b'A' as u16,
+            Key::B => b'B' as u16,
+            Key::C => b'C' as u16,
+            Key::D => b'D' as u16,
+            Key::E => b'E' as u16,
+            Key::F => b'F' as u16,
+            Key::G => b'G' as u16,
+            Key::H => b'H' as u16,
+            Key::I => b'I' as u16,
+            Key::J => b'J' as u16,
+            Key::K => b'K' as u16,
+            Key::L => b'L' as u16,
+            Key::M => b'M' as u16,
+            Key::N => b'N' as u16,
+            Key::O => b'O' as u16,
+            Key::P => b'P' as u16,
+            Key::Q => b'Q' as u16,
+            Key::R => b'R' as u16,
+            Key::S => b'S' as u16,
+            Key::T => b'T' as u16,
+            Key::U => b'U' as u16,
+            Key::V => b'V' as u16,
+            Key::W => b'W' as u16,
+            Key::X => b'X' as u16,
+            Key::Y => b'Y' as u16,
+            Key::Z => b'Z' as u16,
+            Key::Num0 => b'0' as u16,
+            Key::Num1 => b'1' as u16,
+            Key::Num2 => b'2' as u16,
+            Key::Num3 => b'3' as u16,
+            Key::Num4 => b'4' as u16,
+            Key::Num5 => b'5' as u16,
+            Key::Num6 => b'6' as u16,
+            Key::Num7 => b'7' as u16,
+            Key::Num8 => b'8' as u16,
+            Key::Num9 => b'9' as u16,
+            Key::Enter => 0x0D,
+            Key::Escape => 0x1B,
+            Key::Backspace => 0x08,
+            Key::Tab => 0x09,
+            Key::Space => 0x20,
+            Key::Insert => 0x2D,
+            Key::Delete => 0x2E,
+            Key::Home => 0x24,
+            Key::End => 0x23,
+            Key::PageUp => 0x21,
+            Key::PageDown => 0x22,
+            Key::ArrowLeft => 0x25,
+            Key::ArrowUp => 0x26,
+            Key::ArrowRight => 0x27,
+            Key::ArrowDown => 0x28,
+            Key::F1 => 0x70,
+            Key::F2 => 0x71,
+            Key::F3 => 0x72,
+            Key::F4 => 0x73,
+            Key::F5 => 0x74,
+            Key::F6 => 0x75,
+            Key::F7 => 0x76,
+            Key::F8 => 0x77,
+            Key::F9 => 0x78,
+            Key::F10 => 0x79,
+            Key::F11 => 0x7A,
+            Key::F12 => 0x7B,
+            Key::F13 => 0x7C,
+            Key::F14 => 0x7D,
+            Key::F15 => 0x7E,
+            Key::F16 => 0x7F,
+            Key::F17 => 0x80,
+            Key::F18 => 0x81,
+            Key::F19 => 0x82,
+            Key::F20 => 0x83,
+            Key::Semicolon => 0xBA,
+            Key::Equals => 0xBB,
+            Key::Comma => 0xBC,
+            Key::Minus => 0xBD,
+            Key::Period => 0xBE,
+            Key::Slash => 0xBF,
+            Key::Backtick => 0xC0,
+            Key::OpenBracket => 0xDB,
+            Key::Backslash => 0xDC,
+            Key::CloseBracket => 0xDD,
+            Key::Quote => 0xDE,
+            _ => return None,
+        };
+        Some(code)
+    }
+}
+
+/// Normalize egui's shifted punctuation key variants back to the physical base key
+/// so host key injection receives consistent logical key names and virtual keycodes.
+pub fn normalize_egui_key(key: Key, physical_key: Option<Key>) -> Key {
+    match key {
+        Key::Colon => physical_key.unwrap_or(Key::Semicolon),
+        Key::Plus => physical_key.unwrap_or(Key::Equals),
+        Key::Pipe => physical_key.unwrap_or(Key::Backslash),
+        Key::Questionmark => physical_key.unwrap_or(Key::Slash),
+        Key::Exclamationmark => physical_key.unwrap_or(Key::Num1),
+        Key::OpenCurlyBracket => physical_key.unwrap_or(Key::OpenBracket),
+        Key::CloseCurlyBracket => physical_key.unwrap_or(Key::CloseBracket),
+        other => other,
     }
 }

@@ -1,6 +1,7 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 mod i18n;
 mod keymap;
-#[cfg(target_os = "macos")]
 mod nv12_renderer;
 mod state;
 mod theme;
@@ -74,27 +75,28 @@ fn main() -> Result<()> {
     let capture_ui = cli.capture_ui.clone();
     let mut config = if capture_ui.is_some() {
         // Never mutate or persist the user's real config.json during UI screenshot capture.
-        let mut demo = AppConfig::default();
-        demo.listen_port = 0;
-        demo.dark_mode = Some(true);
-        demo.language = lanremote_core::AppLanguage::ZhHans;
-        demo.saved_peers = vec![
-            lanremote_core::config::SavedPeer {
-                name: "linux-host".into(),
-                endpoint: "192.168.1.100:29480".into(),
-                os: "linux".into(),
-                fingerprint: Some("0123456789abcdef".into()),
-                saved_password_enc: Some("v1:demo".into()),
-            },
-            lanremote_core::config::SavedPeer {
-                name: "Workstation-Win".into(),
-                endpoint: "192.168.1.101:29480".into(),
-                os: "windows".into(),
-                fingerprint: Some("9f8e7d6c5b4a3210".into()),
-                saved_password_enc: None,
-            },
-        ];
-        demo
+        AppConfig {
+            listen_port: 0,
+            dark_mode: Some(true),
+            language: lanremote_core::AppLanguage::ZhHans,
+            saved_peers: vec![
+                lanremote_core::config::SavedPeer {
+                    name: "linux-host".into(),
+                    endpoint: "192.168.1.100:29480".into(),
+                    os: "linux".into(),
+                    fingerprint: Some("0123456789abcdef".into()),
+                    saved_password_enc: Some("v1:demo".into()),
+                },
+                lanremote_core::config::SavedPeer {
+                    name: "Workstation-Win".into(),
+                    endpoint: "192.168.1.101:29480".into(),
+                    os: "windows".into(),
+                    fingerprint: Some("9f8e7d6c5b4a3210".into()),
+                    saved_password_enc: None,
+                },
+            ],
+            ..Default::default()
+        }
     } else {
         AppConfig::load_or_create().unwrap_or_default()
     };
@@ -125,9 +127,14 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let _rt_guard = rt.enter();
 
     let identity = TlsIdentity::load_or_create(&AppConfig::config_dir(), &config.device_name)
-        .unwrap_or_else(|_| TlsIdentity::generate_ephemeral(&config.device_name).unwrap());
+        .unwrap_or_else(|e| {
+            tracing::warn!("failed to load/create persisted TLS identity, using ephemeral cert: {e:#}");
+            TlsIdentity::generate_ephemeral(&config.device_name)
+                .expect("failed to generate ephemeral TLS identity")
+        });
     let platform = create_default_backend();
 
     if let Some(peer) = cli.verify_peer {
@@ -146,9 +153,11 @@ fn main() -> Result<()> {
     }
 
     let initial_title = i18n::strings(config.language).window_title;
-    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
-    wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
-    wgpu_options.desired_maximum_frame_latency = Some(1);
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+        desired_maximum_frame_latency: Some(1),
+        ..Default::default()
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(initial_title)
         .with_inner_size([1180.0, 760.0])
@@ -171,11 +180,11 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx, initial_theme);
             load_system_cjk_fonts(&cc.egui_ctx);
-            #[cfg(target_os = "macos")]
             if let Some(rs) = &cc.wgpu_render_state {
                 nv12_renderer::init_nv12_renderer(rs);
             }
-            let app = match capture_ui {
+            let wgpu_rs = cc.wgpu_render_state.clone();
+            let mut app = match capture_ui {
                 Some(dir) => LanRemoteApp::new_for_capture(
                     cc.egui_ctx.clone(),
                     rt_handle,
@@ -192,6 +201,7 @@ fn main() -> Result<()> {
                     platform,
                 ),
             };
+            app.wgpu_render_state = wgpu_rs;
             Ok(Box::new(app))
         }),
     );
@@ -258,7 +268,19 @@ async fn run_host_only(
         }
     });
 
-    tokio::signal::ctrl_c().await?;
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+    }
     tracing::info!("收到退出信号，正在恢复屏幕亮度与分辨率...");
     host.stop();
     ev_task.abort();
@@ -518,9 +540,10 @@ async fn run_verify_peer(
     Ok(())
 }
 
+pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
 fn load_app_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../../../assets/icon.png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(APP_ICON_PNG));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
@@ -529,8 +552,9 @@ fn load_app_icon() -> Option<egui::IconData> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for chunk in raw.chunks_exact(3) {
+            let (chunks, _) = raw.as_chunks::<3>();
+            let mut out = Vec::with_capacity(chunks.len() * 4);
+            for chunk in chunks {
                 out.extend_from_slice(chunk);
                 out.push(255);
             }

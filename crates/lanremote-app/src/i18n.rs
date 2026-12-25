@@ -1,10 +1,13 @@
 use lanremote_core::AppLanguage;
-use lanremote_platform::GpuPreference;
+use lanremote_platform::{GpuPreference, NvencPreset};
 
 /// Complete static UI localization table for Simplified Chinese, English, and Traditional Chinese.
 pub struct Strings {
     pub window_title: &'static str,
     pub brand_subtitle: &'static str,
+    pub tray_tooltip: &'static str,
+    pub tray_show_window: &'static str,
+    pub tray_quit: &'static str,
 
     // Navigation & sidebar
     pub nav_devices: &'static str,
@@ -20,6 +23,7 @@ pub struct Strings {
     pub toast_peer_removed: &'static str,
     pub toast_pwd_updated: &'static str,
     pub toast_pwd_cleared: &'static str,
+    pub toast_pwd_set_failed: &'static str,
     pub toast_peer_pwd_cleared: &'static str,
 
     // Devices tab
@@ -50,7 +54,6 @@ pub struct Strings {
     pub tooltip_copy_pin: &'static str,
     pub tooltip_copy_addr: &'static str,
     pub host_current_client: &'static str,
-    pub host_privacy_banner: &'static str,
     pub btn_unblank_now: &'static str,
     pub host_security_title: &'static str,
     pub host_pwd_enabled: &'static str,
@@ -84,6 +87,14 @@ pub struct Strings {
     pub gpu_tag_igpu: &'static str,
     pub gpu_tag_dgpu: &'static str,
     pub gpu_tag_active: &'static str,
+    pub settings_nvenc_title: &'static str,
+    pub settings_nvenc_preset_title: &'static str,
+    pub settings_nvenc_preset_sub: &'static str,
+    pub settings_nvenc_unavailable_sub: &'static str,
+    pub nvenc_preset_p1: &'static str,
+    pub nvenc_preset_p2: &'static str,
+    pub nvenc_preset_p4: &'static str,
+    pub nvenc_preset_p6: &'static str,
     pub settings_gaming_title: &'static str,
     pub settings_audio_title: &'static str,
     pub settings_audio_sub: &'static str,
@@ -98,6 +109,21 @@ pub struct Strings {
     pub settings_clip_threshold: &'static str,
     pub settings_recv_dir: &'static str,
     pub btn_open_dir: &'static str,
+    pub settings_shortcuts_title: &'static str,
+    pub settings_privacy_mode: &'static str,
+    pub settings_privacy_mode_sub: &'static str,
+    pub privacy_mode_hint: &'static str,
+    pub privacy_mode_full_black: &'static str,
+    pub toast_privacy_mode_set: &'static str,
+    pub settings_disconnect_hotkey: &'static str,
+    pub settings_disconnect_hotkey_sub: &'static str,
+    pub btn_edit_hotkey: &'static str,
+    pub btn_reset_hotkey: &'static str,
+    pub hotkey_recording_hint: &'static str,
+    pub hotkey_need_modifier: &'static str,
+    pub hotkey_no_mac_cmd: &'static str,
+    pub toast_hotkey_updated: &'static str,
+    pub toast_hotkey_reset: &'static str,
     pub settings_appearance_title: &'static str,
     pub settings_language: &'static str,
     pub settings_theme: &'static str,
@@ -142,8 +168,8 @@ pub struct Strings {
     pub tooltip_fullscreen_exit: &'static str,
     pub menu_resolution: &'static str,
     pub menu_codec: &'static str,
-    pub menu_res_adaptive: &'static str,
-    pub menu_res_native: &'static str,
+    pub menu_res_host: &'static str,
+    pub menu_res_controller: &'static str,
     pub menu_res_custom: &'static str,
     pub menu_sync_host_mode: &'static str,
     pub menu_display: &'static str,
@@ -183,6 +209,23 @@ impl Strings {
             GpuPreference::PreferDiscrete => self.gpu_pref_dgpu,
             GpuPreference::Auto => self.gpu_pref_auto,
             GpuPreference::SoftwareOnly => self.gpu_pref_cpu,
+        }
+    }
+
+    pub fn nvenc_preset_label(&self, preset: NvencPreset) -> &'static str {
+        match preset {
+            NvencPreset::UltraLowLatency => self.nvenc_preset_p1,
+            NvencPreset::Performance => self.nvenc_preset_p2,
+            NvencPreset::Balanced => self.nvenc_preset_p4,
+            NvencPreset::Quality => self.nvenc_preset_p6,
+        }
+    }
+
+    pub fn toast_nvenc_preset_set(&self, lang: AppLanguage, label: &str) -> String {
+        match lang {
+            AppLanguage::ZhHans => format!("NVENC 档位已设为 {label}"),
+            AppLanguage::En => format!("NVENC preset set to {label}"),
+            AppLanguage::ZhHant => format!("NVENC 檔位已設為 {label}"),
         }
     }
 
@@ -273,6 +316,14 @@ impl Strings {
             AppLanguage::ZhHant => format!("顯示器 {id}"),
         }
     }
+
+    pub fn host_privacy_banner(&self, lang: AppLanguage, hotkey: &str) -> String {
+        match lang {
+            AppLanguage::ZhHans => format!("隐私熄屏生效中 ({hotkey} 紧急退出)"),
+            AppLanguage::En => format!("Privacy blackout active ({hotkey} to exit)"),
+            AppLanguage::ZhHant => format!("隱私熄屏生效中 ({hotkey} 緊急退出)"),
+        }
+    }
 }
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {
@@ -286,6 +337,9 @@ pub fn strings(lang: AppLanguage) -> &'static Strings {
 static ZH_HANS: Strings = Strings {
     window_title: "LANRemote — 局域网远程控制",
     brand_subtitle: "局域网极速远控",
+    tray_tooltip: "LANRemote — 局域网远程控制",
+    tray_show_window: "显示主窗口",
+    tray_quit: "退出应用",
 
     nav_devices: "远程设备",
     nav_host: "本机被控",
@@ -300,6 +354,7 @@ static ZH_HANS: Strings = Strings {
     toast_peer_removed: "已移除保存设备",
     toast_pwd_updated: "无人值守密码已更新",
     toast_pwd_cleared: "已清除无人值守密码",
+    toast_pwd_set_failed: "密码设置失败：",
     toast_peer_pwd_cleared: "已清除该设备的保存密码",
 
     devices_title: "远程设备",
@@ -328,7 +383,6 @@ static ZH_HANS: Strings = Strings {
     tooltip_copy_pin: "复制配对码",
     tooltip_copy_addr: "复制连接地址",
     host_current_client: "当前控制端",
-    host_privacy_banner: "隐私熄屏生效中 (Ctrl+Opt+Cmd+Esc 紧急退出)",
     btn_unblank_now: "立即亮屏",
     host_security_title: "安全与隐私",
     host_pwd_enabled: "已启用密码直连",
@@ -361,6 +415,14 @@ static ZH_HANS: Strings = Strings {
     gpu_tag_igpu: "核显",
     gpu_tag_dgpu: "独显",
     gpu_tag_active: "当前使用",
+    settings_nvenc_title: "NVIDIA NVENC",
+    settings_nvenc_preset_title: "编码档位",
+    settings_nvenc_preset_sub: "P1 延迟最低适合 4K 120 帧；P4/P6 画质更清晰但编码耗时增加",
+    settings_nvenc_unavailable_sub: "当前未使用 NVIDIA 显卡编码，仅在使用 NVIDIA 显卡时可调整",
+    nvenc_preset_p1: "极速 (P1)",
+    nvenc_preset_p2: "性能 (P2)",
+    nvenc_preset_p4: "均衡 (P4)",
+    nvenc_preset_p6: "画质 (P6)",
     settings_gaming_title: "音频与游戏",
     settings_audio_title: "传输远端声音",
     settings_audio_sub: "实时播放被控端系统声音",
@@ -375,6 +437,21 @@ static ZH_HANS: Strings = Strings {
     settings_clip_threshold: "剪切板文件自动同步",
     settings_recv_dir: "文件接收目录",
     btn_open_dir: "打开目录",
+    settings_shortcuts_title: "隐私与快捷键",
+    settings_privacy_mode: "隐私黑屏样式",
+    settings_privacy_mode_sub: "提示模式显示状态卡片与退出按钮；全黑模式完全黑屏（按下方快捷键退出）",
+    privacy_mode_hint: "提示",
+    privacy_mode_full_black: "全黑",
+    toast_privacy_mode_set: "已切换隐私模式为：",
+    settings_disconnect_hotkey: "断开被控快捷键",
+    settings_disconnect_hotkey_sub: "在 macOS / Windows / Linux 被控时随时按此组合键断开远控（隐私黑屏开/关均生效）",
+    btn_edit_hotkey: "修改",
+    btn_reset_hotkey: "恢复默认",
+    hotkey_recording_hint: "请按下快捷键组合（Esc 取消）",
+    hotkey_need_modifier: "请至少搭配 Ctrl / Shift / Alt 中一个修饰键",
+    hotkey_no_mac_cmd: "为兼容多平台，请勿使用 Command 键，改用 Ctrl / Shift / Alt",
+    toast_hotkey_updated: "已更新断开快捷键：",
+    toast_hotkey_reset: "已恢复默认快捷键：",
     settings_appearance_title: "语言与外观",
     settings_language: "界面语言",
     settings_theme: "主题模式",
@@ -417,8 +494,8 @@ static ZH_HANS: Strings = Strings {
     tooltip_fullscreen_exit: "退出全屏 (Ctrl+Alt+F)",
     menu_resolution: "分辨率",
     menu_codec: "视频编码",
-    menu_res_adaptive: "自适应",
-    menu_res_native: "原生",
+    menu_res_host: "被控端分辨率",
+    menu_res_controller: "控制端分辨率",
     menu_res_custom: "自定义",
     menu_sync_host_mode: "同步主机分辨率",
     menu_display: "显示器",
@@ -453,6 +530,9 @@ static ZH_HANS: Strings = Strings {
 static EN: Strings = Strings {
     window_title: "LANRemote — LAN Remote Desktop",
     brand_subtitle: "Ultra-low latency",
+    tray_tooltip: "LANRemote — LAN Remote Desktop",
+    tray_show_window: "Show Window",
+    tray_quit: "Quit LANRemote",
 
     nav_devices: "Devices",
     nav_host: "Host",
@@ -467,6 +547,7 @@ static EN: Strings = Strings {
     toast_peer_removed: "Device removed",
     toast_pwd_updated: "Password updated",
     toast_pwd_cleared: "Password cleared",
+    toast_pwd_set_failed: "Failed to set password: ",
     toast_peer_pwd_cleared: "Cleared saved password",
 
     devices_title: "Devices",
@@ -495,7 +576,6 @@ static EN: Strings = Strings {
     tooltip_copy_pin: "Copy PIN",
     tooltip_copy_addr: "Copy address",
     host_current_client: "Connected client",
-    host_privacy_banner: "Privacy blackout active (Ctrl+Opt+Cmd+Esc to exit)",
     btn_unblank_now: "Restore Screen",
     host_security_title: "Security & Privacy",
     host_pwd_enabled: "Password enabled",
@@ -528,6 +608,14 @@ static EN: Strings = Strings {
     gpu_tag_igpu: "iGPU",
     gpu_tag_dgpu: "dGPU",
     gpu_tag_active: "Active",
+    settings_nvenc_title: "NVIDIA NVENC",
+    settings_nvenc_preset_title: "Encoding Preset",
+    settings_nvenc_preset_sub: "P1 lowest latency for 4K 120fps; P4/P6 sharper quality with higher encode cost",
+    settings_nvenc_unavailable_sub: "Available only when encoding on an NVIDIA GPU",
+    nvenc_preset_p1: "Ultra (P1)",
+    nvenc_preset_p2: "Fast (P2)",
+    nvenc_preset_p4: "Balanced (P4)",
+    nvenc_preset_p6: "Quality (P6)",
     settings_gaming_title: "Audio & Gaming",
     settings_audio_title: "Remote Audio",
     settings_audio_sub: "Stream remote system sound in real time",
@@ -542,6 +630,21 @@ static EN: Strings = Strings {
     settings_clip_threshold: "Clipboard Auto-Sync",
     settings_recv_dir: "Download Folder",
     btn_open_dir: "Open Folder",
+    settings_shortcuts_title: "Privacy & Shortcuts",
+    settings_privacy_mode: "Privacy Screen Style",
+    settings_privacy_mode_sub: "Hint shows status card and exit button; Full Black hides everything (use shortcut below to exit)",
+    privacy_mode_hint: "Hint",
+    privacy_mode_full_black: "Full Black",
+    toast_privacy_mode_set: "Privacy mode set to: ",
+    settings_disconnect_hotkey: "Disconnect Host Shortcut",
+    settings_disconnect_hotkey_sub: "Press anytime while controlled on macOS / Windows / Linux (works with or without privacy blackout)",
+    btn_edit_hotkey: "Edit",
+    btn_reset_hotkey: "Reset",
+    hotkey_recording_hint: "Press shortcut (Esc to cancel)",
+    hotkey_need_modifier: "Include at least one modifier: Ctrl, Shift, or Alt",
+    hotkey_no_mac_cmd: "Avoid Command key for cross-platform compatibility; use Ctrl / Shift / Alt",
+    toast_hotkey_updated: "Disconnect shortcut updated: ",
+    toast_hotkey_reset: "Shortcut reset to default: ",
     settings_appearance_title: "Language & Appearance",
     settings_language: "Language",
     settings_theme: "Theme",
@@ -584,8 +687,8 @@ static EN: Strings = Strings {
     tooltip_fullscreen_exit: "Exit Fullscreen (Ctrl+Alt+F)",
     menu_resolution: "Resolution",
     menu_codec: "Video Codec",
-    menu_res_adaptive: "Fit",
-    menu_res_native: "Native",
+    menu_res_host: "Host Display",
+    menu_res_controller: "Client Display",
     menu_res_custom: "Custom",
     menu_sync_host_mode: "Match host resolution",
     menu_display: "Display",
@@ -620,6 +723,9 @@ static EN: Strings = Strings {
 static ZH_HANT: Strings = Strings {
     window_title: "LANRemote — 區域網路遠端控制",
     brand_subtitle: "區域網路極速遠控",
+    tray_tooltip: "LANRemote — 區域網路遠端控制",
+    tray_show_window: "顯示主視窗",
+    tray_quit: "結束應用程式",
 
     nav_devices: "遠端裝置",
     nav_host: "本機被控",
@@ -634,6 +740,7 @@ static ZH_HANT: Strings = Strings {
     toast_peer_removed: "已移除儲存裝置",
     toast_pwd_updated: "無人值守密碼已更新",
     toast_pwd_cleared: "已清除無人值守密碼",
+    toast_pwd_set_failed: "密碼設定失敗：",
     toast_peer_pwd_cleared: "已清除該裝置的儲存密碼",
 
     devices_title: "遠端裝置",
@@ -662,7 +769,6 @@ static ZH_HANT: Strings = Strings {
     tooltip_copy_pin: "複製配對碼",
     tooltip_copy_addr: "複製連線位址",
     host_current_client: "目前控制端",
-    host_privacy_banner: "隱私熄屏生效中 (Ctrl+Opt+Cmd+Esc 緊急退出)",
     btn_unblank_now: "立即亮屏",
     host_security_title: "安全與隱私",
     host_pwd_enabled: "已啟用密碼直連",
@@ -695,6 +801,14 @@ static ZH_HANT: Strings = Strings {
     gpu_tag_igpu: "內顯",
     gpu_tag_dgpu: "獨顯",
     gpu_tag_active: "目前使用",
+    settings_nvenc_title: "NVIDIA NVENC",
+    settings_nvenc_preset_title: "編碼檔位",
+    settings_nvenc_preset_sub: "P1 延遲最低適合 4K 120 幀；P4/P6 畫質更清晰但編碼耗時增加",
+    settings_nvenc_unavailable_sub: "目前未使用 NVIDIA 顯示卡編碼，僅在使用 NVIDIA 顯示卡時可調整",
+    nvenc_preset_p1: "極速 (P1)",
+    nvenc_preset_p2: "效能 (P2)",
+    nvenc_preset_p4: "均衡 (P4)",
+    nvenc_preset_p6: "畫質 (P6)",
     settings_gaming_title: "音訊與遊戲",
     settings_audio_title: "傳輸遠端聲音",
     settings_audio_sub: "即時播放被控端系統聲音",
@@ -709,6 +823,21 @@ static ZH_HANT: Strings = Strings {
     settings_clip_threshold: "剪貼簿檔案自動同步",
     settings_recv_dir: "檔案接收目錄",
     btn_open_dir: "開啟目錄",
+    settings_shortcuts_title: "隱私與快捷鍵",
+    settings_privacy_mode: "隱私黑屏樣式",
+    settings_privacy_mode_sub: "提示模式顯示狀態卡片與退出按鈕；全黑模式完全黑屏（按下方快捷鍵退出）",
+    privacy_mode_hint: "提示",
+    privacy_mode_full_black: "全黑",
+    toast_privacy_mode_set: "已切換隱私模式為：",
+    settings_disconnect_hotkey: "中斷被控快捷鍵",
+    settings_disconnect_hotkey_sub: "在 macOS / Windows / Linux 被控時隨時按此組合鍵中斷遠控（隱私黑屏開/關皆生效）",
+    btn_edit_hotkey: "修改",
+    btn_reset_hotkey: "恢復預設",
+    hotkey_recording_hint: "請按下快捷鍵組合（Esc 取消）",
+    hotkey_need_modifier: "請至少搭配 Ctrl / Shift / Alt 中一個修飾鍵",
+    hotkey_no_mac_cmd: "為相容多平台，請勿使用 Command 鍵，改用 Ctrl / Shift / Alt",
+    toast_hotkey_updated: "已更新中斷快捷鍵：",
+    toast_hotkey_reset: "已恢復預設快捷鍵：",
     settings_appearance_title: "語言與外觀",
     settings_language: "介面語言",
     settings_theme: "主題模式",
@@ -751,8 +880,8 @@ static ZH_HANT: Strings = Strings {
     tooltip_fullscreen_exit: "退出全螢幕 (Ctrl+Alt+F)",
     menu_resolution: "解析度",
     menu_codec: "視訊編碼",
-    menu_res_adaptive: "自適應",
-    menu_res_native: "原生",
+    menu_res_host: "被控端解析度",
+    menu_res_controller: "控制端解析度",
     menu_res_custom: "自訂",
     menu_sync_host_mode: "同步主機解析度",
     menu_display: "顯示器",
@@ -799,5 +928,12 @@ mod tests {
         assert!(!sc.window_title.is_empty());
         assert!(!en.window_title.is_empty());
         assert!(!tc.window_title.is_empty());
+        assert!(!sc.tray_tooltip.is_empty());
+        assert!(!en.tray_tooltip.is_empty());
+        assert!(!tc.tray_tooltip.is_empty());
+        assert_ne!(sc.tray_show_window, en.tray_show_window);
+        assert_ne!(sc.tray_show_window, tc.tray_show_window);
+        assert_ne!(sc.tray_quit, en.tray_quit);
+        assert_ne!(sc.tray_quit, tc.tray_quit);
     }
 }
