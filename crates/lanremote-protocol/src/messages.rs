@@ -51,7 +51,8 @@ pub struct DisplayDescriptor {
 /// Resolution scaling mode requested by the client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionMode {
-    /// Dynamically track client viewport dimensions.
+    /// Legacy wire variant kept at index 0 for postcard discriminant compatibility.
+    #[deprecated(note = "adaptive resolution was removed; use Native or Custom")]
     Adaptive {
         width: u32,
         height: u32,
@@ -103,6 +104,12 @@ pub struct KeyEvent {
     pub modifiers: Modifiers,
 }
 
+/// Unreliable QUIC datagram tag for latency probe ping (`[0x01][ts_us:u64 BE]`).
+pub const DGRAM_TAG_PING: u8 = 0x01;
+/// Unreliable QUIC datagram tag for latency probe pong (`[0x02][ts_us:u64 BE]`).
+pub const DGRAM_TAG_PONG: u8 = 0x02;
+/// Unreliable QUIC datagram tag for legacy absolute mouse move (`[0x03][norm_x:f32 BE][norm_y:f32 BE]`).
+pub const DGRAM_TAG_MOUSE_MOVE: u8 = 0x03;
 /// Unreliable QUIC datagram tag for relative FPS mouse deltas (`[0x05][dx:f32 BE][dy:f32 BE]`).
 pub const MOUSE_REL_DGRAM_TAG: u8 = 0x05;
 /// Unreliable QUIC datagram tag for sequenced absolute mouse moves (`[0x07][seq:u32 BE][norm_x:f32 BE][norm_y:f32 BE]`).

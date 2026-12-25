@@ -27,21 +27,26 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let buf = postcard::to_stdvec(value)?;
-    if buf.len() > MAX_CONTROL_FRAME_BYTES {
+    let payload = postcard::to_stdvec(value)?;
+    if payload.len() > MAX_CONTROL_FRAME_BYTES {
         return Err(ProtocolError::FrameTooLarge {
-            len: buf.len(),
+            len: payload.len(),
             max: MAX_CONTROL_FRAME_BYTES,
         });
     }
-    writer.write_u32(buf.len() as u32).await?;
-    writer.write_all(&buf).await?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&payload);
+    writer.write_all(&framed).await?;
     writer.flush().await?;
     Ok(())
 }
 
-/// Read a length-prefixed postcard frame with upper size enforcement.
-pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
+/// Read a length-prefixed postcard frame with explicit maximum byte limit.
+pub async fn read_frame_with_limit<R, T>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<T, ProtocolError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
@@ -53,13 +58,30 @@ where
         }
         Err(e) => return Err(ProtocolError::Io(e)),
     };
-    if len > MAX_CONTROL_FRAME_BYTES {
+    if len > max_bytes {
         return Err(ProtocolError::FrameTooLarge {
             len,
-            max: MAX_CONTROL_FRAME_BYTES,
+            max: max_bytes,
         });
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    // Cap initial allocation so a malicious 4-byte length prefix cannot trigger an OOM.
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    match reader.take(len as u64).read_to_end(&mut buf).await {
+        Ok(n) if n == len => {}
+        Ok(_) => return Err(ProtocolError::UnexpectedEof),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(ProtocolError::UnexpectedEof);
+        }
+        Err(e) => return Err(ProtocolError::Io(e)),
+    }
     Ok(postcard::from_bytes(&buf)?)
+}
+
+/// Read a length-prefixed postcard frame with default `MAX_CONTROL_FRAME_BYTES` enforcement.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    read_frame_with_limit(reader, MAX_CONTROL_FRAME_BYTES).await
 }

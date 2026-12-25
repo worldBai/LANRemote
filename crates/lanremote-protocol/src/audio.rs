@@ -92,21 +92,17 @@ fn ima_decode_sample(code: u8, predictor: &mut i32, step_index: &mut i32) -> i16
     *predictor as i16
 }
 
-/// Stateless per-packet stereo IMA-ADPCM encoder so dropped UDP packets never desync state.
-///
-/// Format: 8-byte header (`L pred:i16, L idx:u8, pad:u8, R pred:i16, R idx:u8, pad:u8`)
-/// followed by 1 byte per stereo frame (`low nibble = L, high nibble = R`) for frames `1..N`.
-pub fn encode_ima_adpcm_stereo(pcm_i16: &[i16]) -> Vec<u8> {
-    let frames = pcm_i16.len() / AUDIO_CHANNELS;
+/// Encode a stateless stereo IMA-ADPCM payload directly into `out`.
+fn encode_ima_adpcm_stereo_into(pcm_i16: &[i16], frames: usize, out: &mut Vec<u8>) {
     if frames == 0 {
-        return Vec::new();
+        return;
     }
     let mut pred_l = pcm_i16[0] as i32;
     let mut idx_l: i32 = 0;
     let mut pred_r = pcm_i16[1] as i32;
     let mut idx_r: i32 = 0;
 
-    let mut out = Vec::with_capacity(8 + frames.saturating_sub(1));
+    out.reserve(8 + frames.saturating_sub(1));
     out.extend_from_slice(&(pred_l as i16).to_le_bytes());
     out.push(idx_l as u8);
     out.push(0);
@@ -119,6 +115,19 @@ pub fn encode_ima_adpcm_stereo(pcm_i16: &[i16]) -> Vec<u8> {
         let nr = ima_encode_sample(pcm_i16[i * 2 + 1], &mut pred_r, &mut idx_r);
         out.push((nl & 0x0F) | ((nr & 0x0F) << 4));
     }
+}
+
+/// Stateless per-packet stereo IMA-ADPCM encoder so dropped UDP packets never desync state.
+///
+/// Format: 8-byte header (`L pred:i16, L idx:u8, pad:u8, R pred:i16, R idx:u8, pad:u8`)
+/// followed by 1 byte per stereo frame (`low nibble = L, high nibble = R`) for frames `1..N`.
+pub fn encode_ima_adpcm_stereo(pcm_i16: &[i16]) -> Vec<u8> {
+    let frames = pcm_i16.len() / AUDIO_CHANNELS;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(8 + frames.saturating_sub(1));
+    encode_ima_adpcm_stereo_into(pcm_i16, frames, &mut out);
     out
 }
 
@@ -151,9 +160,13 @@ pub fn decode_ima_adpcm_stereo(data: &[u8], frames: usize) -> Option<Vec<i16>> {
 }
 
 /// Pack stereo i16 PCM into a QUIC audio datagram.
-/// Prefers lossless `Pcm16` when it fits `max_datagram_bytes`, otherwise uses `ImaAdpcm`.
+/// Prefers lossless `Pcm16` when it fits `max_datagram_bytes`, otherwise uses `ImaAdpcm`,
+/// clamping frame count so the returned packet never exceeds `max_datagram_bytes`.
 pub fn pack_audio_datagram(seq: u32, pcm_i16: &[i16], max_datagram_bytes: usize) -> Vec<u8> {
     let frames = (pcm_i16.len() / AUDIO_CHANNELS).min(u16::MAX as usize);
+    if frames == 0 {
+        return Vec::new();
+    }
     let pcm_bytes = frames * AUDIO_CHANNELS * 2;
     if AUDIO_DGRAM_HEADER_LEN + pcm_bytes <= max_datagram_bytes {
         let mut out = Vec::with_capacity(AUDIO_DGRAM_HEADER_LEN + pcm_bytes);
@@ -166,13 +179,17 @@ pub fn pack_audio_datagram(seq: u32, pcm_i16: &[i16], max_datagram_bytes: usize)
         }
         out
     } else {
-        let encoded = encode_ima_adpcm_stereo(&pcm_i16[..frames * AUDIO_CHANNELS]);
-        let mut out = Vec::with_capacity(AUDIO_DGRAM_HEADER_LEN + encoded.len());
+        // Need 8-byte header + 8-byte ADPCM state + (fit_frames - 1) nibble bytes.
+        let Some(body_budget) = max_datagram_bytes.checked_sub(AUDIO_DGRAM_HEADER_LEN + 8) else {
+            return Vec::new();
+        };
+        let fit_frames = frames.min(1 + body_budget);
+        let mut out = Vec::with_capacity(AUDIO_DGRAM_HEADER_LEN + 8 + fit_frames.saturating_sub(1));
         out.push(AUDIO_DGRAM_TAG);
         out.push(AudioCodec::ImaAdpcm as u8);
         out.extend_from_slice(&seq.to_be_bytes());
-        out.extend_from_slice(&(frames as u16).to_be_bytes());
-        out.extend_from_slice(&encoded);
+        out.extend_from_slice(&(fit_frames as u16).to_be_bytes());
+        encode_ima_adpcm_stereo_into(&pcm_i16[..fit_frames * AUDIO_CHANNELS], fit_frames, &mut out);
         out
     }
 }
@@ -194,8 +211,8 @@ pub fn unpack_audio_datagram(pkt: &[u8]) -> Option<(u32, AudioCodec, Vec<i16>)> 
                 return None;
             }
             let mut out = Vec::with_capacity(frames * AUDIO_CHANNELS);
-            for chunk in body[..need].chunks_exact(2) {
-                out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            for chunk in body[..need].as_chunks::<2>().0 {
+                out.push(i16::from_le_bytes(*chunk));
             }
             Some((seq, codec, out))
         }

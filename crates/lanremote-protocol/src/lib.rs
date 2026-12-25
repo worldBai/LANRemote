@@ -14,11 +14,14 @@ pub use auth::{AuthCapability, AuthCredentials, AuthFailureReason};
 pub use clipboard::{
     ClipboardMessage, FileEntryMeta, FileStreamAck, FileStreamFooter, FileStreamHeader,
 };
-pub use framing::{read_frame, write_frame, ProtocolError, MAX_CONTROL_FRAME_BYTES};
+pub use framing::{
+    read_frame, read_frame_with_limit, write_frame, ProtocolError, MAX_CONTROL_FRAME_BYTES,
+};
 pub use messages::{
     gamepad_buttons, ControlMessage, DisplayDescriptor, GamepadState, HostInfo, InputEvent,
     KeyEvent, Modifiers, MouseButton, ResolutionMode, ResolutionRequest, StreamKind,
-    GAMEPAD_DGRAM_LEN, GAMEPAD_DGRAM_TAG, MOUSE_MOVE_SEQ_DGRAM_TAG, MOUSE_REL_DGRAM_TAG,
+    DGRAM_TAG_MOUSE_MOVE, DGRAM_TAG_PING, DGRAM_TAG_PONG, GAMEPAD_DGRAM_LEN, GAMEPAD_DGRAM_TAG,
+    MOUSE_MOVE_SEQ_DGRAM_TAG, MOUSE_REL_DGRAM_TAG,
 };
 pub use video::{
     read_video_frame, write_video_frame, VideoCodec, VideoFrameHeader, MAX_VIDEO_PAYLOAD_BYTES,

@@ -106,7 +106,8 @@ where
     }
     let mut hdr = *header;
     hdr.payload_len = payload.len() as u32;
-    writer.write_all(&hdr.encode()).await?;
+    let raw_hdr = hdr.encode();
+    writer.write_all(&raw_hdr).await?;
     writer.write_all(payload).await?;
     Ok(())
 }
@@ -127,7 +128,15 @@ where
         Err(e) => return Err(ProtocolError::Io(e)),
     }
     let header = VideoFrameHeader::decode(&raw)?;
-    let mut payload = vec![0u8; header.payload_len as usize];
-    reader.read_exact(&mut payload).await?;
+    let len = header.payload_len as usize;
+    let mut payload = Vec::with_capacity(len.min(256 * 1024));
+    match reader.take(len as u64).read_to_end(&mut payload).await {
+        Ok(n) if n == len => {}
+        Ok(_) => return Err(ProtocolError::UnexpectedEof),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(ProtocolError::UnexpectedEof);
+        }
+        Err(e) => return Err(ProtocolError::Io(e)),
+    }
     Ok((header, payload))
 }
