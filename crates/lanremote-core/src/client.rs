@@ -549,26 +549,58 @@ impl LanRemoteClient {
                 let mut gop_id = 0u64;
                 let bytes_acc = Arc::new(AtomicU64::new(0));
                 let frames_acc = Arc::new(AtomicU64::new(0));
+                let gops_acc = Arc::new(AtomicU64::new(0));
+                let dec_drops_acc = Arc::new(AtomicU64::new(0));
+                let kf_reqs_acc = Arc::new(AtomicU64::new(0));
 
                 // FPS & bitrate reporter (video + audio)
                 let tel_rep = Arc::clone(&vid_tel);
                 let bytes_rep = Arc::clone(&bytes_acc);
                 let frames_rep = Arc::clone(&frames_acc);
                 let audio_bytes_rep = Arc::clone(&audio_bytes_acc);
+                let gops_rep = Arc::clone(&gops_acc);
+                let drops_rep = Arc::clone(&dec_drops_acc);
+                let kfreq_rep = Arc::clone(&kf_reqs_acc);
                 let flag_rep = Arc::clone(&vid_conn_flag);
                 push_client_task(
                     &vid_tasks,
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                        let mut tick_count = 0u64;
                         while flag_rep.load(Ordering::Relaxed) {
                             ticker.tick().await;
+                            tick_count += 1;
                             let b = bytes_rep.swap(0, Ordering::Relaxed);
                             let f = frames_rep.swap(0, Ordering::Relaxed);
                             let ab = audio_bytes_rep.swap(0, Ordering::Relaxed);
-                            let mut t = tel_rep.write();
-                            t.fps = f as f32;
-                            t.bitrate_kbps = ((b * 8) / 1000) as u32;
-                            t.audio_kbps = ((ab * 8) / 1000) as u32;
+                            let snap = {
+                                let mut t = tel_rep.write();
+                                t.fps = f as f32;
+                                t.bitrate_kbps = ((b * 8) / 1000) as u32;
+                                t.audio_kbps = ((ab * 8) / 1000) as u32;
+                                (
+                                    t.frames_received,
+                                    t.width,
+                                    t.height,
+                                    t.fps,
+                                    t.rtt_ms,
+                                    t.min_rtt_ms,
+                                    t.decode_ms,
+                                    t.avg_decode_ms,
+                                    t.min_decode_ms,
+                                    t.bitrate_kbps,
+                                    t.codec_name.clone(),
+                                )
+                            };
+                            if tick_count % 2 == 0 && snap.0 > 0 {
+                                let g = gops_rep.swap(0, Ordering::Relaxed);
+                                let d = drops_rep.swap(0, Ordering::Relaxed);
+                                let k = kfreq_rep.swap(0, Ordering::Relaxed);
+                                tracing::info!(
+                                    "client perf: {}x{} fps={:.1} rtt={:.1}ms(min={:.1}) decode={:.1}ms(avg={:.1},min={:.1}) bitrate={}kbps codec={} gops={} drops={} kf_reqs={}",
+                                    snap.1, snap.2, snap.3, snap.4, snap.5, snap.6, snap.7, snap.8, snap.9, snap.10, g, d, k
+                                );
+                            }
                         }
                     }),
                 );
@@ -582,22 +614,26 @@ impl LanRemoteClient {
                     payload: Vec<u8>,
                 }
                 let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(16);
+                let last_kf_req_ms = Arc::new(AtomicU64::new(0));
             let dec_latest_gop = Arc::clone(&latest_gop);
             let dec_plat = Arc::clone(&vid_plat);
             let dec_slot = Arc::clone(&vid_slot);
             let dec_seq = Arc::clone(&vid_seq);
             let dec_tel = Arc::clone(&vid_tel);
             let dec_frames = Arc::clone(&frames_acc);
+            let dec_drops = Arc::clone(&dec_drops_acc);
+            let dec_kfreq = Arc::clone(&kf_reqs_acc);
+            let dec_last_kf_ms = Arc::clone(&last_kf_req_ms);
             let dec_wake = on_frame_wake.clone();
             let dec_kf_tx = vid_kf_tx.clone();
             let _ = std::thread::Builder::new()
                 .name("lanremote-video-dec".into())
                 .spawn(move || {
                     const MAX_PENDING_DEC_FRAMES: usize = 16;
+                    const KF_DEBOUNCE_MS: u64 = 750;
                     let mut decoder_slot: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
                     let mut pending = std::collections::VecDeque::<DecodeJob>::new();
                     let mut waiting_for_kf = false;
-                    let mut last_kf_req = Instant::now() - Duration::from_secs(1);
                     loop {
                         if pending.is_empty() {
                             match dec_rx.recv() {
@@ -615,14 +651,27 @@ impl LanRemoteClient {
                         pending.retain(|j| j.gop >= cur_gop);
                         if let Some(kf_idx) = pending.iter().rposition(|j| j.hdr.is_keyframe) {
                             if kf_idx > 0 {
+                                dec_drops.fetch_add(kf_idx as u64, Ordering::Relaxed);
                                 pending.drain(0..kf_idx);
                             }
                             waiting_for_kf = false;
                         } else if pending.len() >= MAX_PENDING_DEC_FRAMES {
+                            dec_drops.fetch_add(pending.len() as u64, Ordering::Relaxed);
                             pending.clear();
                             waiting_for_kf = true;
-                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
-                                last_kf_req = Instant::now();
+                            let now_ms = session_start.elapsed().as_millis() as u64;
+                            let prev = dec_last_kf_ms.load(Ordering::Relaxed);
+                            if (prev == 0 || now_ms.saturating_sub(prev) >= KF_DEBOUNCE_MS)
+                                && dec_last_kf_ms
+                                    .compare_exchange(
+                                        prev,
+                                        now_ms.max(1),
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                dec_kfreq.fetch_add(1, Ordering::Relaxed);
                                 let _ = dec_kf_tx.send(ControlMessage::RequestKeyFrame);
                             }
                             continue;
@@ -649,15 +698,16 @@ impl LanRemoteClient {
                             }
                         }
                         let decoded = if let Some((_, dec)) = decoder_slot.as_mut() {
-                            let dname = dec.decoder_name();
-                            dec.decode(
+                            let res = dec.decode(
                                 job.hdr.codec,
                                 job.hdr.width as u32,
                                 job.hdr.height as u32,
                                 job.hdr.pts_us,
                                 &job.payload,
-                            )
-                            .map(|opt| (opt, dname))
+                            );
+                            // Query decoder_name() after decode() so lazy-initialized MFTs report their real name on frame #1.
+                            let dname = dec.decoder_name();
+                            res.map(|opt| (opt, dname))
                         } else {
                             Ok((None, ""))
                         };
@@ -728,6 +778,10 @@ impl LanRemoteClient {
                 let gop_tx_ref = gop_tx.clone();
                 let mut rx_watch = gop_rx.clone();
                 let b_acc = Arc::clone(&bytes_acc);
+                let g_acc = Arc::clone(&gops_acc);
+                let d_acc = Arc::clone(&dec_drops_acc);
+                let k_acc = Arc::clone(&kf_reqs_acc);
+                let gop_last_kf_ms = Arc::clone(&last_kf_req_ms);
                 let tx_job = dec_tx.clone();
                 let kf_tx = vid_kf_tx.clone();
                 let gop_child = tokio::spawn(async move {
@@ -740,9 +794,9 @@ impl LanRemoteClient {
                         return;
                     }
                     let my_gop = latest_gop_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    g_acc.fetch_add(1, Ordering::Relaxed);
                     let _ = gop_tx_ref.send(my_gop);
                     let mut uni_frames = 0u64;
-                    let mut last_kf_req = Instant::now() - Duration::from_secs(1);
                     loop {
                         if *rx_watch.borrow() > my_gop {
                             break;
@@ -780,9 +834,24 @@ impl LanRemoteClient {
                         }) {
                             Ok(()) => {}
                             Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                                if last_kf_req.elapsed() >= Duration::from_millis(250) {
-                                    last_kf_req = Instant::now();
-                                    let _ = kf_tx.send(ControlMessage::RequestKeyFrame);
+                                d_acc.fetch_add(1, Ordering::Relaxed);
+                                let now_ms = session_start.elapsed().as_millis() as u64;
+                                // Allow decoder MFT cold-start without triggering a startup IDR storm.
+                                if now_ms >= 500 {
+                                    let prev = gop_last_kf_ms.load(Ordering::Relaxed);
+                                    if (prev == 0 || now_ms.saturating_sub(prev) >= 750)
+                                        && gop_last_kf_ms
+                                            .compare_exchange(
+                                                prev,
+                                                now_ms.max(1),
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                    {
+                                        k_acc.fetch_add(1, Ordering::Relaxed);
+                                        let _ = kf_tx.send(ControlMessage::RequestKeyFrame);
+                                    }
                                 }
                             }
                             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,

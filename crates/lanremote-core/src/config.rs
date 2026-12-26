@@ -73,24 +73,192 @@ fn peer_matches(peer: &SavedPeer, endpoint: &str, fingerprint: Option<&str>) -> 
     peer.endpoint.trim().eq_ignore_ascii_case(endpoint.trim())
 }
 
-fn set_owner_only_dir(dir: &Path) {
+#[cfg(any(target_os = "windows", test))]
+fn format_windows_owner_only_sddl(user_sid: &str, is_dir: bool) -> String {
+    if is_dir {
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user_sid})")
+    } else {
+        format!("D:P(A;;FA;;;SY)(A;;FA;;;{user_sid})")
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_acl {
+    use super::format_windows_owner_only_sddl;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        _attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_info_class: u32,
+            token_info: *mut c_void,
+            token_info_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            security_descriptor: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    pub fn apply_owner_only_acl(path: &Path, is_dir: bool) {
+        unsafe {
+            let mut token: *mut c_void = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null()
+            {
+                return;
+            }
+
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TOKEN_USER, null_mut(), 0, &mut needed);
+            if needed == 0 {
+                CloseHandle(token);
+                return;
+            }
+            let buf_words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut buf = vec![0u64; buf_words];
+            if GetTokenInformation(
+                token,
+                TOKEN_USER,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) == 0
+                || (needed as usize) < std::mem::size_of::<SidAndAttributes>()
+            {
+                CloseHandle(token);
+                return;
+            }
+            let user = &*(buf.as_ptr().cast::<SidAndAttributes>());
+            let mut sid_ptr: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+                CloseHandle(token);
+                return;
+            }
+            let mut sid_len = 0usize;
+            while *sid_ptr.add(sid_len) != 0 {
+                sid_len += 1;
+            }
+            let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, sid_len));
+            LocalFree(sid_ptr.cast());
+            CloseHandle(token);
+
+            let sddl = format_windows_owner_only_sddl(&sid_str, is_dir);
+            let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut sd: *mut c_void = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return;
+            }
+
+            let mut dacl_present = 0i32;
+            let mut dacl_defaulted = 0i32;
+            let mut dacl: *mut c_void = null_mut();
+            if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) != 0
+                && dacl_present != 0
+            {
+                let mut path_w: Vec<u16> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let status = SetNamedSecurityInfoW(
+                    path_w.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                );
+                if status != 0 {
+                    tracing::warn!(
+                        "SetNamedSecurityInfoW failed for {}: error {status}",
+                        path.display()
+                    );
+                }
+            }
+            LocalFree(sd);
+        }
+    }
+}
+
+pub(crate) fn set_owner_only_permissions(path: &Path, is_dir: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
-    #[cfg(not(unix))]
-    let _ = dir;
+    #[cfg(target_os = "windows")]
+    {
+        win_acl::apply_owner_only_acl(path, is_dir);
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (path, is_dir);
+    }
+}
+
+fn set_owner_only_dir(dir: &Path) {
+    set_owner_only_permissions(dir, true);
 }
 
 fn set_owner_only_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    set_owner_only_permissions(path, false);
 }
 
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -119,6 +287,7 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
     }
+    set_owner_only_file(&tmp);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("failed to rename into {}", path.display()));
@@ -577,6 +746,24 @@ mod tests {
         tampered.push(last);
         assert_eq!(decrypt_peer_password_in_dir(tmp.path(), &tampered), None);
         assert_eq!(decrypt_peer_password_in_dir(tmp.path(), "v2:demo"), None);
+    }
+
+    #[test]
+    fn windows_owner_only_sddl_formats_local_and_domain_sids() {
+        let domain_sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        assert_eq!(
+            format_windows_owner_only_sddl(domain_sid, true),
+            format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{domain_sid})")
+        );
+        assert_eq!(
+            format_windows_owner_only_sddl(domain_sid, false),
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;{domain_sid})")
+        );
+        let local_sid = "S-1-5-21-100-200-300-1001";
+        assert_eq!(
+            format_windows_owner_only_sddl(local_sid, false),
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;{local_sid})")
+        );
     }
 
     #[test]

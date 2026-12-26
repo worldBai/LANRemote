@@ -410,6 +410,105 @@ fn inject_tracked(
     let _ = platform.input().inject(display_id, ev);
 }
 
+struct MouseMoveCoalescerState {
+    latest: std::sync::Mutex<Option<(u32, f32, f32)>>,
+    cv: std::sync::Condvar,
+    stopped: AtomicBool,
+}
+
+/// Coalesces high-rate MouseMove datagrams onto a dedicated OS thread so
+/// synchronous OS injection (e.g. CGEventPost) never stalls QUIC PING/PONG.
+struct MouseMoveCoalescer {
+    state: Arc<MouseMoveCoalescerState>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MouseMoveCoalescer {
+    fn spawn<F>(mut inject: F) -> Self
+    where
+        F: FnMut(u32, f32, f32) + Send + 'static,
+    {
+        let state = Arc::new(MouseMoveCoalescerState {
+            latest: std::sync::Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+            stopped: AtomicBool::new(false),
+        });
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("lanremote-mouse-inj".into())
+            .spawn(move || {
+                loop {
+                    let next = {
+                        let mut slot = match worker_state.latest.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while slot.is_none() && !worker_state.stopped.load(Ordering::Acquire) {
+                            slot = match worker_state.cv.wait(slot) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if worker_state.stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        slot.take()
+                    };
+                    if let Some((did, nx, ny)) = next {
+                        inject(did, nx, ny);
+                    }
+                }
+            })
+            .ok();
+        Self { state, worker }
+    }
+
+    fn handle(&self) -> MouseMoveHandle {
+        MouseMoveHandle {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    fn stop(&mut self) {
+        {
+            let _guard = match self.state.latest.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            self.state.stopped.store(true, Ordering::Release);
+            self.state.cv.notify_all();
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MouseMoveCoalescer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone)]
+struct MouseMoveHandle {
+    state: Arc<MouseMoveCoalescerState>,
+}
+
+impl MouseMoveHandle {
+    fn push(&self, display_id: u32, norm_x: f32, norm_y: f32) {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return;
+        }
+        let mut slot = match self.state.latest.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *slot = Some((display_id, norm_x, norm_y));
+        self.state.cv.notify_one();
+    }
+}
+
 /// RAII guard guaranteeing privacy blackout, held inputs, gamepads, and display modes
 /// always restore to pre-connection state on disconnect, error, or panic.
 struct SessionCleanupGuard {
@@ -418,6 +517,7 @@ struct SessionCleanupGuard {
     privacy_active: Arc<AtomicBool>,
     event_tx: mpsc::UnboundedSender<HostEvent>,
     input_tracker: Arc<Mutex<SessionInputTracker>>,
+    mouse_coalescer: MouseMoveCoalescer,
     disconnect_notified: Arc<AtomicBool>,
     task_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     active_session: Arc<Mutex<Option<ActiveSessionControl>>>,
@@ -442,6 +542,7 @@ impl Drop for SessionCleanupGuard {
         for h in self.task_handles.lock().drain(..) {
             h.abort();
         }
+        self.mouse_coalescer.stop();
         self.input_tracker
             .lock()
             .release_all_held(self.platform.as_ref());
@@ -672,12 +773,22 @@ async fn handle_connection(
             ctrl_out_tx: ctrl_out_tx.downgrade(),
         });
     }
+    let mouse_coalescer = {
+        let plat_m = Arc::clone(&platform);
+        MouseMoveCoalescer::spawn(move |did, norm_x, norm_y| {
+            let _ = plat_m
+                .input()
+                .inject(did, &InputEvent::MouseMove { norm_x, norm_y });
+        })
+    };
+    let mouse_move_handle = mouse_coalescer.handle();
     let _cleanup_guard = SessionCleanupGuard {
         conn: conn.clone(),
         platform: Arc::clone(&platform),
         privacy_active: Arc::clone(&privacy_active),
         event_tx: event_tx.clone(),
         input_tracker: Arc::clone(&input_tracker),
+        mouse_coalescer,
         disconnect_notified: Arc::clone(&disconnect_notified),
         task_handles: Arc::clone(&task_handles),
         active_session: Arc::clone(&active_session),
@@ -746,8 +857,8 @@ async fn handle_connection(
         }
     }
 
-    // Start capture pipeline pushing encoded packets into a low-latency channel (cap=8 ~= 66ms @ 120fps)
-    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(8);
+    // Start capture pipeline pushing encoded packets into a low-latency channel (cap=12 ~= 100ms @ 120fps)
+    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(12);
     let (kf_req_tx, mut kf_req_rx) = mpsc::unbounded_channel::<()>();
     let cap_kf_req_tx = kf_req_tx.clone();
     let kf_debounce_start = std::time::Instant::now();
@@ -838,9 +949,11 @@ async fn handle_connection(
     });
 
     // Video GOP sender task: each keyframe opens a fresh unidirectional QUIC stream.
+    let mouse_dgrams_acc = Arc::new(AtomicU64::new(0));
     let video_conn = conn.clone();
     let video_kf_tx = kf_req_tx.clone();
-    let video_task = tokio::spawn(video_sender_loop(video_conn, pkt_rx, video_kf_tx));
+    let video_mouse_acc = Arc::clone(&mouse_dgrams_acc);
+    let video_task = tokio::spawn(video_sender_loop(video_conn, pkt_rx, video_kf_tx, video_mouse_acc));
 
     // Unreliable datagram fast path: Ping/Pong (0x01/0x02), MouseMove (0x03), MouseMoveRelative (0x05), Gamepad (0x06).
     let dgram_conn = conn.clone();
@@ -877,6 +990,8 @@ async fn handle_connection(
     });
 
     let dgram_tracker = Arc::clone(&input_tracker);
+    let dgram_mouse_acc = Arc::clone(&mouse_dgrams_acc);
+    let dgram_mouse_tx = mouse_move_handle;
     let dgram_task = tokio::spawn(async move {
         let mut last_mouse_seq: Option<u32> = None;
         while let Ok(pkt) = dgram_conn.read_datagram().await {
@@ -886,6 +1001,7 @@ async fn handle_connection(
                 pong[1..9].copy_from_slice(&pkt[1..9]);
                 let _ = dgram_conn.send_datagram(bytes::Bytes::copy_from_slice(&pong));
             } else if pkt.len() == 13 && pkt[0] == MOUSE_MOVE_SEQ_DGRAM_TAG {
+                dgram_mouse_acc.fetch_add(1, Ordering::Relaxed);
                 let seq = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
                 let is_newer = last_mouse_seq
                     .map(|prev| (seq.wrapping_sub(prev) as i32) > 0)
@@ -897,28 +1013,12 @@ async fn handle_connection(
                 let nx = f32::from_be_bytes([pkt[5], pkt[6], pkt[7], pkt[8]]);
                 let ny = f32::from_be_bytes([pkt[9], pkt[10], pkt[11], pkt[12]]);
                 let did = dgram_did_rx.load(Ordering::Relaxed) as u32;
-                inject_tracked(
-                    &dgram_plat,
-                    &dgram_tracker,
-                    did,
-                    &InputEvent::MouseMove {
-                        norm_x: nx,
-                        norm_y: ny,
-                    },
-                );
+                dgram_mouse_tx.push(did, nx, ny);
             } else if pkt.len() == 9 && pkt[0] == DGRAM_TAG_MOUSE_MOVE {
                 let nx = f32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
                 let ny = f32::from_be_bytes([pkt[5], pkt[6], pkt[7], pkt[8]]);
                 let did = dgram_did_rx.load(Ordering::Relaxed) as u32;
-                inject_tracked(
-                    &dgram_plat,
-                    &dgram_tracker,
-                    did,
-                    &InputEvent::MouseMove {
-                        norm_x: nx,
-                        norm_y: ny,
-                    },
-                );
+                dgram_mouse_tx.push(did, nx, ny);
             } else if pkt.len() == 9 && pkt[0] == MOUSE_REL_DGRAM_TAG {
                 let dx = f32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
                 let dy = f32::from_be_bytes([pkt[5], pkt[6], pkt[7], pkt[8]]);
@@ -1038,6 +1138,7 @@ async fn handle_connection(
         handles.push(xfer_fwd);
     }
     let mut last_drop_kf = Instant::now() - Duration::from_secs(1);
+    let mut last_client_kf_req = Instant::now() - Duration::from_secs(1);
     let mut active_bitrate = config.default_bitrate_kbps;
     let mut host_initiated_exit = false;
     let mut writer_task = Some(writer_task);
@@ -1136,9 +1237,18 @@ async fn handle_connection(
                 };
                 active_w = next_w;
                 active_h = next_h;
+                tracing::info!(
+                    "host SetResolution: req={:?} -> {}x{} mode_changed={}",
+                    req.mode,
+                    active_w,
+                    active_h,
+                    mode_changed
+                );
                 if let Some(cap) = capture.as_mut() {
                     let excluded = platform.privacy().excluded_window_ids();
-                    let _ = cap.reconfigure(active_display_id, active_w, active_h, active_fps, active_bitrate, &excluded);
+                    if let Err(e) = cap.reconfigure(active_display_id, active_w, active_h, active_fps, active_bitrate, &excluded) {
+                        tracing::warn!("host capture reconfigure failed ({active_w}x{active_h}): {e}");
+                    }
                 }
                 let _ = ctrl_out_tx.send(ControlMessage::ResolutionApplied {
                     width: active_w,
@@ -1191,8 +1301,11 @@ async fn handle_connection(
                 }
             }
             ControlMessage::RequestKeyFrame => {
-                if let Some(cap) = capture.as_mut() {
-                    cap.request_keyframe();
+                if last_client_kf_req.elapsed() >= Duration::from_millis(500) {
+                    last_client_kf_req = Instant::now();
+                    if let Some(cap) = capture.as_mut() {
+                        cap.request_keyframe();
+                    }
                 }
             }
             ControlMessage::SetPrivacyBlackout {
@@ -1322,13 +1435,19 @@ async fn video_sender_loop(
     conn: Connection,
     mut pkt_rx: mpsc::Receiver<EncodedPacket>,
     kf_req_tx: mpsc::UnboundedSender<()>,
+    mouse_dgrams_acc: Arc<AtomicU64>,
 ) {
     let seq = AtomicU64::new(0);
     let mut current_stream: Option<SendStream> = None;
 
     let mut pending = std::collections::VecDeque::<EncodedPacket>::new();
-    const MAX_PENDING_VIDEO_FRAMES: usize = 8;
+    const MAX_PENDING_VIDEO_FRAMES: usize = 12;
     let mut sent_any = false;
+    let mut perf_start = Instant::now();
+    let mut perf_frames = 0u64;
+    let mut perf_bytes = 0u64;
+    let mut perf_kfs = 0u64;
+    let mut perf_drops = 0u64;
     loop {
         if pending.is_empty() {
             let Some(pkt) = pkt_rx.recv().await else {
@@ -1346,9 +1465,11 @@ async fn video_sender_loop(
         }
         if let Some(kf_idx) = pending.iter().rposition(|p| p.is_keyframe) {
             if kf_idx > 0 {
+                perf_drops += kf_idx as u64;
                 pending.drain(0..kf_idx);
             }
         } else if pending.len() >= MAX_PENDING_VIDEO_FRAMES {
+            perf_drops += pending.len() as u64;
             pending.clear();
             if let Some(mut old) = current_stream.take() {
                 let _ = old.finish();
@@ -1372,6 +1493,7 @@ async fn video_sender_loop(
             sent_any = true;
         }
         if pkt.is_keyframe {
+            perf_kfs += 1;
             if let Some(mut old) = current_stream.take() {
                 let _ = old.finish();
             }
@@ -1402,6 +1524,28 @@ async fn video_sender_loop(
             if write_video_frame(stream, &hdr, &pkt.data).await.is_err() {
                 current_stream = None;
                 let _ = kf_req_tx.send(());
+            } else {
+                perf_frames += 1;
+                perf_bytes += pkt.data.len() as u64;
+                let elapsed = perf_start.elapsed().as_secs_f32();
+                if elapsed >= 2.0 {
+                    let mouse_rx = mouse_dgrams_acc.swap(0, Ordering::Relaxed);
+                    tracing::info!(
+                        "host perf: {}x{} sent_fps={:.1} bitrate={}kbps kfs={} drops={} mouse_rx/s={:.1}",
+                        pkt.width,
+                        pkt.height,
+                        perf_frames as f32 / elapsed,
+                        ((perf_bytes * 8) as f32 / elapsed / 1000.0) as u32,
+                        perf_kfs,
+                        perf_drops,
+                        mouse_rx as f32 / elapsed
+                    );
+                    perf_start = Instant::now();
+                    perf_frames = 0;
+                    perf_bytes = 0;
+                    perf_kfs = 0;
+                    perf_drops = 0;
+                }
             }
         }
     }
@@ -1474,7 +1618,31 @@ fn current_display_size(
 
 #[cfg(test)]
 mod tests {
-    use super::fit_aspect_preserving;
+    use super::{fit_aspect_preserving, MouseMoveCoalescer};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn mouse_move_coalescer_keeps_latest_and_stops_cleanly() {
+        let seen = Arc::new(Mutex::new(Vec::<(u32, f32, f32)>::new()));
+        let seen_w = Arc::clone(&seen);
+        let mut c = MouseMoveCoalescer::spawn(move |did, x, y| {
+            std::thread::sleep(Duration::from_millis(15));
+            seen_w.lock().unwrap().push((did, x, y));
+        });
+        let h = c.handle();
+        for i in 0..50 {
+            h.push(1, i as f32 / 50.0, 0.5);
+        }
+        // Invalid floats must be ignored.
+        h.push(1, f32::NAN, 0.5);
+        std::thread::sleep(Duration::from_millis(60));
+        c.stop();
+        let got = seen.lock().unwrap();
+        assert!(!got.is_empty());
+        assert!(got.len() < 10, "expected burst coalescing, got {}", got.len());
+        assert_eq!(got.last().copied(), Some((1, 49.0 / 50.0, 0.5)));
+    }
 
     #[test]
     fn fit_aspect_preserving_prevents_stretching() {

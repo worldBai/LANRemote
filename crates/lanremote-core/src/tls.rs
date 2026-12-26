@@ -22,11 +22,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+        crate::config::set_owner_only_permissions(parent, true);
     }
     let file_name = path
         .file_name()
@@ -49,10 +45,12 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
     }
+    crate::config::set_owner_only_permissions(&tmp, false);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("failed to rename into {}", path.display()));
     }
+    crate::config::set_owner_only_permissions(path, false);
     Ok(())
 }
 
