@@ -48,9 +48,8 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
-fn sample_nv12_rgb(uv_coord: vec2<f32>) -> vec3<f32> {
-    let y = textureSample(y_tex, samp, uv_coord).r;
-    let uv = textureSample(uv_tex, samp, uv_coord).rg - vec2<f32>(0.5, 0.5);
+fn yuv_to_rgb(y: f32, uv_raw: vec2<f32>) -> vec3<f32> {
+    let uv = uv_raw - vec2<f32>(0.5, 0.5);
     // BT.709 video-range YCbCr -> RGB
     let y_s = 1.16438356 * (y - (16.0 / 255.0));
     let r = y_s + 1.79274107 * uv.y;
@@ -59,14 +58,62 @@ fn sample_nv12_rgb(uv_coord: vec2<f32>) -> vec3<f32> {
     return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn sample_nv12_rgb_level(uv_coord: vec2<f32>, chroma_offset_x: f32) -> vec3<f32> {
+    let c = clamp(uv_coord, vec2<f32>(0.0), vec2<f32>(1.0));
+    // Left-cosited 4:2:0 chroma compensation shifts sampling slightly right into luma center.
+    let uv_c = vec2<f32>(clamp(c.x + chroma_offset_x, 0.0, 1.0), c.y);
+    let y = textureSampleLevel(y_tex, samp, c, 0.0).r;
+    let uv = textureSampleLevel(uv_tex, samp, uv_c, 0.0).rg;
+    return yuv_to_rgb(y, uv);
+}
+
+fn sample_nv12_enhanced(uv_coord: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    let y_dims = vec2<f32>(textureDimensions(y_tex));
+    let texel = vec2<f32>(1.0) / y_dims;
+    let chroma_off_x = 0.25 * texel.x;
+    let footprint = max(length(dx * y_dims), length(dy * y_dims));
+
+    if (footprint > 1.75) {
+        // 4-tap rotated-grid supersampling (RGSS) keeps downscaled text crisp without aliasing.
+        let s0 = sample_nv12_rgb_level(uv_coord + 0.125 * dx + 0.375 * dy, chroma_off_x);
+        let s1 = sample_nv12_rgb_level(uv_coord - 0.125 * dx - 0.375 * dy, chroma_off_x);
+        let s2 = sample_nv12_rgb_level(uv_coord + 0.375 * dx - 0.125 * dy, chroma_off_x);
+        let s3 = sample_nv12_rgb_level(uv_coord - 0.375 * dx + 0.125 * dy, chroma_off_x);
+        return (s0 + s1 + s2 + s3) * 0.25;
+    }
+
+    // 5-tap lightweight contrast-adaptive sharpening (AMD CAS) tuned conservatively for text.
+    let c_uv = clamp(uv_coord, vec2<f32>(0.0), vec2<f32>(1.0));
+    let c_chroma = vec2<f32>(clamp(c_uv.x + chroma_off_x, 0.0, 1.0), c_uv.y);
+    let yc = textureSampleLevel(y_tex, samp, c_uv, 0.0).r;
+    let yn = textureSampleLevel(y_tex, samp, clamp(c_uv + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let ys = textureSampleLevel(y_tex, samp, clamp(c_uv + vec2<f32>(0.0,  texel.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let yw = textureSampleLevel(y_tex, samp, clamp(c_uv + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let ye = textureSampleLevel(y_tex, samp, clamp(c_uv + vec2<f32>( texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    let uv = textureSampleLevel(uv_tex, samp, c_chroma, 0.0).rg;
+
+    let mn = min(yc, min(min(yn, ys), min(yw, ye)));
+    let mx = max(yc, max(max(yn, ys), max(yw, ye)));
+    let amp = clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0);
+    // Mild desktop sharpness (~0.35) avoids ringing on thin terminal glyphs.
+    let peak = -1.0 / mix(8.0, 5.0, 0.35);
+    let w = sqrt(amp) * peak;
+    let y_sharp = clamp((yc + (yn + ys + yw + ye) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+    return yuv_to_rgb(y_sharp, uv);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(sample_nv12_rgb(in.uv), 1.0);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    return vec4<f32>(sample_nv12_enhanced(in.uv, dx, dy), 1.0);
 }
 
 @fragment
 fn fs_main_srgb(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(srgb_to_linear(sample_nv12_rgb(in.uv)), 1.0);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    return vec4<f32>(srgb_to_linear(sample_nv12_enhanced(in.uv, dx, dy)), 1.0);
 }
 "#;
 

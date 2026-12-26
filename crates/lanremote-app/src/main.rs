@@ -150,8 +150,8 @@ fn build_wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
     }));
 
     WgpuConfiguration {
-        // Fifo + latency 1 caps UI repaints to the display refresh rate instead of spinning at 1,000-2,000 FPS.
-        present_mode: wgpu::PresentMode::Fifo,
+        // Mailbox + latency 1 avoids VSync blocking UI/input without spinning while idle (event-driven repaint).
+        present_mode: wgpu::PresentMode::Mailbox,
         desired_maximum_frame_latency: Some(1),
         wgpu_setup: WgpuSetup::CreateNew(setup),
         ..Default::default()

@@ -21,6 +21,8 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
     let mut remote_cursor_changed: Option<bool> = None;
     let mut codec_changed: Option<VideoCodec> = None;
     let mut sync_host_res_changed: Option<bool> = None;
+    let mut fps_changed: Option<u32> = None;
+    let mut bitrate_changed: Option<u32> = None;
 
     let focused = ctx.input(|i| i.focused);
     let wants_kb = ctx.wants_keyboard_input();
@@ -267,6 +269,8 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
                 remote_cursor_changed: &mut remote_cursor_changed,
                 codec_changed: &mut codec_changed,
                 sync_host_res_changed: &mut sync_host_res_changed,
+                fps_changed: &mut fps_changed,
+                bitrate_changed: &mut bitrate_changed,
             };
             render_more_popover(sess, &p, s, lang, ctx, anchor_y, &mut out);
         }
@@ -312,6 +316,14 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
     }
     if let Some(enabled) = sync_host_res_changed {
         app.config.sync_host_resolution = enabled;
+        app.save_config();
+    }
+    if let Some(fps) = fps_changed {
+        app.config.default_fps = fps;
+        app.save_config();
+    }
+    if let Some(br) = bitrate_changed {
+        app.config.default_bitrate_kbps = br;
         app.save_config();
     }
 
@@ -930,6 +942,8 @@ struct MorePopoverOut<'a> {
     remote_cursor_changed: &'a mut Option<bool>,
     codec_changed: &'a mut Option<VideoCodec>,
     sync_host_res_changed: &'a mut Option<bool>,
+    fps_changed: &'a mut Option<u32>,
+    bitrate_changed: &'a mut Option<u32>,
 }
 
 fn render_more_popover(
@@ -961,7 +975,7 @@ fn render_more_popover(
                     color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
                 })
                 .show(ui, |ui| {
-                ui.set_width(316.0);
+                ui.set_width(340.0);
 
                 // Popover header
                 widgets::row_center(ui, |ui| {
@@ -1144,6 +1158,42 @@ fn render_more_popover(
                 });
 
                 ui.add_space(8.0);
+                widgets::setting_row(ui, p, s.settings_fps, None, |ui| {
+                    let mut fps = sess.target_fps;
+                    if widgets::segmented_control(
+                        ui,
+                        p,
+                        &mut fps,
+                        &[(30, "30"), (60, "60"), (120, "120")],
+                    ) {
+                        sess.target_fps = fps;
+                        sess.client.set_fps(fps);
+                        *out.fps_changed = Some(fps);
+                    }
+                });
+
+                ui.add_space(8.0);
+                widgets::setting_row(ui, p, s.settings_bitrate, None, |ui| {
+                    let mut br = sess.target_bitrate_kbps;
+                    if widgets::segmented_control(
+                        ui,
+                        p,
+                        &mut br,
+                        &[
+                            (12_000, "12M"),
+                            (20_000, "20M"),
+                            (30_000, "30M"),
+                            (50_000, "50M"),
+                            (80_000, "80M"),
+                        ],
+                    ) {
+                        sess.target_bitrate_kbps = br;
+                        sess.client.set_bitrate(br);
+                        *out.bitrate_changed = Some(br);
+                    }
+                });
+
+                ui.add_space(8.0);
                 widgets::setting_row(ui, p, s.menu_codec, None, |ui| {
                     let mut codec = sess.video_codec;
                     if widgets::segmented_control(
@@ -1237,6 +1287,8 @@ fn render_viewport(
     approval_open: bool,
     consumed_escape: bool,
 ) {
+    sess.frame_wake_pending
+        .store(false, std::sync::atomic::Ordering::Release);
     let latest_seq = sess.client.latest_frame_seq();
     if latest_seq > sess.last_uploaded_seq {
         if let Some(frame) = sess.client.take_latest_frame() {
@@ -1315,10 +1367,26 @@ fn render_viewport(
         return;
     };
 
+    let safe_ppp = ppp.max(1.0);
     let scale = (avail.x / tex_size.x).min(avail.y / tex_size.y).max(0.01);
-    let draw_size = tex_size * scale;
+    let mut draw_w_px = tex_size.x * scale * safe_ppp;
+    let mut draw_h_px = tex_size.y * scale * safe_ppp;
+    // Snap near-1:1 frames to exact texel dimensions to eliminate resampling blur on text.
+    if (draw_w_px - tex_size.x).abs() <= 1.5 && (draw_h_px - tex_size.y).abs() <= 1.5 {
+        draw_w_px = tex_size.x;
+        draw_h_px = tex_size.y;
+    } else {
+        draw_w_px = draw_w_px.round().max(1.0);
+        draw_h_px = draw_h_px.round().max(1.0);
+    }
+    let draw_size = Vec2::new(draw_w_px / safe_ppp, draw_h_px / safe_ppp);
     let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-    let image_rect = Rect::from_center_size(rect.center(), draw_size);
+    let raw_rect = Rect::from_center_size(rect.center(), draw_size);
+    let snapped_min = Pos2::new(
+        (raw_rect.left() * safe_ppp).round() / safe_ppp,
+        (raw_rect.top() * safe_ppp).round() / safe_ppp,
+    );
+    let image_rect = Rect::from_min_size(snapped_min, draw_size);
     sess.last_image_rect = Some(image_rect);
 
     #[cfg(target_os = "macos")]
@@ -1453,7 +1521,7 @@ fn render_viewport(
                 .unwrap_or(true);
             if moved {
                 let elapsed = sess.last_mouse_send_at.map(|t| t.elapsed());
-                let window = std::time::Duration::from_millis(8);
+                let window = std::time::Duration::from_millis(2);
                 if elapsed.map(|e| e >= window).unwrap_or(true) {
                     sess.last_mouse_send_at = Some(std::time::Instant::now());
                     sess.last_mouse_norm = Some((norm_x, norm_y));

@@ -1004,6 +1004,8 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
                     (12_000, "12M"),
                     (20_000, "20M"),
                     (30_000, "30M"),
+                    (50_000, "50M"),
+                    (80_000, "80M"),
                 ],
             ) {
                 app.config.default_bitrate_kbps = br;
@@ -1084,53 +1086,58 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
 
     ui.add_space(14.0);
 
-    // Card 1b: Dedicated NVIDIA NVENC Settings
+    // Card 1b: Universal Hardware / Software Encoder Preset Settings
     widgets::card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(s.settings_nvenc_title)
-                .size(15.5)
-                .strong()
-                .color(p.text_primary),
-        );
-        ui.add_space(12.0);
-        let nvenc_active = app
-            .local_gpus
-            .iter()
-            .any(|g| g.vendor.eq_ignore_ascii_case("NVIDIA") && g.selected_for_codec);
-        let preset_sub = if nvenc_active {
-            s.settings_nvenc_preset_sub
+        let active_target = if app.config.gpu_preference == GpuPreference::SoftwareOnly {
+            "CPU".to_string()
+        } else if let Some(gpu) = app.local_gpus.iter().find(|g| g.selected_for_codec) {
+            if !gpu.vendor.is_empty() {
+                gpu.vendor.clone()
+            } else {
+                gpu.name.clone()
+            }
         } else {
-            s.settings_nvenc_unavailable_sub
+            "GPU".to_string()
         };
-        ui.add_enabled_ui(nvenc_active, |ui| {
-            widgets::setting_row(
-                ui,
-                p,
-                s.settings_nvenc_preset_title,
-                Some(preset_sub),
-                |ui| {
-                    let mut preset = app.config.nvenc.preset;
-                    if widgets::segmented_control(
-                        ui,
-                        p,
-                        &mut preset,
-                        &[
-                            (NvencPreset::UltraLowLatency, s.nvenc_preset_p1),
-                            (NvencPreset::Performance, s.nvenc_preset_p2),
-                            (NvencPreset::Balanced, s.nvenc_preset_p4),
-                            (NvencPreset::Quality, s.nvenc_preset_p6),
-                        ],
-                    ) {
-                        app.config.nvenc.preset = preset;
-                        app.platform.set_nvenc_config(app.config.nvenc);
-                        app.save_config();
-                        let msg = s.toast_nvenc_preset_set(lang, s.nvenc_preset_label(preset));
-                        app.show_toast(msg);
-                    }
-                },
+        widgets::row_center(ui, |ui| {
+            ui.label(
+                RichText::new(s.settings_nvenc_title)
+                    .size(15.5)
+                    .strong()
+                    .color(p.text_primary),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                widgets::pill_tag(ui, &active_target, p.accent_hover, p.accent_soft);
+            });
         });
+        ui.add_space(12.0);
+        widgets::setting_row(
+            ui,
+            p,
+            s.settings_nvenc_preset_title,
+            Some(s.settings_nvenc_preset_sub),
+            |ui| {
+                let mut preset = app.config.nvenc.preset;
+                if widgets::segmented_control(
+                    ui,
+                    p,
+                    &mut preset,
+                    &[
+                        (NvencPreset::UltraLowLatency, s.nvenc_preset_p1),
+                        (NvencPreset::Performance, s.nvenc_preset_p2),
+                        (NvencPreset::Balanced, s.nvenc_preset_p4),
+                        (NvencPreset::Quality, s.nvenc_preset_p6),
+                    ],
+                ) {
+                    app.config.nvenc.preset = preset;
+                    app.platform.set_nvenc_config(app.config.nvenc);
+                    app.save_config();
+                    let msg = s.toast_nvenc_preset_set(lang, s.nvenc_preset_label(preset));
+                    app.show_toast(msg);
+                }
+            },
+        );
     });
 
     ui.add_space(14.0);

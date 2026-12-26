@@ -140,6 +140,7 @@ pub struct ActiveSessionState {
     pub latest_nv12: Option<(lanremote_platform::macos::MacosNv12Surface, u32, u32)>,
     pub latest_cpu_nv12: Option<(Arc<lanremote_platform::CpuNv12Frame>, u32, u32, u64)>,
     pub last_uploaded_seq: u64,
+    pub frame_wake_pending: Arc<std::sync::atomic::AtomicBool>,
     pub last_mouse_norm: Option<(f32, f32)>,
     pub last_image_rect: Option<egui::Rect>,
     pub last_overlay_rects: Vec<egui::Rect>,
@@ -152,6 +153,8 @@ pub struct ActiveSessionState {
     pub fps_sensitivity: f32,
     pub remote_cursor_mode: bool,
     pub video_codec: VideoCodec,
+    pub target_fps: u32,
+    pub target_bitrate_kbps: u32,
     pub fullscreen: bool,
     pub fullscreen_applied: bool,
     pub gamepad_host_supported: bool,
@@ -213,6 +216,7 @@ pub struct LanRemoteApp {
     pub connect_result_rx: Option<mpsc::UnboundedReceiver<(u64, Result<LanRemoteClient, String>)>>,
     pub connect_task: Option<tokio::task::JoinHandle<()>>,
     pub pending_connect_meta: Option<PendingConnectMeta>,
+    pub pending_frame_wake_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub local_ips: Vec<String>,
     pub local_gpus: Vec<GpuAdapterInfo>,
     pub persist_config: bool,
@@ -352,6 +356,7 @@ impl LanRemoteApp {
             connect_result_rx: None,
             connect_task: None,
             pending_connect_meta: None,
+            pending_frame_wake_flag: None,
             local_ips,
             local_gpus,
             persist_config: true,
@@ -662,10 +667,13 @@ impl LanRemoteApp {
             }
         }));
         let wake_ctx = self.ctx.clone();
+        let frame_wake_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = Arc::clone(&frame_wake_pending);
         let (res_tx, res_rx) = mpsc::unbounded_channel();
         self.connect_result_rx = Some(res_rx);
         self.cancel_connect_task();
         let wake_done = self.ctx.clone();
+        self.pending_frame_wake_flag = Some(frame_wake_pending);
         self.connect_task = Some(self.rt.spawn(async move {
             let r = LanRemoteClient::connect(
                 addr,
@@ -676,7 +684,11 @@ impl LanRemoteApp {
                 options,
                 plat,
                 sess_raw_tx,
-                Some(Arc::new(move || wake_ctx.request_repaint())),
+                Some(Arc::new(move || {
+                    if !wake_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        wake_ctx.request_repaint();
+                    }
+                })),
             )
             .await
             .map_err(|e| format!("{e:#}"));
@@ -838,6 +850,10 @@ impl LanRemoteApp {
                                 latest_nv12: None,
                                 latest_cpu_nv12: None,
                                 last_uploaded_seq: 0,
+                                frame_wake_pending: self
+                                    .pending_frame_wake_flag
+                                    .take()
+                                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
                                 last_mouse_norm: None,
                                 last_image_rect: None,
                                 last_overlay_rects: Vec::new(),
@@ -850,6 +866,8 @@ impl LanRemoteApp {
                                 fps_sensitivity: self.config.fps_mouse_sensitivity,
                                 remote_cursor_mode: self.config.remote_cursor_mode,
                                 video_codec: self.config.video_codec,
+                                target_fps: self.config.default_fps,
+                                target_bitrate_kbps: self.config.default_bitrate_kbps,
                                 fullscreen: false,
                                 fullscreen_applied: false,
                                 gamepad_host_supported: false,
@@ -1015,7 +1033,7 @@ impl eframe::App for LanRemoteApp {
                     if moved
                         && sess
                             .last_mouse_send_at
-                            .map(|t| t.elapsed() >= Duration::from_millis(8))
+                            .map(|t| t.elapsed() >= Duration::from_millis(2))
                             .unwrap_or(true)
                     {
                         sess.last_mouse_send_at = Some(Instant::now());
@@ -1300,6 +1318,7 @@ impl LanRemoteApp {
             latest_nv12: None,
             latest_cpu_nv12: None,
             last_uploaded_seq: 0,
+            frame_wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_mouse_norm: None,
             last_image_rect: None,
             last_overlay_rects: Vec::new(),
@@ -1312,6 +1331,8 @@ impl LanRemoteApp {
             fps_sensitivity: 1.0,
             remote_cursor_mode: false,
             video_codec: VideoCodec::H264AnnexB,
+            target_fps: self.config.default_fps,
+            target_bitrate_kbps: self.config.default_bitrate_kbps,
             fullscreen: false,
             fullscreen_applied: false,
             gamepad_host_supported: false,
