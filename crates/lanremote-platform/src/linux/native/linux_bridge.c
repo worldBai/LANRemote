@@ -3998,14 +3998,13 @@ static void apply_nvenc_preset_opts(AVDictionary **opts, bool is_hevc_enc, int32
     av_dict_set(opts, "no-scenecut", "1", 0);
     av_dict_set(opts, "b_ref_mode", "disabled", 0);
     av_dict_set(opts, "surfaces", "4", 0);
-    av_dict_set(opts, "strict_gop", "1", 0);
 
     switch (preset_tier) {
         case 1: // Performance (P2)
             av_dict_set(opts, "preset", "p2", 0);
             av_dict_set(opts, "tune", "ull", 0);
             av_dict_set(opts, "multipass", "disabled", 0);
-            av_dict_set(opts, "spatial-aq", "0", 0);
+            av_dict_set(opts, "spatial-aq", "1", 0);
             av_dict_set(opts, "temporal-aq", "0", 0);
             av_dict_set(opts, "cq", is_hevc_enc ? "22" : "21", 0);
             break;
@@ -4047,7 +4046,7 @@ static bool try_open_encoder(
 
     bool is_nvenc = (strcmp(codec_name, "h264_nvenc") == 0 || strcmp(codec_name, "hevc_nvenc") == 0);
     bool is_hevc_enc = (strcmp(codec_name, "hevc_nvenc") == 0 || strcmp(codec_name, "libx265") == 0);
-    int32_t preset_tier = is_nvenc ? __atomic_load_n(&g_nvenc_preset, __ATOMIC_SEQ_CST) : 0;
+    int32_t preset_tier = __atomic_load_n(&g_nvenc_preset, __ATOMIC_SEQ_CST);
 
     AVCodecContext *c = NULL;
     int ret = -1;
@@ -4063,27 +4062,39 @@ static bool try_open_encoder(
         c->bit_rate = (int64_t)enc->bitrate_kbps * 1000;
         c->rc_max_rate = c->bit_rate * 3 / 2;
         c->rc_buffer_size = (int)(c->bit_rate);
-        c->gop_size = (int)(enc->fps * 2);
+        c->gop_size = (int)(enc->fps * 10);
         c->max_b_frames = 0;
+        c->colorspace = AVCOL_SPC_BT709;
+        c->color_primaries = AVCOL_PRI_BT709;
+        c->color_trc = AVCOL_TRC_BT709;
+        c->color_range = AVCOL_RANGE_MPEG;
         // Keep SPS/PPS in-band (Annex-B) so macOS VideoToolbox decoder handles every IDR immediately.
         c->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
         c->flags |= AV_CODEC_FLAG_LOW_DELAY;
 
         AVDictionary *opts = NULL;
         if (is_nvenc) {
-            c->rc_max_rate = c->bit_rate;
-            int64_t vbv = c->bit_rate / 4;
+            c->rc_max_rate = c->bit_rate * 5 / 4;
+            int64_t vbv = c->bit_rate / 2;
             if (vbv < 500000) vbv = 500000;
             c->rc_buffer_size = (int)vbv;
             int32_t use_preset = (attempt == 0) ? preset_tier : 0;
             apply_nvenc_preset_opts(&opts, is_hevc_enc, use_preset);
         } else if (strcmp(codec_name, "libx264") == 0) {
-            av_dict_set(&opts, "preset", "ultrafast", 0);
+            const char *sw_preset = "ultrafast";
+            if (preset_tier == 1) sw_preset = "superfast";
+            else if (preset_tier == 2) sw_preset = "veryfast";
+            else if (preset_tier == 3) sw_preset = "faster";
+            av_dict_set(&opts, "preset", sw_preset, 0);
             av_dict_set(&opts, "tune", "zerolatency", 0);
             av_dict_set(&opts, "repeat-headers", "1", 0);
             av_dict_set(&opts, "x264-params", "bframes=0:repeat-headers=1:annexb=1", 0);
         } else if (strcmp(codec_name, "libx265") == 0) {
-            av_dict_set(&opts, "preset", "ultrafast", 0);
+            const char *sw_preset = "ultrafast";
+            if (preset_tier == 1) sw_preset = "superfast";
+            else if (preset_tier == 2) sw_preset = "veryfast";
+            else if (preset_tier == 3) sw_preset = "faster";
+            av_dict_set(&opts, "preset", sw_preset, 0);
             av_dict_set(&opts, "tune", "zerolatency", 0);
             av_dict_set(&opts, "x265-params", "bframes=0:repeat-headers=1:annexb=1:keyint=120", 0);
         }
@@ -4150,17 +4161,32 @@ static bool try_open_vaapi_encoder_once(
     c->framerate = (AVRational){(int)enc->fps, 1};
     c->pix_fmt = AV_PIX_FMT_VAAPI;
     c->bit_rate = (int64_t)enc->bitrate_kbps * 1000;
-    c->rc_max_rate = c->bit_rate * 3 / 2;
-    c->rc_buffer_size = (int)c->bit_rate;
-    c->gop_size = (int)(enc->fps * 2);
+    c->rc_max_rate = c->bit_rate * 5 / 4;
+    {
+        int64_t vbv = c->bit_rate / 2;
+        if (vbv < 500000) vbv = 500000;
+        c->rc_buffer_size = (int)vbv;
+    }
+    c->gop_size = (int)(enc->fps * 10);
     c->max_b_frames = 0;
+    c->colorspace = AVCOL_SPC_BT709;
+    c->color_primaries = AVCOL_PRI_BT709;
+    c->color_trc = AVCOL_TRC_BT709;
+    c->color_range = AVCOL_RANGE_MPEG;
     c->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
     c->flags |= AV_CODEC_FLAG_LOW_DELAY;
     c->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
     av_buffer_unref(&hw_frames_ref);
 
     AVDictionary *opts = NULL;
-    av_dict_set(&opts, "rc_mode", "CBR", 0);
+    int32_t va_tier = __atomic_load_n(&g_nvenc_preset, __ATOMIC_SEQ_CST);
+    const char *va_comp = "1";
+    if (va_tier == 1) va_comp = "3";
+    else if (va_tier == 2) va_comp = "5";
+    else if (va_tier == 3) va_comp = "7";
+    av_dict_set(&opts, "rc_mode", "VBR", 0);
+    av_dict_set(&opts, "profile", is_hevc ? "main" : "high", 0);
+    av_dict_set(&opts, "compression_level", va_comp, 0);
     av_dict_set(&opts, "async_depth", "1", 0);
     av_dict_set(&opts, "aud", "0", 0);
     if (low_power) {
@@ -4169,6 +4195,58 @@ static bool try_open_vaapi_encoder_once(
 
     int ret = avcodec_open2(c, codec, &opts);
     av_dict_free(&opts);
+    if (ret < 0) {
+        // Fallback to CBR without explicit profile for older VA-API drivers.
+        avcodec_free_context(&c);
+        c = avcodec_alloc_context3(codec);
+        if (!c) {
+            av_buffer_unref(&hw_dev);
+            return false;
+        }
+        c->width = (int)enc->width;
+        c->height = (int)enc->height;
+        c->time_base = (AVRational){1, (int)enc->fps};
+        c->framerate = (AVRational){(int)enc->fps, 1};
+        c->pix_fmt = AV_PIX_FMT_VAAPI;
+        c->bit_rate = (int64_t)enc->bitrate_kbps * 1000;
+        c->rc_max_rate = c->bit_rate * 5 / 4;
+        c->rc_buffer_size = (int)((c->bit_rate / 2) > 500000 ? (c->bit_rate / 2) : 500000);
+        c->gop_size = (int)(enc->fps * 10);
+        c->max_b_frames = 0;
+        c->colorspace = AVCOL_SPC_BT709;
+        c->color_primaries = AVCOL_PRI_BT709;
+        c->color_trc = AVCOL_TRC_BT709;
+        c->color_range = AVCOL_RANGE_MPEG;
+        c->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+        c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        AVBufferRef *hw_frames_ref2 = av_hwframe_ctx_alloc(hw_dev);
+        if (!hw_frames_ref2) {
+            avcodec_free_context(&c);
+            av_buffer_unref(&hw_dev);
+            return false;
+        }
+        AVHWFramesContext *fctx2 = (AVHWFramesContext *)hw_frames_ref2->data;
+        fctx2->format = AV_PIX_FMT_VAAPI;
+        fctx2->sw_format = AV_PIX_FMT_NV12;
+        fctx2->width = (int)enc->width;
+        fctx2->height = (int)enc->height;
+        fctx2->initial_pool_size = 8;
+        if (av_hwframe_ctx_init(hw_frames_ref2) < 0) {
+            av_buffer_unref(&hw_frames_ref2);
+            avcodec_free_context(&c);
+            av_buffer_unref(&hw_dev);
+            return false;
+        }
+        c->hw_frames_ctx = av_buffer_ref(hw_frames_ref2);
+        av_buffer_unref(&hw_frames_ref2);
+        AVDictionary *opts2 = NULL;
+        av_dict_set(&opts2, "rc_mode", "CBR", 0);
+        av_dict_set(&opts2, "async_depth", "1", 0);
+        av_dict_set(&opts2, "aud", "0", 0);
+        if (low_power) av_dict_set(&opts2, "low_power", "1", 0);
+        ret = avcodec_open2(c, codec, &opts2);
+        av_dict_free(&opts2);
+    }
     if (ret < 0) {
         avcodec_free_context(&c);
         av_buffer_unref(&hw_dev);
@@ -4237,18 +4315,33 @@ static bool try_open_qsv_encoder(
     c->framerate = (AVRational){(int)enc->fps, 1};
     c->pix_fmt = AV_PIX_FMT_QSV;
     c->bit_rate = (int64_t)enc->bitrate_kbps * 1000;
-    c->rc_max_rate = c->bit_rate * 3 / 2;
-    c->rc_buffer_size = (int)c->bit_rate;
-    c->gop_size = (int)(enc->fps * 2);
+    c->rc_max_rate = c->bit_rate * 5 / 4;
+    {
+        int64_t vbv = c->bit_rate / 2;
+        if (vbv < 500000) vbv = 500000;
+        c->rc_buffer_size = (int)vbv;
+    }
+    c->gop_size = (int)(enc->fps * 10);
     c->max_b_frames = 0;
+    c->colorspace = AVCOL_SPC_BT709;
+    c->color_primaries = AVCOL_PRI_BT709;
+    c->color_trc = AVCOL_TRC_BT709;
+    c->color_range = AVCOL_RANGE_MPEG;
     c->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
     c->flags |= AV_CODEC_FLAG_LOW_DELAY;
     c->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
     av_buffer_unref(&hw_frames_ref);
 
     AVDictionary *opts = NULL;
-    av_dict_set(&opts, "preset", "veryfast", 0);
+    int32_t qsv_tier = __atomic_load_n(&g_nvenc_preset, __ATOMIC_SEQ_CST);
+    const char *qsv_preset = "veryfast";
+    if (qsv_tier == 1) qsv_preset = "faster";
+    else if (qsv_tier == 2) qsv_preset = "fast";
+    else if (qsv_tier == 3) qsv_preset = "medium";
+    av_dict_set(&opts, "preset", qsv_preset, 0);
     av_dict_set(&opts, "async_depth", "1", 0);
+    av_dict_set(&opts, "look_ahead", "0", 0);
+    av_dict_set(&opts, "low_delay_brc", "1", 0);
     av_dict_set(&opts, "bf", "0", 0);
     av_dict_set(&opts, "repeat_pps", "1", 0);
 
@@ -4456,13 +4549,17 @@ bool lr_linux_h264_encoder_encode_bgra(
         if (!enc->sws || enc->src_w != src_width || enc->src_h != src_height) {
             if (enc->sws) sws_freeContext(enc->sws);
             int sws_flags = (src_width == enc->width && src_height == enc->height)
-                ? SWS_POINT
-                : SWS_FAST_BILINEAR;
+                ? (SWS_AREA | SWS_ACCURATE_RND)
+                : SWS_AREA;
             enc->sws = sws_getContext(
                 (int)src_width, (int)src_height, AV_PIX_FMT_BGRA,
                 (int)enc->width, (int)enc->height, enc->sw_pix_fmt,
                 sws_flags, NULL, NULL, NULL
             );
+            if (enc->sws) {
+                const int *coeffs = sws_getCoefficients(SWS_CS_ITU709);
+                sws_setColorspaceDetails(enc->sws, coeffs, 1, coeffs, 0, 0, 1 << 16, 1 << 16);
+            }
             enc->src_w = src_width;
             enc->src_h = src_height;
             if (!enc->sws) {
@@ -4606,6 +4703,7 @@ typedef struct {
     LRCUresult (*cuMemAllocHost)(void **, size_t);
     LRCUresult (*cuMemFreeHost)(void *);
     LRCUresult (*cuMemcpy2D)(const LRCUDA_MEMCPY2D_v2 *);
+    LRCUresult (*cuMemcpy2DAsync)(const LRCUDA_MEMCPY2D_v2 *, void *);
 } LRCudaDecFuncs;
 
 static pthread_mutex_t g_cuda_dec_fn_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -5282,13 +5380,35 @@ static void *encode_thread_fn(void *arg) {
         bool force_kf = ho->slot_force_kf[idx];
         bool is_native = (ho->cfg_w == sw && ho->cfg_h == sh);
         bool cfg_hevc = ho->cfg_is_hevc;
-        bool need_reenc = ho->dirty_cfg || (is_native != ho->enc_is_native) || (cfg_hevc != ho->enc_is_hevc);
         uint32_t cw = ho->cfg_w;
         uint32_t ch = ho->cfg_h;
         uint32_t cfps = ho->cfg_fps;
         uint32_t cbr = ho->cfg_br;
         int32_t cgpu = ho->cfg_gpu_pref;
-        if (need_reenc) {
+        bool bitrate_only = false;
+        if (ho->dirty_cfg && ho->enc && ho->enc->avctx &&
+            (is_native == ho->enc_is_native) && (cfg_hevc == ho->enc_is_hevc) &&
+            cw == ho->enc->width && ch == ho->enc->height &&
+            cfps == ho->enc->fps && cgpu == ho->enc->gpu_pref &&
+            cbr != ho->enc->bitrate_kbps) {
+            const char *en = ho->enc->name;
+            if (strstr(en, "NVENC") || strstr(en, "x264") || strstr(en, "x265")) {
+                bitrate_only = true;
+            }
+        }
+        bool need_reenc = !bitrate_only &&
+            (ho->dirty_cfg || (is_native != ho->enc_is_native) || (cfg_hevc != ho->enc_is_hevc));
+        if (bitrate_only) {
+            ho->dirty_cfg = false;
+            AVCodecContext *c = ho->enc->avctx;
+            int64_t bps = (int64_t)cbr * 1000;
+            c->bit_rate = bps;
+            c->rc_max_rate = bps * 5 / 4;
+            int64_t vbv = bps / 2;
+            if (vbv < 500000) vbv = 500000;
+            c->rc_buffer_size = (int)vbv;
+            ho->enc->bitrate_kbps = cbr;
+        } else if (need_reenc) {
             ho->dirty_cfg = false;
         }
         pthread_mutex_unlock(&ho->lock);
@@ -5482,6 +5602,7 @@ typedef struct {
     LRCUresult (*cuGraphicsUnmapResources)(unsigned int, LRCUgraphicsResource *, void *);
     LRCUresult (*cuGraphicsUnregisterResource)(LRCUgraphicsResource);
     LRCUresult (*cuMemcpy2D)(const LRCUDA_MEMCPY2D_v2 *);
+    LRCUresult (*cuMemcpy2DAsync)(const LRCUDA_MEMCPY2D_v2 *, void *);
 } LRCudaGlxFuncs;
 
 static pthread_mutex_t g_zc_fn_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -5554,6 +5675,7 @@ static bool ensure_cuda_glx_funcs(void) {
     g_zc_fn.cuGraphicsUnmapResources = dlsym(g_zc_fn.h_cuda, "cuGraphicsUnmapResources");
     g_zc_fn.cuGraphicsUnregisterResource = dlsym(g_zc_fn.h_cuda, "cuGraphicsUnregisterResource");
     g_zc_fn.cuMemcpy2D = dl_sym_either(g_zc_fn.h_cuda, "cuMemcpy2D_v2", "cuMemcpy2D");
+    g_zc_fn.cuMemcpy2DAsync = dl_sym_either(g_zc_fn.h_cuda, "cuMemcpy2DAsync_v2", "cuMemcpy2DAsync");
 
     g_zc_fn.ok = g_zc_fn.glXChooseFBConfig && g_zc_fn.glXCreateNewContext &&
                  g_zc_fn.glXCreatePbuffer && g_zc_fn.glXMakeCurrent &&
@@ -5773,12 +5895,16 @@ static bool zc_open_nvenc(LRZeroCopyCtx *zc, uint32_t w, uint32_t h, uint32_t fp
         c->pix_fmt = AV_PIX_FMT_CUDA;
         c->hw_frames_ctx = av_buffer_ref(zc->hw_frames_ref);
         c->bit_rate = (int64_t)bitrate_kbps * 1000;
-        c->rc_max_rate = c->bit_rate;
-        int64_t vbv = c->bit_rate / 4;
+        c->rc_max_rate = c->bit_rate * 5 / 4;
+        int64_t vbv = c->bit_rate / 2;
         if (vbv < 500000) vbv = 500000;
         c->rc_buffer_size = (int)vbv;
-        c->gop_size = (int)(fps * 2);
+        c->gop_size = (int)(fps * 10);
         c->max_b_frames = 0;
+        c->colorspace = AVCOL_SPC_BT709;
+        c->color_primaries = AVCOL_PRI_BT709;
+        c->color_trc = AVCOL_TRC_BT709;
+        c->color_range = AVCOL_RANGE_MPEG;
         c->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
         c->flags |= AV_CODEC_FLAG_LOW_DELAY;
 
@@ -6065,7 +6191,12 @@ static bool zc_capture_and_encode(
     }
     if (!used_comp) {
         XCopyArea(zc->dpy, zc->root, zc->pm, zc->gc, gx, gy, (unsigned)gw, (unsigned)gh, 0, 0);
-        XSync(zc->dpy, False);
+        XFlush(zc->dpy);
+        if (g_zc_fn.glXWaitX) {
+            g_zc_fn.glXWaitX();
+        } else {
+            XSync(zc->dpy, False);
+        }
         if (g_x11_last_error != 0) return false;
     }
 
@@ -6112,7 +6243,9 @@ static bool zc_capture_and_encode(
         cp.dstPitch = (size_t)zc->hw_frame->linesize[0];
         cp.WidthInBytes = (size_t)zc->out_w * 4;
         cp.Height = (size_t)zc->out_h;
-        copied = (g_zc_fn.cuMemcpy2D(&cp) == 0);
+        copied = g_zc_fn.cuMemcpy2DAsync
+            ? (g_zc_fn.cuMemcpy2DAsync(&cp, NULL) == 0)
+            : (g_zc_fn.cuMemcpy2D(&cp) == 0);
     }
     g_zc_fn.cuGraphicsUnmapResources(1, &zc->cu_res, NULL);
     if (!copied) return false;
@@ -6236,7 +6369,18 @@ static void *capture_thread_fn(void *arg) {
                 seen_nvenc_gen = cur_nvenc_gen;
             }
             if (dirty || nvenc_changed) {
-                if (zc_init_encoder(&zc, cur_w, cur_h, cur_fps, cur_br, cur_is_hevc)) {
+                bool bitrate_only = !nvenc_changed && zc.avctx &&
+                    cur_w == zc.out_w && cur_h == zc.out_h &&
+                    cur_fps == (uint32_t)zc.avctx->framerate.num &&
+                    cur_is_hevc == zc.is_hevc;
+                if (bitrate_only) {
+                    int64_t bps = (int64_t)cur_br * 1000;
+                    zc.avctx->bit_rate = bps;
+                    zc.avctx->rc_max_rate = bps * 5 / 4;
+                    int64_t vbv = bps / 2;
+                    if (vbv < 500000) vbv = 500000;
+                    zc.avctx->rc_buffer_size = (int)vbv;
+                } else if (zc_init_encoder(&zc, cur_w, cur_h, cur_fps, cur_br, cur_is_hevc)) {
                     pthread_mutex_lock(&sess->lock);
                     snprintf(sess->encoder_name, sizeof(sess->encoder_name), "%s", zc.enc_name);
                     pthread_mutex_unlock(&sess->lock);
@@ -6964,11 +7108,16 @@ bool lr_linux_input_mouse_button_relative(int32_t button, bool pressed) {
         case 4: xbtn = 9; break;
         default: xbtn = 1; break;
     }
-    int rx = 0, ry = 0, wx = 0, wy = 0;
-    Window rret = None, cret = None;
-    unsigned int mask = 0;
-    XQueryPointer(g_input_dpy, DefaultRootWindow(g_input_dpy), &rret, &cret, &rx, &ry, &wx, &wy, &mask);
-    inject_button_bypassing_curtain(xbtn, pressed, rx, ry);
+    if (__atomic_load_n(&g_privacy_curtain_win, __ATOMIC_SEQ_CST) != None) {
+        int rx = 0, ry = 0, wx = 0, wy = 0;
+        Window rret = None, cret = None;
+        unsigned int mask = 0;
+        XQueryPointer(g_input_dpy, DefaultRootWindow(g_input_dpy), &rret, &cret, &rx, &ry, &wx, &wy, &mask);
+        inject_button_bypassing_curtain(xbtn, pressed, rx, ry);
+    } else {
+        g_fake_button(g_input_dpy, xbtn, pressed ? True : False, CurrentTime);
+        XFlush(g_input_dpy);
+    }
     pthread_mutex_unlock(&g_input_mutex);
     return true;
 }
@@ -7791,7 +7940,11 @@ typedef struct {
     void (*stream_unref)(void *s);
     void (*stream_set_state_callback)(void *s, PaNotifyCb cb, void *userdata);
     void (*stream_set_read_callback)(void *s, PaStreamReadCb cb, void *userdata);
+    void (*stream_set_write_callback)(void *s, void (*cb)(void *, size_t, void *), void *userdata);
     int (*stream_connect_record)(void *s, const char *dev, const LRPaBufferAttr *attr, int flags);
+    int (*stream_connect_playback)(void *s, const char *dev, const LRPaBufferAttr *attr, int flags, const void *vol, void *sync_stream);
+    int (*stream_write)(void *s, const void *data, size_t nbytes, void (*free_cb)(void *), int64_t offset, int seek);
+    size_t (*stream_writable_size)(void *s);
     int (*stream_disconnect)(void *s);
     int (*stream_get_state)(void *s);
     int (*stream_peek)(void *s, const void **data, size_t *nbytes);
@@ -7831,7 +7984,11 @@ static bool ensure_pulse_async_loaded(void) {
         g_pa_async.stream_unref = dlsym(h, "pa_stream_unref");
         g_pa_async.stream_set_state_callback = dlsym(h, "pa_stream_set_state_callback");
         g_pa_async.stream_set_read_callback = dlsym(h, "pa_stream_set_read_callback");
+        g_pa_async.stream_set_write_callback = dlsym(h, "pa_stream_set_write_callback");
         g_pa_async.stream_connect_record = dlsym(h, "pa_stream_connect_record");
+        g_pa_async.stream_connect_playback = dlsym(h, "pa_stream_connect_playback");
+        g_pa_async.stream_write = dlsym(h, "pa_stream_write");
+        g_pa_async.stream_writable_size = dlsym(h, "pa_stream_writable_size");
         g_pa_async.stream_disconnect = dlsym(h, "pa_stream_disconnect");
         g_pa_async.stream_get_state = dlsym(h, "pa_stream_get_state");
         g_pa_async.stream_peek = dlsym(h, "pa_stream_peek");
@@ -8052,6 +8209,10 @@ void lr_linux_audio_capture_stop(LRLinuxAudioCapture *sess) {
 
 struct LRLinuxAudioPlayer {
     void *pa;
+    void *ml;
+    void *pa_ctx;
+    void *stream;
+    bool use_async;
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t cond;
@@ -8063,6 +8224,49 @@ struct LRLinuxAudioPlayer {
     size_t write_pos;
     size_t avail;
 };
+
+static void pa_play_state_cb(void *obj, void *userdata) {
+    (void)obj;
+    LRLinuxAudioPlayer *p = (LRLinuxAudioPlayer *)userdata;
+    if (p && p->ml) {
+        g_pa_async.mainloop_signal(p->ml, 0);
+    }
+}
+
+static void pa_play_write_cb(void *stream, size_t nbytes, void *userdata) {
+    LRLinuxAudioPlayer *p = (LRLinuxAudioPlayer *)userdata;
+    if (!p || !stream || nbytes == 0) return;
+    size_t max_frames = nbytes / (LR_AUDIO_CHANNELS * sizeof(int16_t));
+    if (max_frames == 0) return;
+    if (max_frames > 1920) max_frames = 1920;
+    int16_t chunk[1920 * LR_AUDIO_CHANNELS];
+    pthread_mutex_lock(&p->lock);
+    float vol = p->muted ? 0.0f : p->volume;
+    size_t take = p->avail < max_frames ? p->avail : max_frames;
+    for (size_t i = 0; i < take; i++) {
+        size_t idx = (p->read_pos + i) % LR_AUDIO_RING_FRAMES;
+        float l = (float)p->ring[idx * 2] * vol;
+        float r = (float)p->ring[idx * 2 + 1] * vol;
+        if (l > 32767.0f) l = 32767.0f;
+        if (l < -32768.0f) l = -32768.0f;
+        if (r > 32767.0f) r = 32767.0f;
+        if (r < -32768.0f) r = -32768.0f;
+        chunk[i * 2] = (int16_t)l;
+        chunk[i * 2 + 1] = (int16_t)r;
+    }
+    p->read_pos = (p->read_pos + take) % LR_AUDIO_RING_FRAMES;
+    p->avail -= take;
+    pthread_mutex_unlock(&p->lock);
+    if (take < max_frames) {
+        size_t sil = max_frames - take;
+        if (sil > LR_AUDIO_CHUNK_FRAMES) sil = LR_AUDIO_CHUNK_FRAMES;
+        memset(chunk + take * 2, 0, sil * LR_AUDIO_CHANNELS * sizeof(int16_t));
+        take += sil;
+    }
+    if (take > 0) {
+        g_pa_async.stream_write(stream, chunk, take * LR_AUDIO_CHANNELS * sizeof(int16_t), NULL, 0, 0 /* PA_SEEK_RELATIVE */);
+    }
+}
 
 static void *audio_player_thread_fn(void *arg) {
     LRLinuxAudioPlayer *p = (LRLinuxAudioPlayer *)arg;
@@ -8108,6 +8312,76 @@ static void *audio_player_thread_fn(void *arg) {
 }
 
 LRLinuxAudioPlayer *lr_linux_audio_player_create(char *err_buf, int32_t err_buf_len) {
+    // Prefer async libpulse playback with PA_STREAM_ADJUST_LATENCY (pa_simple ignores this flag).
+    if (ensure_pulse_async_loaded() && g_pa_async.stream_connect_playback &&
+        g_pa_async.stream_write && g_pa_async.stream_set_write_callback) {
+        {
+            LRLinuxAudioPlayer *p = (LRLinuxAudioPlayer *)calloc(1, sizeof(LRLinuxAudioPlayer));
+            if (p) {
+                p->volume = 1.0f;
+                p->muted = false;
+                pthread_mutex_init(&p->lock, NULL);
+                pthread_cond_init(&p->cond, NULL);
+                p->ml = g_pa_async.mainloop_new();
+                if (p->ml && g_pa_async.mainloop_start(p->ml) >= 0) {
+                    g_pa_async.mainloop_lock(p->ml);
+                    p->pa_ctx = g_pa_async.context_new(g_pa_async.mainloop_get_api(p->ml), "LANRemote");
+                    if (p->pa_ctx) {
+                        g_pa_async.context_set_state_callback(p->pa_ctx, pa_play_state_cb, p);
+                        if (g_pa_async.context_connect(p->pa_ctx, NULL, 0, NULL) >= 0) {
+                            int cstate = g_pa_async.context_get_state(p->pa_ctx);
+                            while (cstate != 4 /* READY */ && cstate != 5 /* FAILED */ && cstate != 6 /* TERMINATED */) {
+                                g_pa_async.mainloop_wait(p->ml);
+                                cstate = g_pa_async.context_get_state(p->pa_ctx);
+                            }
+                            if (cstate == 4) {
+                                LRPaSampleSpec ss = {3 /* PA_SAMPLE_S16LE */, LR_AUDIO_RATE, LR_AUDIO_CHANNELS};
+                                LRPaBufferAttr attr;
+                                attr.maxlength = (uint32_t)-1;
+                                attr.tlength = 480 * LR_AUDIO_CHANNELS * 2;
+                                attr.prebuf = 240 * LR_AUDIO_CHANNELS * 2;
+                                attr.minreq = LR_AUDIO_CHUNK_FRAMES * LR_AUDIO_CHANNELS * 2;
+                                attr.fragsize = (uint32_t)-1;
+                                p->stream = g_pa_async.stream_new(p->pa_ctx, "Remote Audio", &ss, NULL);
+                                if (p->stream) {
+                                    g_pa_async.stream_set_state_callback(p->stream, pa_play_state_cb, p);
+                                    g_pa_async.stream_set_write_callback(p->stream, pa_play_write_cb, p);
+                                    if (g_pa_async.stream_connect_playback(p->stream, NULL, &attr, LR_PA_STREAM_ADJUST_LATENCY, NULL, NULL) >= 0) {
+                                        int sstate = g_pa_async.stream_get_state(p->stream);
+                                        while (sstate != 2 /* READY */ && sstate != 3 /* FAILED */ && sstate != 4 /* TERMINATED */) {
+                                            g_pa_async.mainloop_wait(p->ml);
+                                            sstate = g_pa_async.stream_get_state(p->stream);
+                                        }
+                                        if (sstate == 2) {
+                                            p->use_async = true;
+                                            p->running = true;
+                                            g_pa_async.mainloop_unlock(p->ml);
+                                            return p;
+                                        }
+                                    }
+                                    g_pa_async.stream_set_state_callback(p->stream, NULL, NULL);
+                                    g_pa_async.stream_set_write_callback(p->stream, NULL, NULL);
+                                    g_pa_async.stream_disconnect(p->stream);
+                                    g_pa_async.stream_unref(p->stream);
+                                    p->stream = NULL;
+                                }
+                            }
+                            g_pa_async.context_set_state_callback(p->pa_ctx, NULL, NULL);
+                            g_pa_async.context_disconnect(p->pa_ctx);
+                        }
+                        g_pa_async.context_unref(p->pa_ctx);
+                        p->pa_ctx = NULL;
+                    }
+                    g_pa_async.mainloop_unlock(p->ml);
+                    g_pa_async.mainloop_stop(p->ml);
+                }
+                if (p->ml) g_pa_async.mainloop_free(p->ml);
+                pthread_cond_destroy(&p->cond);
+                pthread_mutex_destroy(&p->lock);
+                free(p);
+            }
+        }
+    }
     if (!ensure_pulse_loaded()) {
         write_err(err_buf, err_buf_len, "libpulse-simple.so.0 not available");
         return NULL;
@@ -8115,8 +8389,8 @@ LRLinuxAudioPlayer *lr_linux_audio_player_create(char *err_buf, int32_t err_buf_
     LRPaSampleSpec ss = {3 /* PA_SAMPLE_S16LE */, LR_AUDIO_RATE, LR_AUDIO_CHANNELS};
     LRPaBufferAttr attr;
     attr.maxlength = (uint32_t)-1;
-    attr.tlength = 960 * LR_AUDIO_CHANNELS * 2;
-    attr.prebuf = 480 * LR_AUDIO_CHANNELS * 2;
+    attr.tlength = 480 * LR_AUDIO_CHANNELS * 2;
+    attr.prebuf = 240 * LR_AUDIO_CHANNELS * 2;
     attr.minreq = LR_AUDIO_CHUNK_FRAMES * LR_AUDIO_CHANNELS * 2;
     attr.fragsize = (uint32_t)-1;
     int err = 0;
@@ -8163,7 +8437,7 @@ LRLinuxAudioPlayer *lr_linux_audio_player_create(char *err_buf, int32_t err_buf_
 void lr_linux_audio_player_push(LRLinuxAudioPlayer *player, const int16_t *pcm, size_t frames) {
     if (!player || !pcm || frames == 0) return;
     pthread_mutex_lock(&player->lock);
-    const size_t max_latency_frames = 1440; // 30 ms cap
+    const size_t max_latency_frames = 960; // 20 ms cap
     if (player->avail + frames > max_latency_frames) {
         size_t drop = (player->avail + frames) - max_latency_frames;
         if (drop > player->avail) drop = player->avail;
@@ -8204,6 +8478,32 @@ void lr_linux_audio_player_set_muted(LRLinuxAudioPlayer *player, bool muted) {
 
 void lr_linux_audio_player_destroy(LRLinuxAudioPlayer *player) {
     if (!player) return;
+    if (player->use_async) {
+        if (player->ml) {
+            g_pa_async.mainloop_lock(player->ml);
+            if (player->stream) {
+                if (g_pa_async.stream_set_write_callback) g_pa_async.stream_set_write_callback(player->stream, NULL, NULL);
+                g_pa_async.stream_set_state_callback(player->stream, NULL, NULL);
+                g_pa_async.stream_disconnect(player->stream);
+                g_pa_async.stream_unref(player->stream);
+                player->stream = NULL;
+            }
+            if (player->pa_ctx) {
+                g_pa_async.context_set_state_callback(player->pa_ctx, NULL, NULL);
+                g_pa_async.context_disconnect(player->pa_ctx);
+                g_pa_async.context_unref(player->pa_ctx);
+                player->pa_ctx = NULL;
+            }
+            g_pa_async.mainloop_unlock(player->ml);
+            g_pa_async.mainloop_stop(player->ml);
+            g_pa_async.mainloop_free(player->ml);
+            player->ml = NULL;
+        }
+        pthread_cond_destroy(&player->cond);
+        pthread_mutex_destroy(&player->lock);
+        free(player);
+        return;
+    }
     pthread_mutex_lock(&player->lock);
     player->running = false;
     pthread_cond_signal(&player->cond);

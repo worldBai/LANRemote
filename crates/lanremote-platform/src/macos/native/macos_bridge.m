@@ -1845,7 +1845,21 @@ struct LRH264Encoder {
     void *ctx;
     pthread_mutex_t lock;
     bool force_next_keyframe;
+    uint64_t seen_preset_gen;
+    uint8_t *annexb_buf;
+    size_t annexb_cap;
 };
+
+static volatile int32_t g_macos_enc_preset = 0; // 0=ULL, 1=Performance, 2=Balanced, 3=Quality
+static volatile uint64_t g_macos_enc_cfg_gen = 0;
+
+void lr_macos_encoder_set_preset(int32_t preset) {
+    int32_t norm = (preset < 0 || preset > 3) ? 0 : preset;
+    int32_t prev = __atomic_exchange_n(&g_macos_enc_preset, norm, __ATOMIC_SEQ_CST);
+    if (prev != norm) {
+        __atomic_fetch_add(&g_macos_enc_cfg_gen, 1, __ATOMIC_SEQ_CST);
+    }
+}
 
 static uint64_t select_metal_gpu_registry_id(int32_t gpu_pref, bool *out_found) {
     if (out_found) *out_found = false;
@@ -1930,9 +1944,26 @@ int32_t lr_macos_list_gpus(LRGpuInfo *out, int32_t max_count, int32_t gpu_pref) 
     }
 }
 
-static void append_start_code(NSMutableData *dst) {
+static bool lr_buf_append(uint8_t **buf, size_t *cap, size_t *len, const void *src, size_t n) {
+    if (n == 0) return true;
+    if (*len + n > *cap) {
+        size_t new_cap = *cap ? *cap : 65536;
+        while (new_cap < *len + n) {
+            new_cap *= 2;
+        }
+        uint8_t *nb = (uint8_t *)realloc(*buf, new_cap);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = new_cap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    return true;
+}
+
+static bool lr_buf_append_sc(uint8_t **buf, size_t *cap, size_t *len) {
     static const uint8_t sc[4] = {0x00, 0x00, 0x00, 0x01};
-    [dst appendBytes:sc length:4];
+    return lr_buf_append(buf, cap, len, sc, 4);
 }
 
 static inline uint64_t cmtime_to_pts_us(CMTime pts) {
@@ -1986,7 +2017,7 @@ static void vt_encode_output_cb(
             }
         }
 
-        NSMutableData *annexb = [NSMutableData dataWithCapacity:65536];
+        size_t annexb_len = 0;
 
         if (is_keyframe && fmt) {
             if (sample_is_hevc) {
@@ -1995,8 +2026,10 @@ static void vt_encode_output_cb(
                     const uint8_t *ps_ptr = NULL;
                     if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                             fmt, idx, &ps_ptr, &ps_size, &ps_count, NULL) == noErr && ps_ptr) {
-                        append_start_code(annexb);
-                        [annexb appendBytes:ps_ptr length:ps_size];
+                        if (!lr_buf_append_sc(&enc->annexb_buf, &enc->annexb_cap, &annexb_len) ||
+                            !lr_buf_append(&enc->annexb_buf, &enc->annexb_cap, &annexb_len, ps_ptr, ps_size)) {
+                            return;
+                        }
                     }
                 }
             } else {
@@ -2004,15 +2037,19 @@ static void vt_encode_output_cb(
                 const uint8_t *sps_ptr = NULL;
                 if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                         fmt, 0, &sps_ptr, &sps_size, &sps_count, NULL) == noErr && sps_ptr) {
-                    append_start_code(annexb);
-                    [annexb appendBytes:sps_ptr length:sps_size];
+                    if (!lr_buf_append_sc(&enc->annexb_buf, &enc->annexb_cap, &annexb_len) ||
+                        !lr_buf_append(&enc->annexb_buf, &enc->annexb_cap, &annexb_len, sps_ptr, sps_size)) {
+                        return;
+                    }
                 }
                 size_t pps_size = 0, pps_count = 0;
                 const uint8_t *pps_ptr = NULL;
                 if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                         fmt, 1, &pps_ptr, &pps_size, &pps_count, NULL) == noErr && pps_ptr) {
-                    append_start_code(annexb);
-                    [annexb appendBytes:pps_ptr length:pps_size];
+                    if (!lr_buf_append_sc(&enc->annexb_buf, &enc->annexb_cap, &annexb_len) ||
+                        !lr_buf_append(&enc->annexb_buf, &enc->annexb_cap, &annexb_len, pps_ptr, pps_size)) {
+                        return;
+                    }
                 }
             }
         }
@@ -2046,8 +2083,11 @@ static void vt_encode_output_cb(
             uint32_t nalu_len = CFSwapInt32BigToHost(nalu_len_be);
             offset += 4;
             if (nalu_len > total_len - offset) break;
-            append_start_code(annexb);
-            [annexb appendBytes:(src_bytes + offset) length:nalu_len];
+            if (!lr_buf_append_sc(&enc->annexb_buf, &enc->annexb_cap, &annexb_len) ||
+                !lr_buf_append(&enc->annexb_buf, &enc->annexb_cap, &annexb_len, src_bytes + offset, nalu_len)) {
+                if (contig_buf) free(contig_buf);
+                return;
+            }
             offset += nalu_len;
         }
         if (contig_buf) free(contig_buf);
@@ -2057,8 +2097,8 @@ static void vt_encode_output_cb(
 
         enc->cb(
             enc->ctx,
-            (const uint8_t *)annexb.bytes,
-            annexb.length,
+            enc->annexb_buf,
+            annexb_len,
             sample_w,
             sample_h,
             pts_us,
@@ -2068,7 +2108,7 @@ static void vt_encode_output_cb(
     }
 }
 
-static void apply_vt_bitrate_limits(VTCompressionSessionRef session, uint32_t bitrate_kbps) {
+static void apply_vt_bitrate_limits(VTCompressionSessionRef session, uint32_t bitrate_kbps, int32_t preset) {
     if (!session || bitrate_kbps == 0) return;
     @autoreleasepool {
         int64_t bitrate_bps = (int64_t)bitrate_kbps * 1000LL;
@@ -2077,8 +2117,15 @@ static void apply_vt_bitrate_limits(VTCompressionSessionRef session, uint32_t bi
         VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br_num);
         CFRelease(br_num);
 
-        // Hard 0.5s peak window (1.25x average) prevents Wi-Fi bufferbloat spikes (e.g. 31.5 Mbps / 468 KB IDR).
-        int64_t peak_bytes_half_sec = (bitrate_bps / 8LL) * 5LL / 8LL;
+        // Scale 0.5s peak headroom by preset: 1.25x / 1.50x / 1.75x / 2.00x average.
+        int64_t peak_num = 5LL;
+        switch (preset) {
+            case 1: peak_num = 6LL; break;
+            case 2: peak_num = 7LL; break;
+            case 3: peak_num = 8LL; break;
+            default: peak_num = 5LL; break;
+        }
+        int64_t peak_bytes_half_sec = (bitrate_bps / 8LL) * peak_num / 8LL;
         if (peak_bytes_half_sec < 65536LL) peak_bytes_half_sec = 65536LL;
         NSArray *limits = @[@(peak_bytes_half_sec), @(0.5)];
         VTSessionSetProperty(
@@ -2086,6 +2133,27 @@ static void apply_vt_bitrate_limits(VTCompressionSessionRef session, uint32_t bi
             kVTCompressionPropertyKey_DataRateLimits,
             (__bridge CFArrayRef)limits
         );
+    }
+}
+
+static void apply_vt_preset_props(VTCompressionSessionRef session, uint32_t bitrate_kbps, int32_t preset) {
+    if (!session) return;
+    @autoreleasepool {
+        if (@available(macOS 11.0, *)) {
+            CFBooleanRef prioritize_speed = (preset <= 1) ? kCFBooleanTrue : kCFBooleanFalse;
+            VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                prioritize_speed
+            );
+        }
+        if (preset == 2 || preset == 3) {
+            float q = (preset == 3) ? 0.88f : 0.72f;
+            CFNumberRef q_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &q);
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, q_num);
+            CFRelease(q_num);
+        }
+        apply_vt_bitrate_limits(session, bitrate_kbps, preset);
     }
 }
 
@@ -2178,6 +2246,28 @@ static bool configure_vt_session(LRH264Encoder *enc) {
             kVTCompressionPropertyKey_ProfileLevel,
             enc->is_hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
         );
+        if (!enc->is_hevc) {
+            VTSessionSetProperty(
+                enc->session,
+                kVTCompressionPropertyKey_H264EntropyMode,
+                kVTH264EntropyMode_CABAC
+            );
+        }
+        VTSessionSetProperty(
+            enc->session,
+            kVTCompressionPropertyKey_ColorPrimaries,
+            kCVImageBufferColorPrimaries_ITU_R_709_2
+        );
+        VTSessionSetProperty(
+            enc->session,
+            kVTCompressionPropertyKey_TransferFunction,
+            kCVImageBufferTransferFunction_ITU_R_709_2
+        );
+        VTSessionSetProperty(
+            enc->session,
+            kVTCompressionPropertyKey_YCbCrMatrix,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        );
         int32_t max_gop = (int32_t)(enc->fps * 5);
         CFNumberRef gop_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_gop);
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gop_num);
@@ -2187,7 +2277,9 @@ static bool configure_vt_session(LRH264Encoder *enc) {
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gop_dur_num);
         CFRelease(gop_dur_num);
 
-        apply_vt_bitrate_limits(enc->session, enc->bitrate_kbps);
+        int32_t preset = __atomic_load_n(&g_macos_enc_preset, __ATOMIC_SEQ_CST);
+        enc->seen_preset_gen = __atomic_load_n(&g_macos_enc_cfg_gen, __ATOMIC_SEQ_CST);
+        apply_vt_preset_props(enc->session, enc->bitrate_kbps, preset);
 
         int32_t fps_val = (int32_t)enc->fps;
         CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps_val);
@@ -2255,6 +2347,13 @@ static bool encode_pixel_buffer(
                 pthread_mutex_unlock(&enc->lock);
                 return false;
             }
+        }
+
+        uint64_t cur_preset_gen = __atomic_load_n(&g_macos_enc_cfg_gen, __ATOMIC_SEQ_CST);
+        if (cur_preset_gen != enc->seen_preset_gen) {
+            enc->seen_preset_gen = cur_preset_gen;
+            int32_t cur_preset = __atomic_load_n(&g_macos_enc_preset, __ATOMIC_SEQ_CST);
+            apply_vt_preset_props(enc->session, enc->bitrate_kbps, cur_preset);
         }
 
         NSDictionary *frame_props = nil;
@@ -2336,7 +2435,8 @@ void lr_h264_encoder_set_bitrate(LRH264Encoder *enc, uint32_t bitrate_kbps) {
     pthread_mutex_lock(&enc->lock);
     enc->bitrate_kbps = bitrate_kbps;
     if (enc->session) {
-        apply_vt_bitrate_limits(enc->session, bitrate_kbps);
+        int32_t preset = __atomic_load_n(&g_macos_enc_preset, __ATOMIC_SEQ_CST);
+        apply_vt_bitrate_limits(enc->session, bitrate_kbps, preset);
     }
     pthread_mutex_unlock(&enc->lock);
 }
@@ -2367,6 +2467,14 @@ void lr_h264_encoder_request_keyframe(LRH264Encoder *enc) {
     pthread_mutex_lock(&enc->lock);
     enc->force_next_keyframe = true;
     pthread_mutex_unlock(&enc->lock);
+}
+
+static bool lr_h264_encoder_has_pending_keyframe(LRH264Encoder *enc) {
+    if (!enc) return false;
+    pthread_mutex_lock(&enc->lock);
+    bool pending = enc->force_next_keyframe;
+    pthread_mutex_unlock(&enc->lock);
+    return pending;
 }
 
 bool lr_h264_encoder_set_codec(LRH264Encoder *enc, bool is_hevc) {
@@ -2400,6 +2508,7 @@ void lr_h264_encoder_destroy(LRH264Encoder *enc) {
     }
     pthread_mutex_unlock(&enc->lock);
     pthread_mutex_destroy(&enc->lock);
+    free(enc->annexb_buf);
     free(enc);
 }
 
@@ -2943,12 +3052,13 @@ bool lr_h264_decoder_decode_annexb(
             return (new_vps != nil || new_sps != nil || new_pps != nil);
         }
 
+        // Zero-copy wrap: VTDecompressionSessionDecodeFrame runs synchronously (flags=0) under dec->lock.
         CMBlockBufferRef block = NULL;
         OSStatus st = CMBlockBufferCreateWithMemoryBlock(
             kCFAllocatorDefault,
-            NULL,
+            dec->avcc_buf,
             avcc_len,
-            kCFAllocatorDefault,
+            kCFAllocatorNull,
             NULL,
             0,
             avcc_len,
@@ -2956,11 +3066,6 @@ bool lr_h264_decoder_decode_annexb(
             &block
         );
         if (st != noErr || !block) {
-            pthread_mutex_unlock(&dec->lock);
-            return false;
-        }
-        if (CMBlockBufferReplaceDataBytes(dec->avcc_buf, block, 0, avcc_len) != kCMBlockBufferNoErr) {
-            CFRelease(block);
             pthread_mutex_unlock(&dec->lock);
             return false;
         }
@@ -3045,9 +3150,27 @@ void lr_h264_decoder_destroy(LRH264Decoder *dec) {
 @property (nonatomic, assign) LRH264Encoder *encoder;
 @property (nonatomic, assign) uint64_t startUptimeNs;
 @property (atomic, assign) BOOL stopped;
+@property (nonatomic, assign) CVPixelBufferRef lastPb;
+@property (nonatomic, assign) uint64_t lastFrameNs;
+- (void)clearLastPixelBuffer;
 @end
 
 @implementation LRCaptureDelegate
+- (void)clearLastPixelBuffer {
+    if (_lastPb) {
+        CVPixelBufferRelease(_lastPb);
+        _lastPb = NULL;
+    }
+    _lastFrameNs = 0;
+}
+
+- (void)dealloc {
+    if (_lastPb) {
+        CVPixelBufferRelease(_lastPb);
+        _lastPb = NULL;
+    }
+}
+
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
@@ -3060,6 +3183,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t pts_us = (now_ns >= self.startUptimeNs) ? (now_ns - self.startUptimeNs) / 1000 : 0;
+    if (_lastPb != pb) {
+        CVPixelBufferRef retained = CVPixelBufferRetain(pb);
+        if (_lastPb) CVPixelBufferRelease(_lastPb);
+        _lastPb = retained;
+    }
+    _lastFrameNs = now_ns;
     encode_pixel_buffer(self.encoder, pb, pts_us, false);
 }
 
@@ -3080,6 +3209,7 @@ struct LRCaptureSession {
     LRCaptureDelegate *delegate;
     LRH264Encoder *encoder;
     dispatch_queue_t sample_queue;
+    dispatch_source_t idle_timer;
     uint32_t display_id;
     uint32_t width;
     uint32_t height;
@@ -3215,8 +3345,10 @@ static SCStreamConfiguration *build_stream_config(uint32_t width, uint32_t heigh
     cfg.width = (size_t)(width & ~1u);
     cfg.height = (size_t)(height & ~1u);
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+    cfg.colorSpaceName = kCGColorSpaceSRGB;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps > 0 ? fps : 60));
-    cfg.queueDepth = 3;
+    cfg.queueDepth = 5;
     cfg.scalesToFit = YES;
     cfg.showsCursor = show_cursor ? YES : NO;
     return cfg;
@@ -3270,7 +3402,10 @@ LRCaptureSession *lr_capture_start(
 
             SCStreamConfiguration *cfg = build_stream_config(safe_w, safe_h, fps, false);
             SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:delegate];
-            dispatch_queue_t q = dispatch_queue_create("com.lanremote.capture", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_attr_t q_attr = dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0
+            );
+            dispatch_queue_t q = dispatch_queue_create("com.lanremote.capture", q_attr);
 
             NSError *add_err = nil;
             if (![stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&add_err]) {
@@ -3326,6 +3461,39 @@ LRCaptureSession *lr_capture_start(
             sess->fps = fps;
             save_excluded_ids(sess, excluded_window_ids, excluded_count);
             sess->is_hevc = lr_capture_is_hevc(sess);
+
+            // ScreenCaptureKit suppresses callbacks on static desktops; re-encode the retained frame
+            // to fulfill keyframe requests promptly and keep the decoder warm (~4 Hz idle heartbeat).
+            dispatch_source_t idle_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+            if (idle_timer) {
+                LRCaptureDelegate *weak_del = delegate;
+                dispatch_source_set_timer(
+                    idle_timer,
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+                    (uint64_t)(150 * NSEC_PER_MSEC),
+                    (uint64_t)(20 * NSEC_PER_MSEC)
+                );
+                dispatch_source_set_event_handler(idle_timer, ^{
+                    LRH264Encoder *t_enc = weak_del.encoder;
+                    CVPixelBufferRef t_pb = weak_del.lastPb;
+                    if (!t_enc || !t_pb || weak_del.stopped) return;
+                    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    uint64_t last_ns = weak_del.lastFrameNs;
+                    if (last_ns == 0 || now_ns < last_ns) return;
+                    uint64_t idle_ns = now_ns - last_ns;
+                    bool kf_due = lr_h264_encoder_has_pending_keyframe(t_enc) && idle_ns >= 50000000ULL;
+                    bool heartbeat_due = idle_ns >= 250000000ULL;
+                    if (kf_due || heartbeat_due) {
+                        uint64_t pts_us = (now_ns >= weak_del.startUptimeNs)
+                            ? (now_ns - weak_del.startUptimeNs) / 1000
+                            : 0;
+                        weak_del.lastFrameNs = now_ns;
+                        encode_pixel_buffer(t_enc, t_pb, pts_us, kf_due);
+                    }
+                });
+                dispatch_resume(idle_timer);
+                sess->idle_timer = idle_timer;
+            }
             return sess;
         }
     }
@@ -3593,6 +3761,12 @@ bool lr_capture_reconfigure(
             }
         }
 
+        if ((need_restart || size_changed) && sess->sample_queue) {
+            LRCaptureDelegate *del = sess->delegate;
+            dispatch_sync(sess->sample_queue, ^{
+                [del clearLastPixelBuffer];
+            });
+        }
         if (size_changed || filter_updated) {
             lr_h264_encoder_request_keyframe(sess->encoder);
         }
@@ -3642,6 +3816,10 @@ bool lr_capture_is_hevc(LRCaptureSession *sess) {
 void lr_capture_stop(LRCaptureSession *sess) {
     if (!sess) return;
     @autoreleasepool {
+        if (sess->idle_timer) {
+            dispatch_source_cancel(sess->idle_timer);
+            sess->idle_timer = nil;
+        }
         if (sess->stream) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             [sess->stream stopCaptureWithCompletionHandler:^(NSError *error) {
@@ -3651,15 +3829,17 @@ void lr_capture_stop(LRCaptureSession *sess) {
             dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
             sess->stream = nil;
         }
-        // Clear encoder pointer on the serial sample queue and drain any in-flight callback.
+        // Clear encoder pointer and retained CVPixelBuffer on the serial sample queue and drain any in-flight callback.
         if (sess->sample_queue) {
             dispatch_sync(sess->sample_queue, ^{
                 if (sess->delegate) {
                     sess->delegate.encoder = NULL;
+                    [sess->delegate clearLastPixelBuffer];
                 }
             });
         } else if (sess->delegate) {
             sess->delegate.encoder = NULL;
+            [sess->delegate clearLastPixelBuffer];
         }
         sess->delegate = nil;
         if (sess->encoder) {
@@ -3741,6 +3921,7 @@ static _Atomic bool g_other_btn_down = false;
 static pthread_mutex_t g_abs_pt_mutex = PTHREAD_MUTEX_INITIALIZER;
 static CGPoint g_last_abs_pt = {0};
 static bool g_has_last_abs_pt = false;
+static uint64_t g_last_pt_ns = 0;
 static pthread_mutex_t g_click_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_last_click_ns = 0;
 static CGPoint g_last_click_pt = {0};
@@ -3778,6 +3959,7 @@ bool lr_input_mouse_move(uint32_t display_id, float norm_x, float norm_y) {
     }
     g_last_abs_pt = pt;
     g_has_last_abs_pt = true;
+    g_last_pt_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_unlock(&g_abs_pt_mutex);
 
     CGEventType type = kCGEventMouseMoved;
@@ -3809,9 +3991,20 @@ bool lr_input_mouse_move_relative(uint32_t display_id, float dx, float dy) {
     if (cdy > 32768.0) cdy = 32768.0;
     if (cdy < -32768.0) cdy = -32768.0;
 
-    CGEventRef cur_ev = CGEventCreate(NULL);
-    CGPoint pt = cur_ev ? CGEventGetLocation(cur_ev) : CGPointZero;
-    if (cur_ev) CFRelease(cur_ev);
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CGPoint pt = CGPointZero;
+    bool need_query = true;
+    pthread_mutex_lock(&g_abs_pt_mutex);
+    if (g_has_last_abs_pt && (now_ns - g_last_pt_ns) <= 250000000ULL) {
+        pt = g_last_abs_pt;
+        need_query = false;
+    }
+    pthread_mutex_unlock(&g_abs_pt_mutex);
+    if (need_query) {
+        CGEventRef cur_ev = CGEventCreate(NULL);
+        pt = cur_ev ? CGEventGetLocation(cur_ev) : CGPointZero;
+        if (cur_ev) CFRelease(cur_ev);
+    }
 
     CGRect bounds = cached_display_bounds(display_id);
     pt.x += cdx;
@@ -3820,6 +4013,11 @@ bool lr_input_mouse_move_relative(uint32_t display_id, float dx, float dy) {
     if (pt.x > bounds.origin.x + bounds.size.width - 1.0) pt.x = bounds.origin.x + bounds.size.width - 1.0;
     if (pt.y < bounds.origin.y) pt.y = bounds.origin.y;
     if (pt.y > bounds.origin.y + bounds.size.height - 1.0) pt.y = bounds.origin.y + bounds.size.height - 1.0;
+    pthread_mutex_lock(&g_abs_pt_mutex);
+    g_last_abs_pt = pt;
+    g_has_last_abs_pt = true;
+    g_last_pt_ns = now_ns;
+    pthread_mutex_unlock(&g_abs_pt_mutex);
 
     CGEventSourceRef src = shared_input_event_source();
     CGEventType type = kCGEventMouseMoved;
@@ -3843,9 +4041,25 @@ bool lr_input_mouse_move_relative(uint32_t display_id, float dx, float dy) {
 }
 
 bool lr_input_mouse_button_relative(int32_t button, bool pressed) {
-    CGEventRef cur_ev = CGEventCreate(NULL);
-    CGPoint pt = cur_ev ? CGEventGetLocation(cur_ev) : CGPointZero;
-    if (cur_ev) CFRelease(cur_ev);
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CGPoint pt = CGPointZero;
+    bool need_query = true;
+    pthread_mutex_lock(&g_abs_pt_mutex);
+    if (g_has_last_abs_pt && (now_ns - g_last_pt_ns) <= 250000000ULL) {
+        pt = g_last_abs_pt;
+        need_query = false;
+    }
+    pthread_mutex_unlock(&g_abs_pt_mutex);
+    if (need_query) {
+        CGEventRef cur_ev = CGEventCreate(NULL);
+        pt = cur_ev ? CGEventGetLocation(cur_ev) : CGPointZero;
+        if (cur_ev) CFRelease(cur_ev);
+        pthread_mutex_lock(&g_abs_pt_mutex);
+        g_last_abs_pt = pt;
+        g_has_last_abs_pt = true;
+        g_last_pt_ns = now_ns;
+        pthread_mutex_unlock(&g_abs_pt_mutex);
+    }
 
     CGEventSourceRef src = shared_input_event_source();
     CGEventType type;
@@ -3879,11 +4093,16 @@ bool lr_input_mouse_button(
 ) {
     CGEventSourceRef src = shared_input_event_source();
     CGPoint pt = norm_to_display_point(display_id, norm_x, norm_y);
+    bool need_pre_move = true;
     pthread_mutex_lock(&g_abs_pt_mutex);
+    if (g_has_last_abs_pt && fabs(pt.x - g_last_abs_pt.x) < 1.0 && fabs(pt.y - g_last_abs_pt.y) < 1.0) {
+        need_pre_move = false;
+    }
     g_last_abs_pt = pt;
     g_has_last_abs_pt = true;
+    g_last_pt_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_unlock(&g_abs_pt_mutex);
-    if (pressed) {
+    if (pressed && need_pre_move) {
         CGEventRef move_ev = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
         if (move_ev) {
             post_tagged_event(move_ev);
@@ -4161,7 +4380,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (st != noErr || abl_size == 0) {
         return;
     }
-    AudioBufferList *abl = (AudioBufferList *)malloc(abl_size);
+    uint8_t stack_abl[256];
+    bool abl_on_heap = (abl_size > sizeof(stack_abl));
+    AudioBufferList *abl = abl_on_heap
+        ? (AudioBufferList *)malloc(abl_size)
+        : (AudioBufferList *)stack_abl;
     if (!abl) {
         return;
     }
@@ -4210,7 +4433,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             }
         }
     }
-    free(abl);
+    if (abl_on_heap) free(abl);
     if (block_buf) CFRelease(block_buf);
 }
 
@@ -4339,7 +4562,7 @@ void lr_audio_capture_stop(LRAudioCaptureSession *sess) {
 // Low-Latency Audio Playback (AudioToolbox AudioQueueNewOutput)
 // ============================================================================
 
-#define LR_AQ_BUFFERS 4
+#define LR_AQ_BUFFERS 3
 
 struct LRAudioPlayer {
     AudioQueueRef queue;
@@ -4439,7 +4662,7 @@ LRAudioPlayer *lr_audio_player_create(char *err_buf, int32_t err_buf_len) {
 void lr_audio_player_push(LRAudioPlayer *player, const int16_t *pcm, size_t frames) {
     if (!player || !pcm || frames == 0) return;
     pthread_mutex_lock(&player->lock);
-    const size_t max_latency_frames = 1440; // 30 ms cap
+    const size_t max_latency_frames = 960; // 20 ms cap
     if (player->avail + frames > max_latency_frames) {
         size_t drop = (player->avail + frames) - max_latency_frames;
         if (drop > player->avail) drop = player->avail;

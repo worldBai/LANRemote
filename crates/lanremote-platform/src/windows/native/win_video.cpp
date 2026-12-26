@@ -679,8 +679,16 @@ static void mf_encoder_push_in_flight(WinMfEncoder *enc, uint64_t now_us) {
     }
 }
 
-static uint32_t mf_encoder_peak_bps(uint32_t bitrate_kbps) {
-    uint64_t peak_kbps = ((uint64_t)bitrate_kbps * 3ULL) / 2ULL;
+static uint32_t mf_encoder_peak_bps(uint32_t bitrate_kbps, int32_t preset) {
+    // Scale VBR peak headroom across all GPU vendors: 1.25x / 1.50x / 1.75x / 2.00x.
+    uint64_t num = 5ULL;
+    switch (preset) {
+        case 1: num = 6ULL; break;
+        case 2: num = 7ULL; break;
+        case 3: num = 8ULL; break;
+        default: num = 5ULL; break;
+    }
+    uint64_t peak_kbps = ((uint64_t)bitrate_kbps * num) / 4ULL;
     if (peak_kbps > 150000ULL) peak_kbps = 150000ULL;
     if (peak_kbps < (uint64_t)bitrate_kbps) peak_kbps = (uint64_t)bitrate_kbps;
     return (uint32_t)(peak_kbps * 1000ULL);
@@ -696,7 +704,7 @@ static void mf_encoder_apply_rate_control(
     uint32_t safe_fps = clamp_fps(fps);
     int32_t preset = lr_win_nvenc_get_preset();
     uint32_t avg_bps = bitrate_kbps * 1000U;
-    uint32_t max_bps = mf_encoder_peak_bps(bitrate_kbps);
+    uint32_t max_bps = mf_encoder_peak_bps(bitrate_kbps, preset);
 
     set_codec_api_bool(codec_api, CODECAPI_AVLowLatencyMode, true);
     set_codec_api_u32(codec_api, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
@@ -713,10 +721,10 @@ static void mf_encoder_apply_rate_control(
         set_codec_api_u32(codec_api, CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
         set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMeanBitRate, avg_bps);
     }
-    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 2U);
+    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 10U);
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonQualityVsSpeed, preset_to_quality_vs_speed(preset));
     if (!is_hevc) {
-        set_codec_api_bool(codec_api, CODECAPI_AVEncH264CABACEnable, preset != 0);
+        set_codec_api_bool(codec_api, CODECAPI_AVEncH264CABACEnable, true);
     }
 }
 
@@ -729,12 +737,12 @@ static void mf_encoder_update_bitrate_runtime(
     uint32_t safe_fps = clamp_fps(fps);
     int32_t preset = lr_win_nvenc_get_preset();
     uint32_t avg_bps = bitrate_kbps * 1000U;
-    uint32_t max_bps = mf_encoder_peak_bps(bitrate_kbps);
+    uint32_t max_bps = mf_encoder_peak_bps(bitrate_kbps, preset);
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMaxBitRate, max_bps);
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMeanBitRate, avg_bps);
     // Re-apply MaxBitRate after MeanBitRate so decreasing bitrate keeps Mean <= Max on strict MFTs.
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMaxBitRate, max_bps);
-    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 2U);
+    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 10U);
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonQualityVsSpeed, preset_to_quality_vs_speed(preset));
 }
 
@@ -877,11 +885,24 @@ static bool mf_encoder_open_one(
         MFSetAttributeRatio(out_type, MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(out_type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+
+        HRESULT set_out_hr = E_FAIL;
         if (!is_hevc) {
-            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+            set_out_hr = mft->SetOutputType(0, out_type, 0);
+            if (FAILED(set_out_hr)) {
+                out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+                set_out_hr = mft->SetOutputType(0, out_type, 0);
+            }
+        } else {
+            set_out_hr = mft->SetOutputType(0, out_type, 0);
         }
 
-        if (SUCCEEDED(mft->SetOutputType(0, out_type, 0))) {
+        if (SUCCEEDED(set_out_hr)) {
             IMFMediaType *in_type = nullptr;
             if (SUCCEEDED(MFCreateMediaType(&in_type)) && in_type) {
                 in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -890,6 +911,10 @@ static bool mf_encoder_open_one(
                 MFSetAttributeRatio(in_type, MF_MT_FRAME_RATE, fps, 1);
                 MFSetAttributeRatio(in_type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
                 in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+                in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
 
                 if (SUCCEEDED(mft->SetInputType(0, in_type, 0))) {
                     ok = true;
@@ -1331,6 +1356,8 @@ static bool gpu_vp_ensure(
     vp->vctx->VideoProcessorSetStreamSourceRect(vp->vp, 0, TRUE, &src_rc);
     vp->vctx->VideoProcessorSetStreamDestRect(vp->vp, 0, TRUE, &dst_rc);
     vp->vctx->VideoProcessorSetOutputTargetRect(vp->vp, TRUE, &dst_rc);
+    // Disable driver auto-denoise/contrast/sharpening to keep desktop text crisp and reduce GPU time.
+    vp->vctx->VideoProcessorSetStreamAutoProcessingMode(vp->vp, 0, FALSE);
 
     // Match Full-Range RGB desktop capture to BT.709 Studio-Range NV12 encoder input.
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs = {};

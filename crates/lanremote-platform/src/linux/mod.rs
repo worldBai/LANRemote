@@ -377,6 +377,7 @@ extern "C" fn encoded_packet_trampoline(
 struct DecodeOutputSlot {
     codec: VideoCodec,
     last_frame: Option<DecodedFrame>,
+    pool: Vec<Arc<CpuNv12Frame>>,
 }
 
 extern "C" fn decoded_nv12_trampoline(
@@ -402,41 +403,71 @@ extern "C" fn decoded_nv12_trampoline(
         if ys < w || uvs < uv_row_bytes {
             return;
         }
+        let y_bytes = w * h;
+        let uv_bytes = uv_row_bytes * uv_h;
 
-        let mut y_dst = Vec::with_capacity(w * h);
+        let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
+        let frame_arc = if let Some(idx) = slot
+            .pool
+            .iter()
+            .position(|a| Arc::strong_count(a) == 1)
+        {
+            let mut reused = slot.pool.swap_remove(idx);
+            if let Some(buf) = Arc::get_mut(&mut reused) {
+                buf.y_plane.clear();
+                buf.y_plane.reserve(y_bytes.saturating_sub(buf.y_plane.capacity()));
+                buf.uv_plane.clear();
+                buf.uv_plane.reserve(uv_bytes.saturating_sub(buf.uv_plane.capacity()));
+                buf.y_stride = width;
+                buf.uv_stride = uv_row_bytes as u32;
+                reused
+            } else {
+                Arc::new(CpuNv12Frame {
+                    y_plane: Vec::with_capacity(y_bytes),
+                    uv_plane: Vec::with_capacity(uv_bytes),
+                    y_stride: width,
+                    uv_stride: uv_row_bytes as u32,
+                })
+            }
+        } else {
+            Arc::new(CpuNv12Frame {
+                y_plane: Vec::with_capacity(y_bytes),
+                uv_plane: Vec::with_capacity(uv_bytes),
+                y_stride: width,
+                uv_stride: uv_row_bytes as u32,
+            })
+        };
+
+        let mut frame_arc = frame_arc;
+        let dst = Arc::get_mut(&mut frame_arc).expect("unique NV12 pool frame");
         if ys == w {
-            let src = unsafe { slice::from_raw_parts(y_plane, w * h) };
-            y_dst.extend_from_slice(src);
+            let src = unsafe { slice::from_raw_parts(y_plane, y_bytes) };
+            dst.y_plane.extend_from_slice(src);
         } else {
             for row in 0..h {
                 let src = unsafe { slice::from_raw_parts(y_plane.add(row * ys), w) };
-                y_dst.extend_from_slice(src);
+                dst.y_plane.extend_from_slice(src);
             }
         }
-
-        let mut uv_dst = Vec::with_capacity(uv_row_bytes * uv_h);
         if uvs == uv_row_bytes {
-            let src = unsafe { slice::from_raw_parts(uv_plane, uv_row_bytes * uv_h) };
-            uv_dst.extend_from_slice(src);
+            let src = unsafe { slice::from_raw_parts(uv_plane, uv_bytes) };
+            dst.uv_plane.extend_from_slice(src);
         } else {
             for row in 0..uv_h {
                 let src = unsafe { slice::from_raw_parts(uv_plane.add(row * uvs), uv_row_bytes) };
-                uv_dst.extend_from_slice(src);
+                dst.uv_plane.extend_from_slice(src);
             }
         }
 
-        let slot = unsafe { &mut *(ctx as *mut DecodeOutputSlot) };
+        if slot.pool.len() < 3 {
+            slot.pool.push(Arc::clone(&frame_arc));
+        }
         slot.last_frame = Some(DecodedFrame {
             width,
             height,
             pts_us,
             codec: slot.codec,
-            data: FramePixelData::CpuNv12(Arc::new(CpuNv12Frame {
-                y_plane: y_dst,
-                uv_plane: uv_dst,
-                y_stride: width,
-                uv_stride: uv_row_bytes as u32,
-            })),
+            data: FramePixelData::CpuNv12(frame_arc),
         });
     }));
 }
@@ -598,6 +629,7 @@ impl LinuxH264Decoder {
         let slot_ptr = Box::into_raw(Box::new(DecodeOutputSlot {
             codec: normalized,
             last_frame: None,
+            pool: Vec::with_capacity(3),
         }));
         let handle = unsafe {
             lr_linux_h264_decoder_create_nv12(

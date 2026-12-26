@@ -117,6 +117,7 @@ struct LRCaptureSession {
 
 extern "C" {
     fn lr_macos_list_gpus(out: *mut LRGpuInfo, max_count: i32, gpu_pref: i32) -> i32;
+    fn lr_macos_encoder_set_preset(preset: i32);
     fn lr_check_screen_recording_permission() -> bool;
     fn lr_request_screen_recording_permission() -> bool;
     fn lr_check_accessibility_permission() -> bool;
@@ -1206,6 +1207,10 @@ impl PlatformBackend for MacosPlatformBackend {
 
     fn set_privacy_mode(&self, mode: PrivacyDisplayMode) {
         unsafe { lr_privacy_set_mode(mode.as_i32()) };
+    }
+
+    fn set_nvenc_config(&self, cfg: NvencConfig) {
+        unsafe { lr_macos_encoder_set_preset(cfg.preset.as_i32()) };
     }
 
     fn start_disconnect_hotkey(

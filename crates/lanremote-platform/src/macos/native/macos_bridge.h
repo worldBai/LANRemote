@@ -63,6 +63,7 @@ typedef void (*LRAudioPacketCb)(
 
 // GPU enumeration (gpu_pref: 0=PreferIntegrated, 1=PreferDiscrete, 2=Auto, 3=SoftwareOnly)
 int32_t lr_macos_list_gpus(LRGpuInfo *out, int32_t max_count, int32_t gpu_pref);
+void lr_macos_encoder_set_preset(int32_t preset);
 
 typedef void (*LREncodedPacketCb)(
     void *ctx,
