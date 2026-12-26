@@ -24,7 +24,7 @@ class LowLatencyAudioPlayer {
             sampleRate,
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(1920 * 2)
+        ).coerceAtLeast(960 * 2)
         val built = try {
             val t = AudioTrack.Builder()
                 .setAudioAttributes(

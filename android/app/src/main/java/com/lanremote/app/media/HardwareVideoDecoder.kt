@@ -2,9 +2,12 @@ package com.lanremote.app.media
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -16,9 +19,15 @@ class HardwareVideoDecoder {
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
     private var currentIsHevc: Boolean = false
+    @Volatile
     private var currentWidth: Int = 0
+    @Volatile
     private var currentHeight: Int = 0
     private var configured: Boolean = false
+    private val codecGen = AtomicInteger(0)
+    @Volatile
+    private var drainRunning = false
+    private var drainThread: Thread? = null
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
     private var cachedVps: ByteArray? = null
@@ -30,8 +39,7 @@ class HardwareVideoDecoder {
     private var pendingHeight: Int = 0
     private var pendingPtsUs: Long = 0L
     private var pendingIsHevc: Boolean = false
-    private var loggedFirstRender: Boolean = false
-    private val bufferInfo = MediaCodec.BufferInfo()
+    private val loggedFirstRender = AtomicBoolean(false)
 
     fun attachSurface(newSurface: Surface?) {
         lock.withLock {
@@ -83,7 +91,7 @@ class HardwareVideoDecoder {
             pendingHeight = 0
             pendingPtsUs = 0L
             pendingIsHevc = false
-            loggedFirstRender = false
+            loggedFirstRender.set(false)
         }
     }
 
@@ -147,29 +155,58 @@ class HardwareVideoDecoder {
                     mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
                 }
             }
-            drainOutputLocked(mc)
         } catch (e: Exception) {
             Log.w(TAG, "MediaCodec decode error, resetting: ${e.message}")
             releaseCodecLocked()
         }
     }
 
-    private fun drainOutputLocked(mc: MediaCodec) {
-        while (true) {
-            val outIdx = mc.dequeueOutputBuffer(bufferInfo, 0L)
-            if (outIdx >= 0) {
-                // Render directly onto the Surface with zero CPU pixel copy.
-                mc.releaseOutputBuffer(outIdx, true)
-                if (!loggedFirstRender) {
-                    loggedFirstRender = true
-                    Log.i(TAG, "First video frame rendered on Surface (${currentWidth}x${currentHeight})")
+    private fun startDrainThreadLocked(mc: MediaCodec, gen: Int) {
+        drainRunning = true
+        val t = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            val info = MediaCodec.BufferInfo()
+            val peekInfo = MediaCodec.BufferInfo()
+            while (drainRunning && codecGen.get() == gen) {
+                val outIdx = try {
+                    mc.dequeueOutputBuffer(info, 10_000L)
+                } catch (_: IllegalStateException) {
+                    break
+                } catch (_: Exception) {
+                    break
                 }
-            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                Log.i(TAG, "Decoder output format changed: ${mc.outputFormat}")
-            } else {
-                break
+                if (outIdx >= 0) {
+                    // Drain any extra queued outputs non-blockingly and render only the newest frame.
+                    var latestIdx = outIdx
+                    while (drainRunning && codecGen.get() == gen) {
+                        val nextIdx = try {
+                            mc.dequeueOutputBuffer(peekInfo, 0L)
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (nextIdx >= 0) {
+                            runCatching { mc.releaseOutputBuffer(latestIdx, false) }
+                            latestIdx = nextIdx
+                        } else if (nextIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            runCatching { Log.i(TAG, "Decoder output format changed: ${mc.outputFormat}") }
+                        } else {
+                            break
+                        }
+                    }
+                    runCatching { mc.releaseOutputBuffer(latestIdx, true) }
+                    if (loggedFirstRender.compareAndSet(false, true)) {
+                        Log.i(TAG, "First video frame rendered on Surface (${currentWidth}x${currentHeight})")
+                    }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    runCatching { Log.i(TAG, "Decoder output format changed: ${mc.outputFormat}") }
+                }
             }
+        }, "lanremote-dec-out").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+            start()
         }
+        drainThread = t
     }
 
     private fun buildMediaFormat(
@@ -182,6 +219,7 @@ class HardwareVideoDecoder {
         if (lowLatencyHints) {
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, 240)
         }
         setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * height).coerceAtLeast(1_048_576))
         if (isHevc) {
@@ -219,7 +257,9 @@ class HardwareVideoDecoder {
                 currentHeight = height
                 currentIsHevc = isHevc
                 configured = true
-                loggedFirstRender = false
+                loggedFirstRender.set(false)
+                val gen = codecGen.incrementAndGet()
+                startDrainThreadLocked(mc, gen)
                 val mode = if (lowLatencyHints) "low-latency=1" else "standard fallback"
                 Log.i(TAG, "Started ${mc.name} ($mime ${width}x${height}, $mode)")
                 return true
@@ -241,6 +281,15 @@ class HardwareVideoDecoder {
 
     private fun releaseCodecLocked() {
         configured = false
+        drainRunning = false
+        codecGen.incrementAndGet()
+        val dt = drainThread
+        drainThread = null
+        // Drain thread never acquires `lock`, so joining here cannot deadlock.
+        if (dt != null && dt !== Thread.currentThread()) {
+            dt.interrupt()
+            runCatching { dt.join(300L) }
+        }
         val mc = codec ?: return
         codec = null
         try {

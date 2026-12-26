@@ -1,5 +1,6 @@
 package com.lanremote.app.ui
 
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
@@ -206,10 +207,24 @@ fun SessionScreen(
                     SurfaceView(ctx).apply {
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
+                                runCatching {
+                                    holder.surface.setFrameRate(
+                                        sess.telemetry.fps.takeIf { it >= 30f } ?: 120f,
+                                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                        Surface.CHANGE_FRAME_RATE_ALWAYS,
+                                    )
+                                }
                                 NativeBridge.videoDecoder.attachSurface(holder.surface)
                             }
 
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                runCatching {
+                                    holder.surface.setFrameRate(
+                                        sess.telemetry.fps.takeIf { it >= 30f } ?: 120f,
+                                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                        Surface.CHANGE_FRAME_RATE_ALWAYS,
+                                    )
+                                }
                                 NativeBridge.videoDecoder.attachSurface(holder.surface)
                             }
 

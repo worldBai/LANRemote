@@ -25,6 +25,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Surface
@@ -200,11 +201,27 @@ class ScreenCaptureService : Service() {
     @Synchronized
     fun startOrReconfigure(width: Int, height: Int, fps: Int, bitrateKbps: Int, isHevc: Boolean) {
         val proj = mediaProjection ?: return
-        stopEncoderOnly()
-
         val (w, h) = clampAspectPreserving(width, height)
         val f = fps.coerceIn(15, 120)
         val br = bitrateKbps.coerceIn(500, 60_000)
+
+        // Update bitrate in place to avoid tearing down MediaCodec or flashing an IDR glitch.
+        val activeEnc = encoder
+        if (encoding.get() && activeEnc != null &&
+            w == currentWidth && h == currentHeight && f == currentFps && isHevc == currentIsHevc
+        ) {
+            if (br != currentBitrateKbps) {
+                currentBitrateKbps = br
+                runCatching {
+                    activeEnc.setParameters(Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, br * 1000)
+                    })
+                }
+            }
+            return
+        }
+
+        stopEncoderOnly()
         currentWidth = w
         currentHeight = h
         currentFps = f
@@ -212,46 +229,74 @@ class ScreenCaptureService : Service() {
         currentIsHevc = isHevc
 
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val format = MediaFormat.createVideoFormat(mime, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, br * 1000)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-            setInteger(MediaFormat.KEY_FRAME_RATE, f)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-        }
-
         var mc: MediaCodec? = null
         var surf: Surface? = null
-        try {
-            mc = MediaCodec.createEncoderByType(mime).also {
-                it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        var opened = false
+        for (withProfile in listOf(true, false)) {
+            val format = MediaFormat.createVideoFormat(mime, w, h).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_BIT_RATE, br * 1000)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                setInteger(MediaFormat.KEY_FRAME_RATE, f)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, f)
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                if (withProfile) {
+                    setInteger(
+                        MediaFormat.KEY_PROFILE,
+                        if (isHevc) {
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                        } else {
+                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                        },
+                    )
+                }
             }
-            surf = mc.createInputSurface()
-            mc.start()
-            val vd = virtualDisplay
-            if (vd == null) {
-                virtualDisplay = proj.createVirtualDisplay(
-                    "LANRemote-Host",
-                    w,
-                    h,
-                    currentDensityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    surf,
-                    null,
-                    mainHandler,
-                )
-            } else {
-                vd.resize(w, h, currentDensityDpi)
-                vd.surface = surf
+            try {
+                mc = MediaCodec.createEncoderByType(mime).also {
+                    it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+                surf = mc.createInputSurface()
+                mc.start()
+                val vd = virtualDisplay
+                if (vd == null) {
+                    virtualDisplay = proj.createVirtualDisplay(
+                        "LANRemote-Host",
+                        w,
+                        h,
+                        currentDensityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        surf,
+                        null,
+                        mainHandler,
+                    )
+                } else {
+                    vd.resize(w, h, currentDensityDpi)
+                    vd.surface = surf
+                }
+                opened = true
+                break
+            } catch (e: Exception) {
+                if (withProfile) {
+                    Log.w(TAG, "Encoder open with explicit profile failed ($mime ${w}x${h}): ${e.message}; retrying default profile")
+                } else {
+                    Log.e(TAG, "Encoder open failed ($mime ${w}x${h}): ${e.message}")
+                }
+                runCatching { mc?.stop() }
+                runCatching { mc?.release() }
+                runCatching { surf?.release() }
+                mc = null
+                surf = null
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Encoder open failed ($mime ${w}x${h}): ${e.message}")
-            runCatching { mc?.stop() }
-            runCatching { mc?.release() }
-            runCatching { surf?.release() }
+        }
+        if (!opened || mc == null || surf == null) {
             if (isHevc) {
                 startOrReconfigure(w, h, f, br, false)
             }
@@ -382,7 +427,7 @@ class ScreenCaptureService : Service() {
             sampleRate,
             AudioFormat.CHANNEL_IN_STEREO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(1920 * 2)
+        ).coerceAtLeast(960 * 2)
 
         val rec = try {
             AudioRecord.Builder()
@@ -405,6 +450,7 @@ class ScreenCaptureService : Service() {
         capturingAudio.set(true)
         rec.startRecording()
         audioThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             // 5ms chunks @ 48kHz stereo = 240 frames * 2 channels = 480 samples
             val chunk = ShortArray(480)
             while (capturingAudio.get()) {
