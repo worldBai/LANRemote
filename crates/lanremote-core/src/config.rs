@@ -513,7 +513,7 @@ impl Default for AppConfig {
             clipboard_auto_sync_mb: 50,
             receive_dir,
             default_fps: 60,
-            default_bitrate_kbps: 12_000,
+            default_bitrate_kbps: 20_000,
             dark_mode: Some(true),
             language: AppLanguage::ZhHans,
             gpu_preference: GpuPreference::PreferIntegrated,

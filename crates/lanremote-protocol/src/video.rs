@@ -129,7 +129,7 @@ where
     }
     let header = VideoFrameHeader::decode(&raw)?;
     let len = header.payload_len as usize;
-    let mut payload = Vec::with_capacity(len.min(256 * 1024));
+    let mut payload = Vec::with_capacity(len.min(2 * 1024 * 1024));
     match reader.take(len as u64).read_to_end(&mut payload).await {
         Ok(n) if n == len => {}
         Ok(_) => return Err(ProtocolError::UnexpectedEof),

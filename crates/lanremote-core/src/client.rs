@@ -146,6 +146,7 @@ pub struct LanRemoteClient {
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     frame_seq: Arc<AtomicU64>,
     telemetry: Arc<RwLock<ClientTelemetry>>,
+    audio_pkts_acc: Arc<AtomicU64>,
     connected: Arc<AtomicBool>,
     cleaned_up: AtomicBool,
     receive_dir: PathBuf,
@@ -340,6 +341,7 @@ impl LanRemoteClient {
         let connected = Arc::new(AtomicBool::new(true));
         let audio_enabled = Arc::new(AtomicBool::new(enable_audio));
         let audio_bytes_acc = Arc::new(AtomicU64::new(0));
+        let audio_pkts_acc = Arc::new(AtomicU64::new(0));
 
         let audio_player: Option<Arc<dyn AudioPlayer>> = match platform.create_audio_player() {
             Ok(p) => {
@@ -421,6 +423,7 @@ impl LanRemoteClient {
         let dgram_audio_player = audio_player.clone();
         let dgram_audio_flag = Arc::clone(&audio_enabled);
         let dgram_audio_bytes = Arc::clone(&audio_bytes_acc);
+        let dgram_audio_pkts = Arc::clone(&audio_pkts_acc);
         push_client_task(
             &tasks,
             tokio::spawn(async move {
@@ -452,10 +455,7 @@ impl LanRemoteClient {
                             }
                             last_audio_seq = Some(seq);
                             dgram_audio_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                            {
-                                let mut t = pong_tel.write();
-                                t.audio_packets_received += 1;
-                            }
+                            dgram_audio_pkts.fetch_add(1, Ordering::Relaxed);
                             if dgram_audio_flag.load(Ordering::Relaxed) {
                                 if let Some(player) = &dgram_audio_player {
                                     player.push_pcm(&pcm);
@@ -542,6 +542,7 @@ impl LanRemoteClient {
         let vid_conn_flag = Arc::clone(&connected);
         let vid_tasks = Arc::clone(&tasks);
         let vid_kf_tx = ctrl_out_tx.clone();
+        let vid_audio_pkts = Arc::clone(&audio_pkts_acc);
         push_client_task(
             &tasks,
             tokio::spawn(async move {
@@ -558,6 +559,7 @@ impl LanRemoteClient {
                 let bytes_rep = Arc::clone(&bytes_acc);
                 let frames_rep = Arc::clone(&frames_acc);
                 let audio_bytes_rep = Arc::clone(&audio_bytes_acc);
+                let audio_pkts_rep = Arc::clone(&vid_audio_pkts);
                 let gops_rep = Arc::clone(&gops_acc);
                 let drops_rep = Arc::clone(&dec_drops_acc);
                 let kfreq_rep = Arc::clone(&kf_reqs_acc);
@@ -573,11 +575,13 @@ impl LanRemoteClient {
                             let b = bytes_rep.swap(0, Ordering::Relaxed);
                             let f = frames_rep.swap(0, Ordering::Relaxed);
                             let ab = audio_bytes_rep.swap(0, Ordering::Relaxed);
+                            let ap = audio_pkts_rep.load(Ordering::Relaxed);
                             let snap = {
                                 let mut t = tel_rep.write();
                                 t.fps = f as f32;
                                 t.bitrate_kbps = ((b * 8) / 1000) as u32;
                                 t.audio_kbps = ((ab * 8) / 1000) as u32;
+                                t.audio_packets_received = ap;
                                 (
                                     t.frames_received,
                                     t.width,
@@ -613,7 +617,89 @@ impl LanRemoteClient {
                     hdr: lanremote_protocol::VideoFrameHeader,
                     payload: Vec<u8>,
                 }
-                let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(16);
+                const MAX_PENDING_DEC_FRAMES: usize = 10;
+                const KF_DEBOUNCE_MS: u64 = 250;
+                struct DecodeQueueState {
+                    q: std::collections::VecDeque<DecodeJob>,
+                    waiting_for_kf: bool,
+                }
+                struct DecodeQueue {
+                    inner: std::sync::Mutex<DecodeQueueState>,
+                    cv: std::sync::Condvar,
+                    closed: AtomicBool,
+                }
+                impl DecodeQueue {
+                    fn new() -> Self {
+                        Self {
+                            inner: std::sync::Mutex::new(DecodeQueueState {
+                                q: std::collections::VecDeque::with_capacity(MAX_PENDING_DEC_FRAMES),
+                                waiting_for_kf: false,
+                            }),
+                            cv: std::sync::Condvar::new(),
+                            closed: AtomicBool::new(false),
+                        }
+                    }
+                    /// Returns (dropped_count, need_keyframe). Never drops keyframes or feeds orphaned P-frames.
+                    fn push(&self, job: DecodeJob) -> (u64, bool) {
+                        if self.closed.load(Ordering::Acquire) {
+                            return (0, false);
+                        }
+                        let mut st = match self.inner.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        let res = if job.hdr.is_keyframe {
+                            let dropped = st.q.len() as u64;
+                            st.q.clear();
+                            st.waiting_for_kf = false;
+                            st.q.push_back(job);
+                            (dropped, false)
+                        } else if st.waiting_for_kf {
+                            (1, true)
+                        } else if st.q.len() >= MAX_PENDING_DEC_FRAMES {
+                            let dropped = st.q.len() as u64 + 1;
+                            st.q.clear();
+                            st.waiting_for_kf = true;
+                            (dropped, true)
+                        } else {
+                            st.q.push_back(job);
+                            (0, false)
+                        };
+                        self.cv.notify_one();
+                        res
+                    }
+                    fn pop(&self, min_gop: &AtomicU64) -> Option<(DecodeJob, u64)> {
+                        let mut st = match self.inner.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        loop {
+                            let cur_gop = min_gop.load(Ordering::Acquire);
+                            let before = st.q.len();
+                            st.q.retain(|j| j.gop >= cur_gop);
+                            let dropped = before.saturating_sub(st.q.len()) as u64;
+                            if let Some(job) = st.q.pop_front() {
+                                return Some((job, dropped));
+                            }
+                            if self.closed.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            st = match self.cv.wait(st) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                    }
+                    fn close(&self) {
+                        let _g = match self.inner.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        self.closed.store(true, Ordering::Release);
+                        self.cv.notify_all();
+                    }
+                }
+                let dec_queue = Arc::new(DecodeQueue::new());
                 let last_kf_req_ms = Arc::new(AtomicU64::new(0));
             let dec_latest_gop = Arc::clone(&latest_gop);
             let dec_plat = Arc::clone(&vid_plat);
@@ -622,67 +708,16 @@ impl LanRemoteClient {
             let dec_tel = Arc::clone(&vid_tel);
             let dec_frames = Arc::clone(&frames_acc);
             let dec_drops = Arc::clone(&dec_drops_acc);
-            let dec_kfreq = Arc::clone(&kf_reqs_acc);
-            let dec_last_kf_ms = Arc::clone(&last_kf_req_ms);
             let dec_wake = on_frame_wake.clone();
-            let dec_kf_tx = vid_kf_tx.clone();
+            let dec_q_worker = Arc::clone(&dec_queue);
             let _ = std::thread::Builder::new()
                 .name("lanremote-video-dec".into())
                 .spawn(move || {
-                    const MAX_PENDING_DEC_FRAMES: usize = 16;
-                    const KF_DEBOUNCE_MS: u64 = 750;
                     let mut decoder_slot: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
-                    let mut pending = std::collections::VecDeque::<DecodeJob>::new();
-                    let mut waiting_for_kf = false;
-                    loop {
-                        if pending.is_empty() {
-                            match dec_rx.recv() {
-                                Ok(job) => pending.push_back(job),
-                                Err(_) => break,
-                            }
+                    while let Some((job, dropped)) = dec_q_worker.pop(&dec_latest_gop) {
+                        if dropped > 0 {
+                            dec_drops.fetch_add(dropped, Ordering::Relaxed);
                         }
-                        while pending.len() < MAX_PENDING_DEC_FRAMES {
-                            match dec_rx.try_recv() {
-                                Ok(newer) => pending.push_back(newer),
-                                Err(_) => break,
-                            }
-                        }
-                        let cur_gop = dec_latest_gop.load(Ordering::Acquire);
-                        pending.retain(|j| j.gop >= cur_gop);
-                        if let Some(kf_idx) = pending.iter().rposition(|j| j.hdr.is_keyframe) {
-                            if kf_idx > 0 {
-                                dec_drops.fetch_add(kf_idx as u64, Ordering::Relaxed);
-                                pending.drain(0..kf_idx);
-                            }
-                            waiting_for_kf = false;
-                        } else if pending.len() >= MAX_PENDING_DEC_FRAMES {
-                            dec_drops.fetch_add(pending.len() as u64, Ordering::Relaxed);
-                            pending.clear();
-                            waiting_for_kf = true;
-                            let now_ms = session_start.elapsed().as_millis() as u64;
-                            let prev = dec_last_kf_ms.load(Ordering::Relaxed);
-                            if (prev == 0 || now_ms.saturating_sub(prev) >= KF_DEBOUNCE_MS)
-                                && dec_last_kf_ms
-                                    .compare_exchange(
-                                        prev,
-                                        now_ms.max(1),
-                                        Ordering::Relaxed,
-                                        Ordering::Relaxed,
-                                    )
-                                    .is_ok()
-                            {
-                                dec_kfreq.fetch_add(1, Ordering::Relaxed);
-                                let _ = dec_kf_tx.send(ControlMessage::RequestKeyFrame);
-                            }
-                            continue;
-                        }
-                        let Some(job) = pending.pop_front() else {
-                            continue;
-                        };
-                        if waiting_for_kf && !job.hdr.is_keyframe {
-                            continue;
-                        }
-                        waiting_for_kf = false;
                         let t0 = Instant::now();
                         let need_new = decoder_slot
                             .as_ref()
@@ -717,18 +752,22 @@ impl LanRemoteClient {
                                 dec_frames.fetch_add(1, Ordering::Relaxed);
                                 let w = frame.width;
                                 let h = frame.height;
-                                let cname = if frame.is_zero_copy() {
+                                let cname: &str = if frame.is_zero_copy() {
                                     match frame.codec {
-                                        VideoCodec::H265AnnexB => "HW H.265 (零拷贝)".to_string(),
-                                        _ => "HW H.264 (零拷贝)".to_string(),
+                                        VideoCodec::H265AnnexB => "HW H.265 (零拷贝)",
+                                        _ => "HW H.264 (零拷贝)",
                                     }
                                 } else if !dname.is_empty() {
-                                    dname.to_string()
+                                    dname
                                 } else {
-                                    frame.codec.display_name().to_string()
+                                    frame.codec.display_name()
                                 };
                                 *dec_slot.lock() = Some(frame);
                                 dec_seq.fetch_add(1, Ordering::Release);
+                                // Wake UI immediately before acquiring telemetry write lock.
+                                if let Some(cb) = &dec_wake {
+                                    cb();
+                                }
                                 {
                                     let mut t = dec_tel.write();
                                     t.decode_ms = decode_ms;
@@ -742,11 +781,10 @@ impl LanRemoteClient {
                                     }
                                     t.width = w;
                                     t.height = h;
-                                    t.codec_name = cname;
+                                    if t.codec_name != cname {
+                                        t.codec_name = cname.to_string();
+                                    }
                                     t.frames_received += 1;
-                                }
-                                if let Some(cb) = &dec_wake {
-                                    cb();
                                 }
                             }
                             Ok((None, _)) => {
@@ -782,7 +820,7 @@ impl LanRemoteClient {
                 let d_acc = Arc::clone(&dec_drops_acc);
                 let k_acc = Arc::clone(&kf_reqs_acc);
                 let gop_last_kf_ms = Arc::clone(&last_kf_req_ms);
-                let tx_job = dec_tx.clone();
+                let q_job = Arc::clone(&dec_queue);
                 let kf_tx = vid_kf_tx.clone();
                 let gop_child = tokio::spawn(async move {
                     let Ok(Ok(kind_b)) =
@@ -793,18 +831,25 @@ impl LanRemoteClient {
                     if StreamKind::from_byte(kind_b).ok() != Some(StreamKind::VideoGop) {
                         return;
                     }
-                    let my_gop = latest_gop_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    let my_gop = uni.id().index() + 1;
+                    let prev_gop = latest_gop_ref.fetch_max(my_gop, Ordering::AcqRel);
+                    if my_gop <= prev_gop {
+                        let _ = uni.stop(0u32.into());
+                        return;
+                    }
                     g_acc.fetch_add(1, Ordering::Relaxed);
                     let _ = gop_tx_ref.send(my_gop);
                     let mut uni_frames = 0u64;
                     loop {
                         if *rx_watch.borrow() > my_gop {
+                            let _ = uni.stop(0u32.into());
                             break;
                         }
                         // Only wake the cancel branch when a *newer* GOP arrives;
                         // read_video_frame is not cancel-safe so we must always break when cancelled.
                         let read_res = tokio::select! {
                             _ = rx_watch.wait_for(|&g| g > my_gop) => {
+                                let _ = uni.stop(0u32.into());
                                 break;
                             }
                             r = read_video_frame(&mut uni) => r,
@@ -826,41 +871,41 @@ impl LanRemoteClient {
                             );
                         }
                         b_acc.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                        match tx_job.try_send(DecodeJob {
+                        let (dropped, need_kf) = q_job.push(DecodeJob {
                             gop: my_gop,
                             uni_frame: uni_frames,
                             hdr,
                             payload,
-                        }) {
-                            Ok(()) => {}
-                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                                d_acc.fetch_add(1, Ordering::Relaxed);
-                                let now_ms = session_start.elapsed().as_millis() as u64;
-                                // Allow decoder MFT cold-start without triggering a startup IDR storm.
-                                if now_ms >= 500 {
-                                    let prev = gop_last_kf_ms.load(Ordering::Relaxed);
-                                    if (prev == 0 || now_ms.saturating_sub(prev) >= 750)
-                                        && gop_last_kf_ms
-                                            .compare_exchange(
-                                                prev,
-                                                now_ms.max(1),
-                                                Ordering::Relaxed,
-                                                Ordering::Relaxed,
-                                            )
-                                            .is_ok()
-                                    {
-                                        k_acc.fetch_add(1, Ordering::Relaxed);
-                                        let _ = kf_tx.send(ControlMessage::RequestKeyFrame);
-                                    }
+                        });
+                        if dropped > 0 {
+                            d_acc.fetch_add(dropped, Ordering::Relaxed);
+                        }
+                        if need_kf {
+                            let now_ms = session_start.elapsed().as_millis() as u64;
+                            // Allow decoder MFT cold-start without triggering a startup IDR storm.
+                            if now_ms >= 500 {
+                                let prev = gop_last_kf_ms.load(Ordering::Relaxed);
+                                if (prev == 0 || now_ms.saturating_sub(prev) >= KF_DEBOUNCE_MS)
+                                    && gop_last_kf_ms
+                                        .compare_exchange(
+                                            prev,
+                                            now_ms.max(1),
+                                            Ordering::Relaxed,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
+                                    k_acc.fetch_add(1, Ordering::Relaxed);
+                                    let _ = kf_tx.send(ControlMessage::RequestKeyFrame);
                                 }
                             }
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
                 });
                 let _ = &mut gop_id;
                 push_client_task(&vid_tasks, gop_child);
             }
+            dec_queue.close();
         }));
 
         // Incoming file transfer streams (only explicitly requested clipboard file pulls allowed)
@@ -1124,6 +1169,7 @@ impl LanRemoteClient {
             latest_frame,
             frame_seq,
             telemetry,
+            audio_pkts_acc,
             connected,
             cleaned_up: AtomicBool::new(false),
             receive_dir,
@@ -1155,7 +1201,9 @@ impl LanRemoteClient {
     }
 
     pub fn telemetry(&self) -> ClientTelemetry {
-        self.telemetry.read().clone()
+        let mut t = self.telemetry.read().clone();
+        t.audio_packets_received = self.audio_pkts_acc.load(Ordering::Relaxed);
+        t
     }
 
     pub fn receive_dir(&self) -> &PathBuf {
@@ -1165,30 +1213,29 @@ impl LanRemoteClient {
     pub fn send_input(&self, event: InputEvent) {
         match event {
             InputEvent::MouseMove { norm_x, norm_y } => {
-                let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                let mut dgram = [0u8; 13];
-                dgram[0] = MOUSE_MOVE_SEQ_DGRAM_TAG;
-                dgram[1..5].copy_from_slice(&seq.to_be_bytes());
-                dgram[5..9].copy_from_slice(&norm_x.to_be_bytes());
-                dgram[9..13].copy_from_slice(&norm_y.to_be_bytes());
-                if self
-                    .conn
-                    .send_datagram(bytes::Bytes::copy_from_slice(&dgram))
-                    .is_ok()
-                {
+                if self.conn.max_datagram_size().is_some() {
+                    let seq = self.mouse_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                    let mut dgram = [0u8; 13];
+                    dgram[0] = MOUSE_MOVE_SEQ_DGRAM_TAG;
+                    dgram[1..5].copy_from_slice(&seq.to_be_bytes());
+                    dgram[5..9].copy_from_slice(&norm_x.to_be_bytes());
+                    dgram[9..13].copy_from_slice(&norm_y.to_be_bytes());
+                    // Never fall back to reliable control stream when datagrams are supported (avoids HoL stall).
+                    let _ = self
+                        .conn
+                        .send_datagram(bytes::Bytes::copy_from_slice(&dgram));
                     return;
                 }
             }
             InputEvent::MouseMoveRelative { dx, dy } => {
-                let mut dgram = [0u8; 9];
-                dgram[0] = MOUSE_REL_DGRAM_TAG;
-                dgram[1..5].copy_from_slice(&dx.to_be_bytes());
-                dgram[5..9].copy_from_slice(&dy.to_be_bytes());
-                if self
-                    .conn
-                    .send_datagram(bytes::Bytes::copy_from_slice(&dgram))
-                    .is_ok()
-                {
+                if self.conn.max_datagram_size().is_some() {
+                    let mut dgram = [0u8; 9];
+                    dgram[0] = MOUSE_REL_DGRAM_TAG;
+                    dgram[1..5].copy_from_slice(&dx.to_be_bytes());
+                    dgram[5..9].copy_from_slice(&dy.to_be_bytes());
+                    let _ = self
+                        .conn
+                        .send_datagram(bytes::Bytes::copy_from_slice(&dgram));
                     return;
                 }
             }
@@ -1199,6 +1246,9 @@ impl LanRemoteClient {
                 let _ = self.ctrl_out_tx.send(ControlMessage::Input(other));
                 return;
             }
+        }
+        if self.input_out_tx.send(event.clone()).is_ok() {
+            return;
         }
         let _ = self.ctrl_out_tx.send(ControlMessage::Input(event));
     }

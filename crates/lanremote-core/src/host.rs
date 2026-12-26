@@ -13,7 +13,7 @@ use lanremote_platform::{
 };
 use lanremote_protocol::{
     pack_audio_datagram, read_frame, read_frame_with_limit, sanitize_resolution, write_frame,
-    write_video_frame, AuthFailureReason, ClipboardMessage, ControlMessage, GamepadState, HostInfo,
+    AuthFailureReason, ClipboardMessage, ControlMessage, GamepadState, HostInfo,
     InputEvent, KeyEvent, Modifiers, MouseButton, ResolutionMode, StreamKind, VideoFrameHeader,
     DGRAM_TAG_MOUSE_MOVE, DGRAM_TAG_PING, DGRAM_TAG_PONG, GAMEPAD_DGRAM_LEN, GAMEPAD_DGRAM_TAG,
     MOUSE_MOVE_SEQ_DGRAM_TAG, MOUSE_REL_DGRAM_TAG, PROTOCOL_VERSION,
@@ -26,7 +26,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch, OwnedMutexGuard, Semaphore};
 
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
@@ -410,14 +410,33 @@ fn inject_tracked(
     let _ = platform.input().inject(display_id, ev);
 }
 
+enum FastInputKind {
+    MouseMove { display_id: u32, norm_x: f32, norm_y: f32 },
+    MouseMoveRelative { display_id: u32, dx: f32, dy: f32 },
+    Gamepad(GamepadState),
+}
+
+#[derive(Default)]
+struct FastInputPending {
+    abs_move: Option<(u32, f32, f32)>,
+    rel_move: Option<(u32, f32, f32)>,
+    gamepad: Option<GamepadState>,
+}
+
+impl FastInputPending {
+    fn is_empty(&self) -> bool {
+        self.abs_move.is_none() && self.rel_move.is_none() && self.gamepad.is_none()
+    }
+}
+
 struct MouseMoveCoalescerState {
-    latest: std::sync::Mutex<Option<(u32, f32, f32)>>,
+    pending: std::sync::Mutex<FastInputPending>,
     cv: std::sync::Condvar,
     stopped: AtomicBool,
 }
 
-/// Coalesces high-rate MouseMove datagrams onto a dedicated OS thread so
-/// synchronous OS injection (e.g. CGEventPost) never stalls QUIC PING/PONG.
+/// Coalesces high-rate MouseMove, MouseMoveRelative (accumulating dx/dy), and Gamepad datagrams
+/// onto a dedicated OS thread so synchronous OS injection never stalls QUIC PING/PONG.
 struct MouseMoveCoalescer {
     state: Arc<MouseMoveCoalescerState>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -426,10 +445,10 @@ struct MouseMoveCoalescer {
 impl MouseMoveCoalescer {
     fn spawn<F>(mut inject: F) -> Self
     where
-        F: FnMut(u32, f32, f32) + Send + 'static,
+        F: FnMut(FastInputKind) + Send + 'static,
     {
         let state = Arc::new(MouseMoveCoalescerState {
-            latest: std::sync::Mutex::new(None),
+            pending: std::sync::Mutex::new(FastInputPending::default()),
             cv: std::sync::Condvar::new(),
             stopped: AtomicBool::new(false),
         });
@@ -438,12 +457,12 @@ impl MouseMoveCoalescer {
             .name("lanremote-mouse-inj".into())
             .spawn(move || {
                 loop {
-                    let next = {
-                        let mut slot = match worker_state.latest.lock() {
+                    let batch = {
+                        let mut slot = match worker_state.pending.lock() {
                             Ok(g) => g,
                             Err(e) => e.into_inner(),
                         };
-                        while slot.is_none() && !worker_state.stopped.load(Ordering::Acquire) {
+                        while slot.is_empty() && !worker_state.stopped.load(Ordering::Acquire) {
                             slot = match worker_state.cv.wait(slot) {
                                 Ok(g) => g,
                                 Err(e) => e.into_inner(),
@@ -452,10 +471,24 @@ impl MouseMoveCoalescer {
                         if worker_state.stopped.load(Ordering::Acquire) {
                             break;
                         }
-                        slot.take()
+                        std::mem::take(&mut *slot)
                     };
-                    if let Some((did, nx, ny)) = next {
-                        inject(did, nx, ny);
+                    if let Some((did, nx, ny)) = batch.abs_move {
+                        inject(FastInputKind::MouseMove {
+                            display_id: did,
+                            norm_x: nx,
+                            norm_y: ny,
+                        });
+                    }
+                    if let Some((did, dx, dy)) = batch.rel_move {
+                        inject(FastInputKind::MouseMoveRelative {
+                            display_id: did,
+                            dx,
+                            dy,
+                        });
+                    }
+                    if let Some(gp) = batch.gamepad {
+                        inject(FastInputKind::Gamepad(gp));
                     }
                 }
             })
@@ -471,7 +504,7 @@ impl MouseMoveCoalescer {
 
     fn stop(&mut self) {
         {
-            let _guard = match self.state.latest.lock() {
+            let _guard = match self.state.pending.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
@@ -500,12 +533,125 @@ impl MouseMoveHandle {
         if !norm_x.is_finite() || !norm_y.is_finite() {
             return;
         }
-        let mut slot = match self.state.latest.lock() {
+        let mut slot = match self.state.pending.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        *slot = Some((display_id, norm_x, norm_y));
+        slot.abs_move = Some((display_id, norm_x, norm_y));
         self.state.cv.notify_one();
+    }
+
+    fn push_relative(&self, display_id: u32, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let mut slot = match self.state.pending.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        match &mut slot.rel_move {
+            Some((did, acc_x, acc_y)) if *did == display_id => {
+                *acc_x += dx;
+                *acc_y += dy;
+            }
+            dst => *dst = Some((display_id, dx, dy)),
+        }
+        self.state.cv.notify_one();
+    }
+
+    fn push_gamepad(&self, state: GamepadState) {
+        let mut slot = match self.state.pending.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        slot.gamepad = Some(state);
+        self.state.cv.notify_one();
+    }
+}
+
+/// Single-tier bounded send queue that never drops keyframes and gates P-frames after overflow
+/// until a fresh keyframe arrives (preventing reference-broken GOPs on the decoder).
+struct VideoSendQueueState {
+    q: std::collections::VecDeque<(Instant, EncodedPacket)>,
+    waiting_for_kf: bool,
+}
+
+struct VideoSendQueue {
+    inner: Mutex<VideoSendQueueState>,
+    notify: tokio::sync::Notify,
+    closed: AtomicBool,
+    drops: AtomicU64,
+}
+
+impl VideoSendQueue {
+    const MAX_FRAMES: usize = 8;
+
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(VideoSendQueueState {
+                q: std::collections::VecDeque::with_capacity(Self::MAX_FRAMES),
+                waiting_for_kf: false,
+            }),
+            notify: tokio::sync::Notify::new(),
+            closed: AtomicBool::new(false),
+            drops: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `true` when P-frames were dropped and the caller should request a keyframe.
+    fn push(&self, pkt: EncodedPacket) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let need_kf = {
+            let mut st = self.inner.lock();
+            if pkt.is_keyframe {
+                if !st.q.is_empty() {
+                    self.drops.fetch_add(st.q.len() as u64, Ordering::Relaxed);
+                    st.q.clear();
+                }
+                st.waiting_for_kf = false;
+                st.q.push_back((Instant::now(), pkt));
+                false
+            } else if st.waiting_for_kf {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                true
+            } else if st.q.len() >= Self::MAX_FRAMES {
+                self.drops.fetch_add(st.q.len() as u64 + 1, Ordering::Relaxed);
+                st.q.clear();
+                st.waiting_for_kf = true;
+                true
+            } else {
+                st.q.push_back((Instant::now(), pkt));
+                false
+            }
+        };
+        self.notify.notify_one();
+        need_kf
+    }
+
+    async fn pop(&self) -> Option<(Instant, EncodedPacket)> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.inner.lock().q.pop_front() {
+                return Some(item);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    fn take_drops(&self) -> u64 {
+        self.drops.swap(0, Ordering::Relaxed)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
     }
 }
 
@@ -775,10 +921,24 @@ async fn handle_connection(
     }
     let mouse_coalescer = {
         let plat_m = Arc::clone(&platform);
-        MouseMoveCoalescer::spawn(move |did, norm_x, norm_y| {
-            let _ = plat_m
-                .input()
-                .inject(did, &InputEvent::MouseMove { norm_x, norm_y });
+        MouseMoveCoalescer::spawn(move |kind| match kind {
+            FastInputKind::MouseMove {
+                display_id,
+                norm_x,
+                norm_y,
+            } => {
+                let _ = plat_m
+                    .input()
+                    .inject(display_id, &InputEvent::MouseMove { norm_x, norm_y });
+            }
+            FastInputKind::MouseMoveRelative { display_id, dx, dy } => {
+                let _ = plat_m
+                    .input()
+                    .inject(display_id, &InputEvent::MouseMoveRelative { dx, dy });
+            }
+            FastInputKind::Gamepad(st) => {
+                let _ = plat_m.virtual_gamepad().update(&st);
+            }
         })
     };
     let mouse_move_handle = mouse_coalescer.handle();
@@ -812,7 +972,7 @@ async fn handle_connection(
         .as_ref()
         .map(|d| (d.width, d.height))
         .unwrap_or((1280, 720));
-    let (mut active_w, mut active_h) = sanitize_resolution(native_w, native_h);
+    let (mut active_w, mut active_h) = fit_aspect_preserving(native_w, native_h, 3840, 2160, false);
 
     // Outbound control writer task
     let _ = ctrl_send.set_priority(50);
@@ -857,8 +1017,9 @@ async fn handle_connection(
         }
     }
 
-    // Start capture pipeline pushing encoded packets into a low-latency channel (cap=12 ~= 100ms @ 120fps)
-    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(12);
+    // Single-tier IDR-preserving video send queue (cap=4 frames / 50 ms max age).
+    let pkt_queue = Arc::new(VideoSendQueue::new());
+    let cap_pkt_queue = Arc::clone(&pkt_queue);
     let (kf_req_tx, mut kf_req_rx) = mpsc::unbounded_channel::<()>();
     let cap_kf_req_tx = kf_req_tx.clone();
     let kf_debounce_start = std::time::Instant::now();
@@ -874,10 +1035,10 @@ async fn handle_connection(
         config.gpu_preference,
         config.video_codec,
         Box::new(move |pkt| {
-            if let Err(mpsc::error::TrySendError::Full(_)) = pkt_tx.try_send(pkt) {
+            if cap_pkt_queue.push(pkt) {
                 let now_ms = kf_debounce_start.elapsed().as_millis() as u64;
                 let prev = last_kf_req_ms.load(Ordering::Relaxed);
-                if prev == 0 || now_ms.saturating_sub(prev) >= 250 {
+                if prev == 0 || now_ms.saturating_sub(prev) >= 200 {
                     last_kf_req_ms.store(now_ms.max(1), Ordering::Relaxed);
                     let _ = cap_kf_req_tx.send(());
                 }
@@ -953,7 +1114,13 @@ async fn handle_connection(
     let video_conn = conn.clone();
     let video_kf_tx = kf_req_tx.clone();
     let video_mouse_acc = Arc::clone(&mouse_dgrams_acc);
-    let video_task = tokio::spawn(video_sender_loop(video_conn, pkt_rx, video_kf_tx, video_mouse_acc));
+    let video_pkt_queue = Arc::clone(&pkt_queue);
+    let video_task = tokio::spawn(video_sender_loop(
+        video_conn,
+        video_pkt_queue,
+        video_kf_tx,
+        video_mouse_acc,
+    ));
 
     // Unreliable datagram fast path: Ping/Pong (0x01/0x02), MouseMove (0x03), MouseMoveRelative (0x05), Gamepad (0x06).
     let dgram_conn = conn.clone();
@@ -989,7 +1156,6 @@ async fn handle_connection(
         }
     });
 
-    let dgram_tracker = Arc::clone(&input_tracker);
     let dgram_mouse_acc = Arc::clone(&mouse_dgrams_acc);
     let dgram_mouse_tx = mouse_move_handle;
     let dgram_task = tokio::spawn(async move {
@@ -1023,19 +1189,15 @@ async fn handle_connection(
                 let dx = f32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
                 let dy = f32::from_be_bytes([pkt[5], pkt[6], pkt[7], pkt[8]]);
                 let did = dgram_did_rx.load(Ordering::Relaxed) as u32;
-                inject_tracked(
-                    &dgram_plat,
-                    &dgram_tracker,
-                    did,
-                    &InputEvent::MouseMoveRelative { dx, dy },
-                );
+                dgram_mouse_tx.push_relative(did, dx, dy);
             } else if pkt.len() == GAMEPAD_DGRAM_LEN && pkt[0] == GAMEPAD_DGRAM_TAG {
                 if let Some(st) = GamepadState::from_datagram(&pkt) {
-                    let _ = dgram_plat.virtual_gamepad().update(&st);
+                    dgram_mouse_tx.push_gamepad(st);
                 }
             }
         }
     });
+    let _ = dgram_plat;
 
     // Clipboard sync state & watcher task
     let clip_sync = Arc::new(Mutex::new(ClipboardSyncState::new(
@@ -1140,8 +1302,29 @@ async fn handle_connection(
     let mut last_drop_kf = Instant::now() - Duration::from_secs(1);
     let mut last_client_kf_req = Instant::now() - Duration::from_secs(1);
     let mut active_bitrate = config.default_bitrate_kbps;
+    let mut active_codec = config.video_codec;
+    let mut active_show_cursor: Option<bool> = None;
     let mut host_initiated_exit = false;
     let mut writer_task = Some(writer_task);
+    // Sequential worker so large remote clipboard PNG writes never stall kf_req_rx or control loop.
+    let (clip_apply_tx, mut clip_apply_rx) = mpsc::channel::<(ClipboardContent, &'static str)>(4);
+    {
+        let clip_c = Arc::clone(&clip_sync);
+        let plat_c = Arc::clone(&platform);
+        let ev_c = event_tx.clone();
+        let clip_worker = tokio::spawn(async move {
+            while let Some((content, notice)) = clip_apply_rx.recv().await {
+                let cs = Arc::clone(&clip_c);
+                let pl = Arc::clone(&plat_c);
+                let _ = tokio::task::spawn_blocking(move || {
+                    cs.lock().apply_remote_content(pl.clipboard(), &content);
+                })
+                .await;
+                let _ = ev_c.send(HostEvent::ClipboardNotice(notice.into()));
+            }
+        });
+        push_tracked_task(&task_handles, clip_worker);
+    }
     loop {
         let msg = tokio::select! {
             m = ctrl_in_rx.recv() => {
@@ -1186,13 +1369,19 @@ async fn handle_connection(
                 audio_enabled.store(enabled, Ordering::Relaxed);
             }
             ControlMessage::SetShowCursor { show } => {
-                if let Some(cap) = capture.as_mut() {
-                    cap.set_show_cursor(show);
+                if active_show_cursor != Some(show) {
+                    active_show_cursor = Some(show);
+                    if let Some(cap) = capture.as_mut() {
+                        cap.set_show_cursor(show);
+                    }
                 }
             }
             ControlMessage::SetCodec { codec } => {
-                if let Some(cap) = capture.as_mut() {
-                    let _ = cap.set_codec(codec);
+                if codec != active_codec {
+                    active_codec = codec;
+                    if let Some(cap) = capture.as_mut() {
+                        let _ = cap.set_codec(codec);
+                    }
                 }
             }
             ControlMessage::SetResolution(req) => {
@@ -1202,7 +1391,7 @@ async fn handle_connection(
                         mode_changed = platform.displays().restore_mode(active_display_id).is_ok();
                         let (nw, nh) =
                             current_display_size(&platform, active_display_id, (native_w, native_h));
-                        sanitize_resolution(nw, nh)
+                        fit_aspect_preserving(nw, nh, 3840, 2160, false)
                     }
                     #[allow(deprecated)]
                     ResolutionMode::Adaptive {
@@ -1215,7 +1404,7 @@ async fn handle_connection(
                         height,
                         apply_host_mode,
                     } => {
-                        let (sw, sh) = sanitize_resolution(width, height);
+                        let (sw, sh) = fit_aspect_preserving(width, height, 3840, 2160, false);
                         if apply_host_mode {
                             mode_changed = platform
                                 .displays()
@@ -1229,7 +1418,7 @@ async fn handle_connection(
                         if (cur_dw as i64 - sw as i64).abs() <= 4
                             && (cur_dh as i64 - sh as i64).abs() <= 4
                         {
-                            sanitize_resolution(cur_dw, cur_dh)
+                            fit_aspect_preserving(cur_dw, cur_dh, 3840, 2160, false)
                         } else {
                             fit_aspect_preserving(cur_dw, cur_dh, sw, sh, false)
                         }
@@ -1269,7 +1458,7 @@ async fn handle_connection(
                 active_display_id = desc.id;
                 native_w = desc.width;
                 native_h = desc.height;
-                let (sw, sh) = sanitize_resolution(native_w, native_h);
+                let (sw, sh) = fit_aspect_preserving(native_w, native_h, 3840, 2160, false);
                 active_w = sw;
                 active_h = sh;
                 dgram_display_id.store(active_display_id as u64, Ordering::Relaxed);
@@ -1284,10 +1473,13 @@ async fn handle_connection(
                 });
             }
             ControlMessage::SetBitrate { bitrate_kbps } => {
-                active_bitrate = bitrate_kbps.clamp(500, 100_000);
-                if let Some(cap) = capture.as_mut() {
-                    let excluded = platform.privacy().excluded_window_ids();
-                    let _ = cap.reconfigure(active_display_id, active_w, active_h, active_fps, active_bitrate, &excluded);
+                let clamped = bitrate_kbps.clamp(500, 100_000);
+                if clamped != active_bitrate {
+                    active_bitrate = clamped;
+                    if let Some(cap) = capture.as_mut() {
+                        let excluded = platform.privacy().excluded_window_ids();
+                        let _ = cap.reconfigure(active_display_id, active_w, active_h, active_fps, active_bitrate, &excluded);
+                    }
                 }
             }
             ControlMessage::SetFps { fps } => {
@@ -1301,7 +1493,7 @@ async fn handle_connection(
                 }
             }
             ControlMessage::RequestKeyFrame => {
-                if last_client_kf_req.elapsed() >= Duration::from_millis(500) {
+                if last_client_kf_req.elapsed() >= Duration::from_millis(250) {
                     last_client_kf_req = Instant::now();
                     if let Some(cap) = capture.as_mut() {
                         cap.request_keyframe();
@@ -1354,15 +1546,10 @@ async fn handle_connection(
             }
             ControlMessage::Clipboard(clip_msg) => match clip_msg {
                 ClipboardMessage::Text { origin_id, text } if origin_id != config.device_id => {
-                    let clip_c = Arc::clone(&clip_sync);
-                    let plat_c = Arc::clone(&platform);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        clip_c
-                            .lock()
-                            .apply_remote_content(plat_c.clipboard(), &ClipboardContent::Text(text));
-                    })
-                    .await;
-                    let _ = event_tx.send(HostEvent::ClipboardNotice("已同步远端文本剪切板".into()));
+                    let _ = clip_apply_tx.try_send((
+                        ClipboardContent::Text(text),
+                        "已同步远端文本剪切板",
+                    ));
                 }
                 ClipboardMessage::ImagePng {
                     origin_id,
@@ -1370,20 +1557,14 @@ async fn handle_connection(
                     height,
                     png_bytes,
                 } if origin_id != config.device_id => {
-                    let clip_c = Arc::clone(&clip_sync);
-                    let plat_c = Arc::clone(&platform);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        clip_c.lock().apply_remote_content(
-                            plat_c.clipboard(),
-                            &ClipboardContent::ImagePng {
-                                width,
-                                height,
-                                png_bytes,
-                            },
-                        );
-                    })
-                    .await;
-                    let _ = event_tx.send(HostEvent::ClipboardNotice("已同步远端图片剪切板".into()));
+                    let _ = clip_apply_tx.try_send((
+                        ClipboardContent::ImagePng {
+                            width,
+                            height,
+                            png_bytes,
+                        },
+                        "已同步远端图片剪切板",
+                    ));
                 }
                 ClipboardMessage::FilePullRequest { transfer_id } => {
                     if let Some(paths) = clip_sync.lock().take_offer(&transfer_id) {
@@ -1412,6 +1593,7 @@ async fn handle_connection(
         // Give writer_task a brief chance to flush ControlMessage::Goodbye before closing QUIC.
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
+    pkt_queue.close();
     conn.close(0u32.into(), b"session ended");
     if let Some(mut acap) = audio_capture.take() {
         acap.stop();
@@ -1433,53 +1615,34 @@ async fn handle_connection(
 
 async fn video_sender_loop(
     conn: Connection,
-    mut pkt_rx: mpsc::Receiver<EncodedPacket>,
+    pkt_queue: Arc<VideoSendQueue>,
     kf_req_tx: mpsc::UnboundedSender<()>,
     mouse_dgrams_acc: Arc<AtomicU64>,
 ) {
+    const MAX_FRAME_AGE: Duration = Duration::from_millis(150);
     let seq = AtomicU64::new(0);
     let mut current_stream: Option<SendStream> = None;
-
-    let mut pending = std::collections::VecDeque::<EncodedPacket>::new();
-    const MAX_PENDING_VIDEO_FRAMES: usize = 12;
     let mut sent_any = false;
     let mut perf_start = Instant::now();
     let mut perf_frames = 0u64;
     let mut perf_bytes = 0u64;
     let mut perf_kfs = 0u64;
-    let mut perf_drops = 0u64;
+    let mut last_age_kf = Instant::now() - Duration::from_secs(1);
     loop {
-        if pending.is_empty() {
-            let Some(pkt) = pkt_rx.recv().await else {
-                break;
-            };
-            pending.push_back(pkt);
-        }
-        // Drain queued packets up to a strict cap; only drop older frames when a newer keyframe arrives
-        // so H.264/H.265 inter-frame references stay intact without unbounded memory growth.
-        while pending.len() < MAX_PENDING_VIDEO_FRAMES {
-            match pkt_rx.try_recv() {
-                Ok(newer) => pending.push_back(newer),
-                Err(_) => break,
-            }
-        }
-        if let Some(kf_idx) = pending.iter().rposition(|p| p.is_keyframe) {
-            if kf_idx > 0 {
-                perf_drops += kf_idx as u64;
-                pending.drain(0..kf_idx);
-            }
-        } else if pending.len() >= MAX_PENDING_VIDEO_FRAMES {
-            perf_drops += pending.len() as u64;
-            pending.clear();
-            if let Some(mut old) = current_stream.take() {
-                let _ = old.finish();
-            }
-            let _ = kf_req_tx.send(());
-            continue;
-        }
-        let Some(pkt) = pending.pop_front() else {
-            continue;
+        let Some((enqueued_at, pkt)) = pkt_queue.pop().await else {
+            break;
         };
+        if !pkt.is_keyframe && enqueued_at.elapsed() > MAX_FRAME_AGE {
+            pkt_queue.drops.fetch_add(1, Ordering::Relaxed);
+            if let Some(mut old) = current_stream.take() {
+                let _ = old.reset(0u32.into());
+            }
+            if last_age_kf.elapsed() >= Duration::from_millis(200) {
+                last_age_kf = Instant::now();
+                let _ = kf_req_tx.send(());
+            }
+            continue;
+        }
         // Never open a new VideoGop stream on a P-frame (clients cannot decode without SPS/PPS/IDR).
         if (!sent_any || current_stream.is_none()) && !pkt.is_keyframe {
             let _ = kf_req_tx.send(());
@@ -1492,48 +1655,66 @@ async fn video_sender_loop(
             );
             sent_any = true;
         }
+        let mut opened_new = false;
         if pkt.is_keyframe {
             perf_kfs += 1;
             if let Some(mut old) = current_stream.take() {
+                // Gracefully finish normal GOP transitions so in-flight tail frames are not aborted.
                 let _ = old.finish();
             }
             match conn.open_uni().await {
-                Ok(mut s) => {
+                Ok(s) => {
                     let _ = s.set_priority(10);
-                    if s.write_u8(StreamKind::VideoGop as u8).await.is_ok() {
-                        current_stream = Some(s);
-                    } else {
-                        let _ = kf_req_tx.send(());
-                        continue;
-                    }
+                    current_stream = Some(s);
+                    opened_new = true;
                 }
                 Err(_) => break,
             }
         }
 
         if let Some(stream) = current_stream.as_mut() {
+            let payload_len = pkt.data.len();
+            let width = pkt.width;
+            let height = pkt.height;
             let hdr = VideoFrameHeader {
                 seq: seq.fetch_add(1, Ordering::Relaxed),
                 pts_us: pkt.pts_us,
-                width: pkt.width as u16,
-                height: pkt.height as u16,
+                width: width as u16,
+                height: height as u16,
                 codec: pkt.codec,
                 is_keyframe: pkt.is_keyframe,
-                payload_len: pkt.data.len() as u32,
+                payload_len: payload_len as u32,
             };
-            if write_video_frame(stream, &hdr, &pkt.data).await.is_err() {
+            let raw_hdr = hdr.encode();
+            let kind_byte = [StreamKind::VideoGop as u8];
+            let write_res = if opened_new {
+                let mut chunks = [
+                    bytes::Bytes::copy_from_slice(&kind_byte),
+                    bytes::Bytes::copy_from_slice(&raw_hdr),
+                    bytes::Bytes::from(pkt.data),
+                ];
+                stream.write_all_chunks(&mut chunks).await
+            } else {
+                let mut chunks = [
+                    bytes::Bytes::copy_from_slice(&raw_hdr),
+                    bytes::Bytes::from(pkt.data),
+                ];
+                stream.write_all_chunks(&mut chunks).await
+            };
+            if write_res.is_err() {
                 current_stream = None;
                 let _ = kf_req_tx.send(());
             } else {
                 perf_frames += 1;
-                perf_bytes += pkt.data.len() as u64;
+                perf_bytes += payload_len as u64;
                 let elapsed = perf_start.elapsed().as_secs_f32();
                 if elapsed >= 2.0 {
                     let mouse_rx = mouse_dgrams_acc.swap(0, Ordering::Relaxed);
+                    let perf_drops = pkt_queue.take_drops();
                     tracing::info!(
                         "host perf: {}x{} sent_fps={:.1} bitrate={}kbps kfs={} drops={} mouse_rx/s={:.1}",
-                        pkt.width,
-                        pkt.height,
+                        width,
+                        height,
                         perf_frames as f32 / elapsed,
                         ((perf_bytes * 8) as f32 / elapsed / 1000.0) as u32,
                         perf_kfs,
@@ -1544,14 +1725,13 @@ async fn video_sender_loop(
                     perf_frames = 0;
                     perf_bytes = 0;
                     perf_kfs = 0;
-                    perf_drops = 0;
                 }
             }
         }
     }
 
     if let Some(mut old) = current_stream.take() {
-        let _ = old.finish();
+        let _ = old.reset(0u32.into());
     }
 }
 
@@ -1618,30 +1798,48 @@ fn current_display_size(
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_aspect_preserving, MouseMoveCoalescer};
+    use super::{fit_aspect_preserving, FastInputKind, MouseMoveCoalescer};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     #[test]
     fn mouse_move_coalescer_keeps_latest_and_stops_cleanly() {
         let seen = Arc::new(Mutex::new(Vec::<(u32, f32, f32)>::new()));
+        let rel = Arc::new(Mutex::new((0.0f32, 0.0f32)));
         let seen_w = Arc::clone(&seen);
-        let mut c = MouseMoveCoalescer::spawn(move |did, x, y| {
-            std::thread::sleep(Duration::from_millis(15));
-            seen_w.lock().unwrap().push((did, x, y));
+        let rel_w = Arc::clone(&rel);
+        let mut c = MouseMoveCoalescer::spawn(move |kind| match kind {
+            FastInputKind::MouseMove {
+                display_id,
+                norm_x,
+                norm_y,
+            } => {
+                std::thread::sleep(Duration::from_millis(15));
+                seen_w.lock().unwrap().push((display_id, norm_x, norm_y));
+            }
+            FastInputKind::MouseMoveRelative { dx, dy, .. } => {
+                let mut r = rel_w.lock().unwrap();
+                r.0 += dx;
+                r.1 += dy;
+            }
+            FastInputKind::Gamepad(_) => {}
         });
         let h = c.handle();
         for i in 0..50 {
             h.push(1, i as f32 / 50.0, 0.5);
         }
+        h.push_relative(1, 3.0, -2.0);
+        h.push_relative(1, 4.5, 1.5);
         // Invalid floats must be ignored.
         h.push(1, f32::NAN, 0.5);
+        h.push_relative(1, f32::NAN, 1.0);
         std::thread::sleep(Duration::from_millis(60));
         c.stop();
         let got = seen.lock().unwrap();
         assert!(!got.is_empty());
         assert!(got.len() < 10, "expected burst coalescing, got {}", got.len());
         assert_eq!(got.last().copied(), Some((1, 49.0 / 50.0, 0.5)));
+        assert_eq!(*rel.lock().unwrap(), (7.5, -0.5));
     }
 
     #[test]

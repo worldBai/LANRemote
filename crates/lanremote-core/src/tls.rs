@@ -192,25 +192,30 @@ fn low_latency_transport() -> TransportConfig {
     // LAN baseline instead of Quinn's default 333ms WAN initial RTT.
     cfg.initial_rtt(Duration::from_millis(4));
     // Avoid Linux UDP GSO sendmsg EIO (os error 5) burst drop on first keyframe.
+    #[cfg(target_os = "linux")]
     cfg.enable_segmentation_offload(false);
-    // Request immediate ACKs from peer to eliminate 25ms delayed-ACK tail latency.
+    // Acknowledge every 4th packet (<=1ms tail delay) to avoid Wi-Fi reverse-ACK contention.
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
-    ack_cfg.ack_eliciting_threshold(0u32.into());
+    ack_cfg.ack_eliciting_threshold(4u32.into());
     ack_cfg.max_ack_delay(Some(Duration::from_millis(1)));
     cfg.ack_frequency_config(Some(ack_cfg));
-    // Start with a larger congestion window so first 1080p IDR doesn't stall in slow start.
+    // CUBIC avoids Quinn's experimental BBR collapsing cwnd on low-RTT LAN and 200ms ProbeRTT stalls.
     let mut cubic = quinn::congestion::CubicConfig::default();
     cubic.initial_window(512 * 1024);
     cfg.congestion_controller_factory(Arc::new(cubic));
+    let mut mtu = quinn::MtuDiscoveryConfig::default();
+    mtu.upper_bound(1452);
+    mtu.interval(Duration::from_secs(30));
+    cfg.mtu_discovery_config(Some(mtu));
     // Enable unreliable QUIC datagrams for zero-HoL Ping/Pong and MouseMove fast path.
-    cfg.datagram_receive_buffer_size(Some(256 * 1024));
-    cfg.datagram_send_buffer_size(64 * 1024);
+    cfg.datagram_receive_buffer_size(Some(64 * 1024));
+    cfg.datagram_send_buffer_size(16 * 1024);
     cfg.max_concurrent_bidi_streams(64u32.into());
     cfg.max_concurrent_uni_streams(256u32.into());
-    // Cap per-stream receive window to 4 MiB so 4K@120fps bursts don't stall on flow control.
-    cfg.stream_receive_window((4 * 1024 * 1024u32).into());
-    cfg.receive_window((32 * 1024 * 1024u32).into());
-    cfg.send_window(32 * 1024 * 1024u64);
+    // Balance headroom for 30-80 Mbps @ 120fps bursts against bounded in-QUIC buffering.
+    cfg.stream_receive_window((2 * 1024 * 1024u32).into());
+    cfg.receive_window((16 * 1024 * 1024u32).into());
+    cfg.send_window(16 * 1024 * 1024u64);
     cfg
 }
 
