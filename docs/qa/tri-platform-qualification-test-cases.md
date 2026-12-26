@@ -275,3 +275,22 @@ gradle -p android assembleDebug
 
 签字：________　日期：________
 ```
+
+---
+
+## 5. Windows (x64) 专项验证附录
+
+以下补充项用于覆盖 Windows 10/11 x64（不改变上表既有 59 条三端用例 ID）：
+
+| 用例 ID | 优先级 | 覆盖能力 | 测试步骤 | 预期结果与验收标准 |
+| --- | --- | --- | --- | --- |
+| `TC-WIN-01` | P0 | 安装与防火墙 | 在 Windows 10/11 x64 运行 `LANRemote-0.1.0-x64-setup.exe` | 安装完成以非管理员启动；入站 `UDP 29480` 防火墙规则已创建；便携版解压可直接运行 |
+| `TC-WIN-02` | P0 | DXGI 光标合成 | 桌面端/Android 连接 Windows，分别开关「远端同步光标」并切换普通/文本/反色光标 | DXGI 主路径下光标位置与形状正确（`MONOCHROME`/`COLOR`/`MASKED_COLOR`），关闭无重影，静态桌面无残影 |
+| `TC-WIN-03` | P1 | VBR 编码与 `RgbaLz4` 兜底 | 静止桌面与高速拖动窗口对比码率；无可用 MF 编码器环境下启动被控 | 默认 `PeakConstrainedVBR`（不支持自动回退 `CBR`），`P1..P6` 档位切换生效；无 MF 编码器时自动回退 `RGBA+LZ4` 正常出画 |
+| `TC-WIN-04` | P1 | WASAPI 5 ms / 30 ms | 被控端播放持续音视频，抓包/观察延迟与音质 | 采集按 5 ms（240 帧）推送，正常 MTU 下走无损 PCM16；连续播放 30 分钟无累计延迟漂移（`≤ 30 ms`） |
+| `TC-WIN-05` | P0 | 笔记本背光与隐私黑幕 | 笔记本与外接屏分别开启 `Hint` 与 `FullBlack` 隐私模式，随后正常断开/关机恢复 | 外接屏 `DDC/CI`、笔记本内屏 `WMI` 背光调暗，叠加 `WDA_EXCLUDEFROMCAPTURE` 黑幕遮挡（不写全零硬件 Gamma，避免崩溃残留黑屏）；断开或退出后 100% 恢复原亮度 |
+| `TC-WIN-06` | P0 | 所有者专属 ACL | 检查 `%APPDATA%\lanremote\LANRemote\config` 下 `config.json`/`vault.key`/`cert.der`/`key.der`（`icacls`） | 受保护 DACL 仅允许 `SYSTEM` 与当前用户（含域用户 SID）完全控制，无继承的 `Users` 读取权限 |
+| `TC-WIN-07` | P1 | CLI 控制台与优雅退出 | 命令行运行 `lanremote.exe --host-only` 并执行 `Ctrl+C` / 关闭控制台 / 注销 | 带参数启动自动附着父控制台输出日志；双击无参数不弹黑框；退出信号触发状态恢复（亮度/Gamma/分辨率） |
+| `TC-WIN-08` | P2 | `CDS_TEST` 非 EDID 安全回退 | 请求显示器不支持的自定义分辨率 | `CDS_TEST` 提前拒绝无闪屏，自动回退等比缩放保持不断流 |
+
+> **当前明确边界**：Windows 客户端暂沿用 `CpuNv12` → `wgpu` NV12 着色器渲染（未启用未在真机多卡验证的 D3D11→DX12 共享句柄零拷贝）；暂不内置内核/UMDF 虚拟显示驱动（IDD）用于非 EDID 虚拟分辨率；未实现 SYSTEM 服务与安全桌面（锁屏/UAC 弹窗/域登录页）远程控制。
