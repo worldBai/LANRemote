@@ -132,6 +132,9 @@ fn main() {
             "avrt",
             "setupapi",
             "advapi32",
+            "wbemuuid",
+            "oleaut32",
+            "winmm",
         ] {
             println!("cargo:rustc-link-lib={lib}");
         }

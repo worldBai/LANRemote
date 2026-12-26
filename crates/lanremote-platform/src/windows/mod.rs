@@ -1,4 +1,6 @@
 use crate::codec_fallback::RgbaLz4Decoder;
+#[cfg(target_os = "windows")]
+use crate::codec_fallback::RgbaLz4Encoder;
 use crate::traits::*;
 use lanremote_protocol::{DisplayDescriptor, GamepadState, InputEvent, VideoCodec};
 #[cfg(target_os = "windows")]
@@ -9,15 +11,39 @@ use parking_lot::Mutex;
 use std::ffi::{CStr, CString};
 #[cfg(target_os = "windows")]
 use std::os::raw::{c_char, c_void};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use std::sync::Once;
 
-/// Magic `dwExtraInfo` tag embedded in synthetic `SendInput` events so privacy
+/// Magic 32-bit `dwExtraInfo` tag embedded in synthetic `SendInput` events so privacy
 /// low-level hooks allow remote input while blocking local physical input.
+/// Must fit in 32 bits because Windows kernel `MOUSE_INPUT_DATA` / `KEYBOARD_INPUT_DATA`
+/// stores `ExtraInformation` as a 32-bit `ULONG` and truncates upper bits on 64-bit Windows.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) const LR_WIN_INPUT_EXTRA_MAGIC: usize = 0x4C52_494E_5055_5431;
+pub(crate) const LR_WIN_INPUT_EXTRA_MAGIC: usize = 0x4C52_494E;
+
+/// Convert tight BGRA bytes into opaque RGBA bytes, reusing `out` to avoid per-frame allocations.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn fill_bgra_to_rgba_opaque(bgra: &[u8], out: &mut Vec<u8>) {
+    let px_count = bgra.len() / 4;
+    out.clear();
+    out.reserve(px_count * 4);
+    for px in bgra.chunks_exact(4) {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+        out.push(255);
+    }
+}
+
+/// Convert tight BGRA bytes into opaque RGBA bytes for `RgbaLz4Encoder` fallback.
+#[cfg(test)]
+pub(crate) fn bgra_to_rgba_opaque(bgra: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::new();
+    fill_bgra_to_rgba_opaque(bgra, &mut rgba);
+    rgba
+}
 
 /// Negate an `i16` gamepad stick axis without overflowing `-32768`.
 #[cfg(test)]
@@ -85,7 +111,7 @@ mod ffi {
         height: u32,
         pts_us: u64,
         is_keyframe: bool,
-        is_hevc: bool,
+        codec_id: u8,
     );
 
     pub type LRWinDecodedNv12Cb = extern "C" fn(
@@ -135,6 +161,7 @@ mod ffi {
         ) -> bool;
 
         pub fn lr_win_privacy_dim_brightness(display_id: u32, full_black: bool) -> bool;
+        pub fn lr_win_privacy_update_brightness(full_black: bool) -> bool;
         pub fn lr_win_privacy_restore_brightness();
 
         pub fn lr_win_input_mouse_move(display_id: u32, norm_x: f32, norm_y: f32) -> bool;
@@ -171,7 +198,7 @@ mod ffi {
             ctx: *mut c_void,
         ) -> *mut LRWinCaptureSession;
         pub fn lr_win_capture_encoder_name(sess: *const LRWinCaptureSession) -> *const c_char;
-        pub fn lr_win_capture_is_hevc(sess: *const LRWinCaptureSession) -> bool;
+        pub fn lr_win_capture_active_codec(sess: *const LRWinCaptureSession) -> u8;
         pub fn lr_win_capture_reconfigure(
             sess: *mut LRWinCaptureSession,
             display_id: u32,
@@ -192,6 +219,9 @@ mod ffi {
             ctx: *mut c_void,
         ) -> *mut LRWinVideoDecoder;
         pub fn lr_win_decoder_name(dec: *const LRWinVideoDecoder) -> *const c_char;
+        pub fn lr_win_decoder_debug_info(dec: *const LRWinVideoDecoder) -> *const c_char;
+        pub fn lr_win_decoder_last_emit_path(dec: *const LRWinVideoDecoder) -> u32;
+        pub fn lr_win_decoder_last_copy_us(dec: *const LRWinVideoDecoder) -> u64;
         pub fn lr_win_decoder_decode_annexb(
             dec: *mut LRWinVideoDecoder,
             data: *const u8,
@@ -929,6 +959,7 @@ fn match_static_codec_label(raw: &str, fallback: &'static str) -> &'static str {
         "MF SW H.264",
         "MF HW H.265",
         "MF HW H.264",
+        "RGBA+LZ4",
     ];
     LABELS
         .iter()
@@ -1472,8 +1503,16 @@ mod win_clipboard {
 }
 
 #[cfg(target_os = "windows")]
+const LR_WIN_CODEC_H264: u8 = 1;
+#[cfg(target_os = "windows")]
+const LR_WIN_CODEC_RAW_BGRA: u8 = 2;
+#[cfg(target_os = "windows")]
+const LR_WIN_CODEC_H265: u8 = 3;
+
+#[cfg(target_os = "windows")]
 struct CaptureCtx {
     on_packet: Box<dyn Fn(EncodedPacket) + Send + Sync + 'static>,
+    lz4_state: Mutex<(RgbaLz4Encoder, Vec<u8>)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1485,7 +1524,7 @@ extern "C" fn capture_packet_trampoline(
     height: u32,
     pts_us: u64,
     is_keyframe: bool,
-    is_hevc: bool,
+    codec_id: u8,
 ) {
     if ctx.is_null() || data.is_null() || len == 0 {
         return;
@@ -1493,7 +1532,25 @@ extern "C" fn capture_packet_trampoline(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let state = unsafe { &*(ctx as *const CaptureCtx) };
         let slice = unsafe { std::slice::from_raw_parts(data, len) };
-        let codec = if is_hevc {
+        if codec_id == LR_WIN_CODEC_RAW_BGRA {
+            let expected = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
+            if expected == 0 || slice.len() < expected {
+                return;
+            }
+            let pkt = {
+                let mut guard = state.lz4_state.lock();
+                let (ref mut enc, ref mut rgba_scratch) = *guard;
+                fill_bgra_to_rgba_opaque(&slice[..expected], rgba_scratch);
+                enc.encode_rgba(width, height, pts_us, rgba_scratch)
+            };
+            if let Ok(pkt) = pkt {
+                (state.on_packet)(pkt);
+            }
+            return;
+        }
+        let codec = if codec_id == LR_WIN_CODEC_H265 {
             VideoCodec::H265AnnexB
         } else {
             VideoCodec::H264AnnexB
@@ -1532,7 +1589,10 @@ impl WindowsCapturePipeline {
         codec: VideoCodec,
         on_packet: Box<dyn Fn(EncodedPacket) + Send + Sync + 'static>,
     ) -> Result<Self, PlatformError> {
-        let ctx = Box::into_raw(Box::new(CaptureCtx { on_packet }));
+        let ctx = Box::into_raw(Box::new(CaptureCtx {
+            on_packet,
+            lz4_state: Mutex::new((RgbaLz4Encoder::new(), Vec::new())),
+        }));
         let is_hevc = matches!(codec, VideoCodec::H265AnnexB);
         let handle = unsafe {
             ffi::lr_win_capture_start(
@@ -1568,10 +1628,13 @@ impl WindowsCapturePipeline {
 #[cfg(target_os = "windows")]
 impl CapturePipeline for WindowsCapturePipeline {
     fn codec(&self) -> VideoCodec {
-        if !self.handle.is_null() && unsafe { ffi::lr_win_capture_is_hevc(self.handle) } {
-            VideoCodec::H265AnnexB
-        } else if !self.handle.is_null() {
-            VideoCodec::H264AnnexB
+        if !self.handle.is_null() {
+            match unsafe { ffi::lr_win_capture_active_codec(self.handle) } {
+                LR_WIN_CODEC_H265 => VideoCodec::H265AnnexB,
+                LR_WIN_CODEC_RAW_BGRA => VideoCodec::RgbaLz4,
+                LR_WIN_CODEC_H264 => VideoCodec::H264AnnexB,
+                _ => self.codec,
+            }
         } else {
             self.codec
         }
@@ -1660,10 +1723,117 @@ impl Drop for WindowsCapturePipeline {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn copy_plane_aligned(
+    src: &[u8],
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    dst: &mut Vec<u8>,
+    dst_stride: usize,
+) {
+    let needed = dst_stride.saturating_mul(rows);
+    if dst.len() != needed {
+        dst.resize(needed, 0);
+    }
+    if src_stride == dst_stride {
+        dst[..needed].copy_from_slice(&src[..needed]);
+        return;
+    }
+    for r in 0..rows {
+        let s_off = r * src_stride;
+        let d_off = r * dst_stride;
+        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+const NV12_POOL_CAP: usize = 3;
+
+#[cfg(any(target_os = "windows", test))]
+fn fill_nv12_from_pool(
+    pool: &mut Vec<Arc<CpuNv12Frame>>,
+    y_plane: &[u8],
+    y_stride: u32,
+    uv_plane: &[u8],
+    uv_stride: u32,
+    width: u32,
+    height: u32,
+) -> Option<Arc<CpuNv12Frame>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let uv_w_bytes = (width as usize).div_ceil(2).checked_mul(2)?;
+    let uv_h = (height as usize).div_ceil(2);
+    let y_src_s = y_stride as usize;
+    let uv_src_s = uv_stride as usize;
+    if y_src_s < width as usize || uv_src_s < uv_w_bytes {
+        return None;
+    }
+    let y_src_needed = y_src_s.checked_mul(height as usize)?;
+    let uv_src_needed = uv_src_s.checked_mul(uv_h)?;
+    if y_plane.len() < y_src_needed || uv_plane.len() < uv_src_needed {
+        return None;
+    }
+
+    // Match D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256) so wgpu DX12 uploads without repacking.
+    let out_y_stride = (width as usize).checked_next_multiple_of(256)?;
+    let out_uv_stride = uv_w_bytes.checked_next_multiple_of(256)?;
+    let out_y_bytes = out_y_stride.checked_mul(height as usize)?;
+    let out_uv_bytes = out_uv_stride.checked_mul(uv_h)?;
+    let out_y_s_u32 = u32::try_from(out_y_stride).ok()?;
+    let out_uv_s_u32 = u32::try_from(out_uv_stride).ok()?;
+
+    if let Some(pos) = pool.iter().position(|slot| Arc::strong_count(slot) == 1) {
+        let mut slot = pool.swap_remove(pos);
+        if let Some(frame) = Arc::get_mut(&mut slot) {
+            copy_plane_aligned(
+                y_plane,
+                y_src_s,
+                width as usize,
+                height as usize,
+                &mut frame.y_plane,
+                out_y_stride,
+            );
+            copy_plane_aligned(
+                uv_plane,
+                uv_src_s,
+                uv_w_bytes,
+                uv_h,
+                &mut frame.uv_plane,
+                out_uv_stride,
+            );
+            frame.y_stride = out_y_s_u32;
+            frame.uv_stride = out_uv_s_u32;
+            let ret = Arc::clone(&slot);
+            pool.push(slot);
+            return Some(ret);
+        }
+        // Unexpected concurrent clone: return slot untouched and allocate a fresh buffer.
+        pool.push(slot);
+    }
+
+    let mut y_vec = Vec::with_capacity(out_y_bytes);
+    copy_plane_aligned(y_plane, y_src_s, width as usize, height as usize, &mut y_vec, out_y_stride);
+    let mut uv_vec = Vec::with_capacity(out_uv_bytes);
+    copy_plane_aligned(uv_plane, uv_src_s, uv_w_bytes, uv_h, &mut uv_vec, out_uv_stride);
+    let frame = Arc::new(CpuNv12Frame {
+        y_plane: y_vec,
+        uv_plane: uv_vec,
+        y_stride: out_y_s_u32,
+        uv_stride: out_uv_s_u32,
+    });
+    if pool.len() < NV12_POOL_CAP {
+        pool.push(Arc::clone(&frame));
+    }
+    Some(frame)
+}
+
 #[cfg(target_os = "windows")]
 struct DecoderCtx {
     codec: VideoCodec,
     latest: Option<DecodedFrame>,
+    pool: Vec<Arc<CpuNv12Frame>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1688,19 +1858,25 @@ extern "C" fn decoder_nv12_trampoline(
         let Some(uv_bytes) = (uv_stride as usize).checked_mul((height as usize).div_ceil(2)) else {
             return;
         };
-        let y_vec = unsafe { std::slice::from_raw_parts(y_plane, y_bytes).to_vec() };
-        let uv_vec = unsafe { std::slice::from_raw_parts(uv_plane, uv_bytes).to_vec() };
+        let y_src = unsafe { std::slice::from_raw_parts(y_plane, y_bytes) };
+        let uv_src = unsafe { std::slice::from_raw_parts(uv_plane, uv_bytes) };
+        let Some(nv12) = fill_nv12_from_pool(
+            &mut state.pool,
+            y_src,
+            y_stride,
+            uv_src,
+            uv_stride,
+            width,
+            height,
+        ) else {
+            return;
+        };
         state.latest = Some(DecodedFrame {
             width,
             height,
             pts_us,
             codec: state.codec,
-            data: FramePixelData::CpuNv12(Arc::new(CpuNv12Frame {
-                y_plane: y_vec,
-                uv_plane: uv_vec,
-                y_stride,
-                uv_stride,
-            })),
+            data: FramePixelData::CpuNv12(nv12),
         });
     }));
 }
@@ -1713,6 +1889,7 @@ pub struct WindowsVideoDecoder {
     gpu_pref: GpuPreference,
     fallback: RgbaLz4Decoder,
     failed: bool,
+    last_logged_path: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -1724,6 +1901,7 @@ impl WindowsVideoDecoder {
         let ctx = Box::into_raw(Box::new(DecoderCtx {
             codec,
             latest: None,
+            pool: Vec::with_capacity(NV12_POOL_CAP),
         }));
         // Defer Media Foundation creation until the first decode() so COM/D3D11
         // initializes on the worker thread rather than the caller thread.
@@ -1734,6 +1912,7 @@ impl WindowsVideoDecoder {
             gpu_pref,
             fallback: RgbaLz4Decoder::new(),
             failed: false,
+            last_logged_path: 0,
         }
     }
 
@@ -1759,6 +1938,22 @@ impl WindowsVideoDecoder {
             };
             if self.handle.is_null() {
                 self.failed = true;
+            } else {
+                if std::env::var_os("LANREMOTE_VIDEO_STATS").is_some() {
+                    let dptr = unsafe { ffi::lr_win_decoder_debug_info(self.handle) };
+                    let info = if !dptr.is_null() {
+                        unsafe { CStr::from_ptr(dptr).to_string_lossy().into_owned() }
+                    } else {
+                        String::new()
+                    };
+                    eprintln!(
+                        "windows decoder opened: codec={:?} gpu_pref={:?} {}",
+                        codec,
+                        self.gpu_pref,
+                        info
+                    );
+                }
+                self.last_logged_path = 0;
             }
         }
     }
@@ -1788,7 +1983,36 @@ impl VideoDecoder for WindowsVideoDecoder {
         if !ok {
             return Err(PlatformError::Codec("MF decode_annexb failed".into()));
         }
-        Ok(unsafe { (*self.ctx).latest.take() })
+        let frame = unsafe { (*self.ctx).latest.take() };
+        if let Some(ref f) = frame {
+            let emit_path = unsafe { ffi::lr_win_decoder_last_emit_path(self.handle) };
+            if emit_path != 0 && emit_path != self.last_logged_path {
+                self.last_logged_path = emit_path;
+                let copy_us = unsafe { ffi::lr_win_decoder_last_copy_us(self.handle) };
+                let (ys, uvs) = match &f.data {
+                    FramePixelData::CpuNv12(n) => (n.y_stride, n.uv_stride),
+                    _ => (0, 0),
+                };
+                let pname = match emit_path {
+                    1 => "DXGI_STAGING",
+                    2 => "LOCK2D",
+                    3 => "LINEAR",
+                    _ => "UNKNOWN",
+                };
+                if std::env::var_os("LANREMOTE_VIDEO_STATS").is_some() {
+                    eprintln!(
+                        "windows decoder first frame: path={} {}x{} y_stride={} uv_stride={} copy_map_us={}",
+                        pname,
+                        f.width,
+                        f.height,
+                        ys,
+                        uvs,
+                        copy_us
+                    );
+                }
+            }
+        }
+        Ok(frame)
     }
 
     fn decoder_name(&self) -> &'static str {
@@ -1956,7 +2180,6 @@ mod win_privacy {
 
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
     const WS_POPUP: u32 = 0x8000_0000;
-    const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -1964,24 +2187,35 @@ mod win_privacy {
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const LWA_ALPHA: u32 = 0x0000_0002;
     const SW_HIDE: i32 = 0;
-    const SW_SHOW: i32 = 5;
+    const SW_SHOWNOACTIVATE: i32 = 4;
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_CLOSE: u32 = 0x0010;
     const WM_QUIT: u32 = 0x0012;
     const WM_SETCURSOR: u32 = 0x0020;
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    const WM_NCHITTEST: u32 = 0x0084;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_MOUSELEAVE: u32 = 0x02A3;
-    const WM_DISPLAYCHANGE: u32 = 0x007E;
+    const HTTRANSPARENT: isize = -1;
+    const MA_NOACTIVATE: isize = 3;
+    const MA_NOACTIVATEANDEAT: isize = 4;
+    const WM_PRIVACY_EMERGENCY_EXIT: u32 = 0x8001;
     const PM_NOREMOVE: u32 = 0x0000;
     const WH_KEYBOARD_LL: i32 = 13;
     const WH_MOUSE_LL: i32 = 14;
     const HC_ACTION: i32 = 0;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const HWND_TOPMOST: isize = -1;
+    const LLMHF_INJECTED: u32 = 0x0000_0001;
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
     const VK_CONTROL: u32 = 0x11;
     const VK_SHIFT: u32 = 0x10;
     const VK_MENU: u32 = 0x12;
@@ -2091,7 +2325,6 @@ mod win_privacy {
         ) -> *mut c_void;
         fn DestroyWindow(hwnd: *mut c_void) -> i32;
         fn DefWindowProcW(hwnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
-        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn ShowWindowAsync(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn UpdateWindow(hwnd: *mut c_void) -> i32;
         fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const RECT, b_erase: i32) -> i32;
@@ -2178,7 +2411,6 @@ mod win_privacy {
         active: bool,
         brightness_dimmed: bool,
         local_input_blocked: bool,
-        display_id: u32,
         thread_id: u32,
         thread: Option<JoinHandle<()>>,
         curtain_hwnd: isize,
@@ -2190,7 +2422,6 @@ mod win_privacy {
         active: false,
         brightness_dimmed: false,
         local_input_blocked: false,
-        display_id: 0,
         thread_id: 0,
         thread: None,
         curtain_hwnd: 0,
@@ -2201,12 +2432,23 @@ mod win_privacy {
     static HOTKEY_LABEL: OnceLock<Mutex<String>> = OnceLock::new();
     static BTN_HOVERED: AtomicBool = AtomicBool::new(false);
     static BTN_LOCAL_DOWN: AtomicBool = AtomicBool::new(false);
+    static BTN_CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
     static PRIVACY_MODE: AtomicI32 = AtomicI32::new(0);
     static PRIVACY_DISPLAY_ID: AtomicI32 = AtomicI32::new(0);
     static CURTAIN_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
     static BUTTON_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
     static KB_HOOK_ATOMIC: AtomicIsize = AtomicIsize::new(0);
     static MOUSE_HOOK_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+
+    fn trigger_emergency_exit() {
+        let cb = EMERGENCY_EXIT_CB.lock().take();
+        thread::spawn(move || {
+            let _ = disable();
+            if let Some(f) = cb {
+                f();
+            }
+        });
+    }
 
     unsafe fn target_monitor_rect(display_id: u32) -> (i32, i32, i32, i32) {
         let mut l = 0i32;
@@ -2226,8 +2468,11 @@ mod win_privacy {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if code == HC_ACTION && l_param != 0 {
                 let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
-                // Allow synthetic remote input injected by LANRemote itself.
-                if kb.dw_extra_info == super::LR_WIN_INPUT_EXTRA_MAGIC {
+                // Allow synthetic remote input injected via SendInput (compare 32-bit truncated tag
+                // AND injected flag because Windows kernel truncates ExtraInformation to ULONG).
+                let is_remote = (kb.flags & LLKHF_INJECTED) != 0
+                    && (kb.dw_extra_info as u32) == (super::LR_WIN_INPUT_EXTRA_MAGIC as u32);
+                if is_remote {
                     return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
                 }
                 // Allow active global disconnect hotkey so host user can always exit.
@@ -2258,15 +2503,17 @@ mod win_privacy {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if code == HC_ACTION && l_param != 0 {
                 let ms = &*(l_param as *const MSLLHOOKSTRUCT);
-                if ms.dw_extra_info == super::LR_WIN_INPUT_EXTRA_MAGIC {
+                // Allow synthetic remote input injected via SendInput (compare 32-bit truncated tag
+                // AND injected flag because Windows kernel truncates ExtraInformation to ULONG).
+                let is_remote = (ms.flags & LLMHF_INJECTED) != 0
+                    && (ms.dw_extra_info as u32) == (super::LR_WIN_INPUT_EXTRA_MAGIC as u32);
+                if is_remote {
                     return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
                 }
-                // In Hint mode, allow local pointer movement and clicks on the "Exit Control" button.
+                // In Hint mode, allow local cursor hover and clicks on the "Exit Control" button.
                 if PRIVACY_MODE.load(Ordering::SeqCst) == 0 {
-                    if w_param == WM_MOUSEMOVE as usize {
-                        return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
-                    }
                     let b_hwnd = BUTTON_HWND_ATOMIC.load(Ordering::SeqCst);
+                    let mut in_btn = false;
                     if b_hwnd != 0 {
                         let mut rc = RECT {
                             left: 0,
@@ -2276,12 +2523,49 @@ mod win_privacy {
                         };
                         if GetWindowRect(b_hwnd as *mut c_void, &mut rc) != 0
                             && ms.pt.x >= rc.left
-                            && ms.pt.x <= rc.right
+                            && ms.pt.x < rc.right
                             && ms.pt.y >= rc.top
-                            && ms.pt.y <= rc.bottom
+                            && ms.pt.y < rc.bottom
                         {
-                            return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
+                            in_btn = true;
                         }
+                    }
+                    if BTN_CLICK_THROUGH.load(Ordering::SeqCst) {
+                        match w_param as u32 {
+                            WM_MOUSEMOVE => {
+                                if BTN_HOVERED.swap(in_btn, Ordering::SeqCst) != in_btn
+                                    && b_hwnd != 0
+                                {
+                                    InvalidateRect(b_hwnd as *mut c_void, std::ptr::null(), 0);
+                                }
+                                return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
+                            }
+                            WM_LBUTTONDOWN => {
+                                if in_btn {
+                                    BTN_LOCAL_DOWN.store(true, Ordering::SeqCst);
+                                }
+                                return 1;
+                            }
+                            WM_LBUTTONUP => {
+                                if BTN_LOCAL_DOWN.swap(false, Ordering::SeqCst) && in_btn {
+                                    if b_hwnd != 0 {
+                                        let _ = PostMessageW(
+                                            b_hwnd as *mut c_void,
+                                            WM_PRIVACY_EMERGENCY_EXIT,
+                                            0,
+                                            0,
+                                        );
+                                    } else {
+                                        trigger_emergency_exit();
+                                    }
+                                }
+                                return 1;
+                            }
+                            _ => return 1,
+                        }
+                    }
+                    if w_param == WM_MOUSEMOVE as usize || in_btn {
+                        return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
                     }
                 }
                 return 1;
@@ -2378,6 +2662,8 @@ mod win_privacy {
         l_param: isize,
     ) -> isize {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+            WM_NCHITTEST => HTTRANSPARENT,
+            WM_MOUSEACTIVATE => MA_NOACTIVATEANDEAT,
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -2498,6 +2784,7 @@ mod win_privacy {
                 let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
                 let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(GetSystemMetrics(SM_CXSCREEN));
                 let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(GetSystemMetrics(SM_CYSCREEN));
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
@@ -2505,7 +2792,7 @@ mod win_privacy {
                     vy,
                     vw,
                     vh,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
                 let b_hwnd = BUTTON_HWND_ATOMIC.load(Ordering::SeqCst);
                 if b_hwnd != 0 {
@@ -2545,6 +2832,17 @@ mod win_privacy {
         l_param: isize,
     ) -> isize {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
+            WM_NCHITTEST => {
+                if BTN_CLICK_THROUGH.load(Ordering::SeqCst) {
+                    return HTTRANSPARENT;
+                }
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_PRIVACY_EMERGENCY_EXIT => {
+                trigger_emergency_exit();
+                0
+            }
             WM_SETCURSOR => {
                 let cursor = LoadCursorW(std::ptr::null_mut(), IDC_HAND as *const u16);
                 if !cursor.is_null() {
@@ -2573,27 +2871,21 @@ mod win_privacy {
             }
             WM_LBUTTONDOWN => {
                 // Ignore synthetic remote clicks so only the local user can exit privacy mode.
-                if GetMessageExtraInfo() == super::LR_WIN_INPUT_EXTRA_MAGIC {
+                if (GetMessageExtraInfo() as u32) == (super::LR_WIN_INPUT_EXTRA_MAGIC as u32) {
                     return 0;
                 }
                 BTN_LOCAL_DOWN.store(true, Ordering::SeqCst);
                 0
             }
             WM_LBUTTONUP => {
-                if GetMessageExtraInfo() == super::LR_WIN_INPUT_EXTRA_MAGIC {
+                if (GetMessageExtraInfo() as u32) == (super::LR_WIN_INPUT_EXTRA_MAGIC as u32) {
                     BTN_LOCAL_DOWN.store(false, Ordering::SeqCst);
                     return 0;
                 }
                 if !BTN_LOCAL_DOWN.swap(false, Ordering::SeqCst) {
                     return 0;
                 }
-                let cb = EMERGENCY_EXIT_CB.lock().take();
-                thread::spawn(move || {
-                    let _ = disable();
-                    if let Some(f) = cb {
-                        f();
-                    }
-                });
+                trigger_emergency_exit();
                 0
             }
             WM_PAINT => {
@@ -2638,7 +2930,14 @@ mod win_privacy {
 
     pub fn set_mode(mode: i32) {
         let normalized = if mode == 1 { 1 } else { 0 };
-        PRIVACY_MODE.store(normalized, Ordering::SeqCst);
+        let prev = PRIVACY_MODE.swap(normalized, Ordering::SeqCst);
+        if prev == normalized {
+            return;
+        }
+        if normalized == 1 {
+            BTN_LOCAL_DOWN.store(false, Ordering::SeqCst);
+            BTN_HOVERED.store(false, Ordering::SeqCst);
+        }
         let c_hwnd = CURTAIN_HWND_ATOMIC.load(Ordering::SeqCst);
         if c_hwnd != 0 {
             unsafe {
@@ -2650,9 +2949,28 @@ mod win_privacy {
             unsafe {
                 ShowWindowAsync(
                     b_hwnd as *mut c_void,
-                    if normalized == 1 { SW_HIDE } else { SW_SHOW },
+                    if normalized == 1 {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
                 );
             }
+        }
+        // Offload backlight adjustment off the UI thread and adjust already-saved handles/WMI
+        // instances without restoring/re-sampling original brightness values.
+        if c_hwnd != 0 {
+            let _ = thread::Builder::new()
+                .name("lanremote-win-bright".into())
+                .spawn(move || {
+                    let _op_guard = PRIVACY_OP_LOCK.lock();
+                    if CURTAIN_HWND_ATOMIC.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    let full_black = PRIVACY_MODE.load(Ordering::SeqCst) == 1;
+                    let dimmed = unsafe { super::ffi::lr_win_privacy_update_brightness(full_black) };
+                    PRIVACY_STATE.lock().brightness_dimmed = dimmed;
+                });
         }
     }
 
@@ -2675,10 +2993,27 @@ mod win_privacy {
         let handle = thread::Builder::new()
             .name("lanremote-win-privacy".into())
             .spawn(move || unsafe {
+                super::ffi::lr_win_init_dpi_awareness();
                 let mut msg: MSG = zeroed();
                 PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
 
                 let hinst = GetModuleHandleW(std::ptr::null());
+
+                // Install low-level hooks before creating the exit button so we know whether
+                // button_hwnd can be made click-through for remote input while local clicks are
+                // hit-tested inside ll_mouse_proc.
+                let mut kb_hook = std::ptr::null_mut();
+                let mut mouse_hook = std::ptr::null_mut();
+                if block_local_input {
+                    kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hinst, 0);
+                    mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, ll_mouse_proc, hinst, 0);
+                    KB_HOOK_ATOMIC.store(kb_hook as isize, Ordering::SeqCst);
+                    MOUSE_HOOK_ATOMIC.store(mouse_hook as isize, Ordering::SeqCst);
+                }
+                let input_blocked = !kb_hook.is_null() || !mouse_hook.is_null();
+                let btn_click_through = block_local_input && !mouse_hook.is_null();
+                BTN_CLICK_THROUGH.store(btn_click_through, Ordering::SeqCst);
+
                 let curtain_cls = to_wide("LANRemotePrivacyCurtain");
                 let button_cls = to_wide("LANRemotePrivacyExitBtn");
 
@@ -2716,10 +3051,14 @@ mod win_privacy {
 
                 let empty_title = to_wide("");
                 let curtain_hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_NOACTIVATE,
                     curtain_cls.as_ptr(),
                     empty_title.as_ptr(),
-                    WS_POPUP | WS_VISIBLE,
+                    WS_POPUP,
                     vx,
                     vy,
                     vw,
@@ -2730,16 +3069,42 @@ mod win_privacy {
                     std::ptr::null_mut(),
                 );
                 if curtain_hwnd.is_null() {
+                    if !kb_hook.is_null() {
+                        UnhookWindowsHookEx(kb_hook);
+                    }
+                    if !mouse_hook.is_null() {
+                        UnhookWindowsHookEx(mouse_hook);
+                    }
+                    KB_HOOK_ATOMIC.store(0, Ordering::SeqCst);
+                    MOUSE_HOOK_ATOMIC.store(0, Ordering::SeqCst);
+                    BTN_CLICK_THROUGH.store(false, Ordering::SeqCst);
                     let _ = ready_tx.send(None);
                     return;
                 }
                 SetLayeredWindowAttributes(curtain_hwnd, 0, 255, LWA_ALPHA);
                 if SetWindowDisplayAffinity(curtain_hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
                     DestroyWindow(curtain_hwnd);
+                    if !kb_hook.is_null() {
+                        UnhookWindowsHookEx(kb_hook);
+                    }
+                    if !mouse_hook.is_null() {
+                        UnhookWindowsHookEx(mouse_hook);
+                    }
+                    KB_HOOK_ATOMIC.store(0, Ordering::SeqCst);
+                    MOUSE_HOOK_ATOMIC.store(0, Ordering::SeqCst);
+                    BTN_CLICK_THROUGH.store(false, Ordering::SeqCst);
                     let _ = ready_tx.send(None);
                     return;
                 }
-                ShowWindow(curtain_hwnd, SW_SHOW);
+                SetWindowPos(
+                    curtain_hwnd,
+                    HWND_TOPMOST as *mut c_void,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                );
                 UpdateWindow(curtain_hwnd);
 
                 let (ml, mt, mw, mh) = target_monitor_rect(display_id);
@@ -2747,11 +3112,15 @@ mod win_privacy {
                 let btn_h = 46;
                 let btn_x = ml + (mw - btn_w) / 2;
                 let btn_y = mt + (mh - 250) / 2 + 250 - 26 - btn_h;
+                let mut btn_ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+                if btn_click_through {
+                    btn_ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                }
                 let button_hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    btn_ex,
                     button_cls.as_ptr(),
                     empty_title.as_ptr(),
-                    WS_POPUP | WS_VISIBLE,
+                    WS_POPUP,
                     btn_x,
                     btn_y,
                     btn_w,
@@ -2762,25 +3131,23 @@ mod win_privacy {
                     std::ptr::null_mut(),
                 );
                 if !button_hwnd.is_null() {
+                    if btn_click_through {
+                        SetLayeredWindowAttributes(button_hwnd, 0, 255, LWA_ALPHA);
+                    }
                     SetWindowDisplayAffinity(button_hwnd, WDA_EXCLUDEFROMCAPTURE);
-                    let show_cmd = if PRIVACY_MODE.load(Ordering::SeqCst) == 1 {
-                        SW_HIDE
-                    } else {
-                        SW_SHOW
-                    };
-                    ShowWindow(button_hwnd, show_cmd);
-                    UpdateWindow(button_hwnd);
+                    if PRIVACY_MODE.load(Ordering::SeqCst) == 0 {
+                        SetWindowPos(
+                            button_hwnd,
+                            HWND_TOPMOST as *mut c_void,
+                            btn_x,
+                            btn_y,
+                            btn_w,
+                            btn_h,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                        );
+                        UpdateWindow(button_hwnd);
+                    }
                 }
-
-                let mut kb_hook = std::ptr::null_mut();
-                let mut mouse_hook = std::ptr::null_mut();
-                if block_local_input {
-                    kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hinst, 0);
-                    mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, ll_mouse_proc, hinst, 0);
-                    KB_HOOK_ATOMIC.store(kb_hook as isize, Ordering::SeqCst);
-                    MOUSE_HOOK_ATOMIC.store(mouse_hook as isize, Ordering::SeqCst);
-                }
-                let input_blocked = !kb_hook.is_null() || !mouse_hook.is_null();
 
                 CURTAIN_HWND_ATOMIC.store(curtain_hwnd as isize, Ordering::SeqCst);
                 BUTTON_HWND_ATOMIC.store(button_hwnd as isize, Ordering::SeqCst);
@@ -2807,6 +3174,9 @@ mod win_privacy {
                 MOUSE_HOOK_ATOMIC.store(0, Ordering::SeqCst);
                 CURTAIN_HWND_ATOMIC.store(0, Ordering::SeqCst);
                 BUTTON_HWND_ATOMIC.store(0, Ordering::SeqCst);
+                BTN_HOVERED.store(false, Ordering::SeqCst);
+                BTN_LOCAL_DOWN.store(false, Ordering::SeqCst);
+                BTN_CLICK_THROUGH.store(false, Ordering::SeqCst);
             })
             .map_err(|e| PlatformError::Privacy(format!("failed to spawn privacy thread: {e}")))?;
 
@@ -2825,7 +3195,6 @@ mod win_privacy {
         st.active = true;
         st.brightness_dimmed = brightness_dimmed;
         st.local_input_blocked = input_blocked;
-        st.display_id = display_id;
         st.thread_id = tid;
         st.thread = Some(handle);
         st.curtain_hwnd = c_hwnd;
@@ -2860,6 +3229,9 @@ mod win_privacy {
         *EMERGENCY_EXIT_CB.lock() = None;
         CURTAIN_HWND_ATOMIC.store(0, Ordering::SeqCst);
         BUTTON_HWND_ATOMIC.store(0, Ordering::SeqCst);
+        BTN_HOVERED.store(false, Ordering::SeqCst);
+        BTN_LOCAL_DOWN.store(false, Ordering::SeqCst);
+        BTN_CLICK_THROUGH.store(false, Ordering::SeqCst);
 
         unsafe {
             if b_hwnd != 0 {
@@ -2905,6 +3277,10 @@ mod win_tray {
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 101;
     const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 102;
+    pub(super) const WM_TRAY_ACTIVATE: u32 = WM_APP + 103;
+    pub(super) const TRAY_WINDOW_CLASS: &str = "LANRemoteTrayWindow";
+    pub(super) const TRAY_WINDOW_TITLE: &str = "LANRemote Tray";
+    const MSGFLT_ALLOW: u32 = 1;
     const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
     const WM_QUIT: u32 = 0x0012;
@@ -3018,7 +3394,7 @@ mod win_tray {
         fn DestroyMenu(h_menu: *mut c_void) -> i32;
         fn GetCursorPos(lp_point: *mut POINT) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
-        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn ShowWindowAsync(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: isize) -> i32;
@@ -3046,6 +3422,12 @@ mod win_tray {
             flags: u32,
         ) -> *mut c_void;
         fn DestroyIcon(h_icon: *mut c_void) -> i32;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: *mut c_void,
+            message: u32,
+            action: u32,
+            p_change_filter_struct: *mut c_void,
+        ) -> i32;
     }
 
     type TrayCb = Arc<dyn Fn(TrayEvent) + Send + Sync + 'static>;
@@ -3085,7 +3467,7 @@ mod win_tray {
                 let name = String::from_utf16_lossy(&cls[..len as usize]);
                 if matches!(
                     name.as_str(),
-                    "LANRemotePrivacyCurtain" | "LANRemotePrivacyExitBtn" | "LANRemoteTrayWindow"
+                    "LANRemotePrivacyCurtain" | "LANRemotePrivacyExitBtn" | TRAY_WINDOW_CLASS
                 ) {
                     return 1;
                 }
@@ -3117,9 +3499,9 @@ mod win_tray {
         if !hwnd.is_null() {
             unsafe {
                 if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindowAsync(hwnd, SW_RESTORE);
                 } else {
-                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindowAsync(hwnd, SW_SHOW);
                 }
                 SetForegroundWindow(hwnd);
             }
@@ -3132,7 +3514,7 @@ mod win_tray {
         if !hwnd.is_null() {
             unsafe {
                 if IsWindowVisible(hwnd) == 0 {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
                 }
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
@@ -3211,6 +3593,13 @@ mod win_tray {
                         cb(TrayEvent::Quit);
                     }
                     wake_main_window_for_quit_win();
+                }
+                0
+            }
+            WM_TRAY_ACTIVATE => {
+                activate_main_window_win();
+                if let Some(cb) = TRAY_CB.lock().clone() {
+                    cb(TrayEvent::ShowWindow);
                 }
                 0
             }
@@ -3300,7 +3689,7 @@ mod win_tray {
                 PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
 
                 let hinst = GetModuleHandleW(std::ptr::null());
-                let cls = to_wide("LANRemoteTrayWindow");
+                let cls = to_wide(TRAY_WINDOW_CLASS);
                 let wc = WNDCLASSW {
                     style: 0,
                     lpfn_wnd_proc: Some(tray_wnd_proc),
@@ -3315,7 +3704,7 @@ mod win_tray {
                 };
                 let _ = RegisterClassW(&wc);
 
-                let title = to_wide("LANRemote Tray");
+                let title = to_wide(TRAY_WINDOW_TITLE);
                 let hwnd = CreateWindowExW(
                     0,
                     cls.as_ptr(),
@@ -3334,6 +3723,13 @@ mod win_tray {
                     let _ = ready_tx.send(None);
                     return;
                 }
+                // Allow a non-elevated second launch to wake an elevated running instance.
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    WM_TRAY_ACTIVATE,
+                    MSGFLT_ALLOW,
+                    std::ptr::null_mut(),
+                );
 
                 // Prefer the embedded EXE icon resource ("IDI_ICON1" from build.rs).
                 let mut owns_icon = true;
@@ -3405,12 +3801,109 @@ mod win_tray {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win_single_instance {
+    use super::win32_common::{to_wide, PostMessageW};
+    use super::win_tray;
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    // Session-local namespace keeps one GUI instance per interactive/RDP user session.
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\LANRemote_SingleInstance_GUI_v1";
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+
+    /// RAII handle keeping the per-session GUI single-instance mutex alive for the process lifetime.
+    pub struct WinSingleInstanceGuard {
+        handle: isize,
+    }
+
+    impl Drop for WinSingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.handle as *mut c_void);
+                }
+                self.handle = 0;
+            }
+        }
+    }
+
+    fn notify_existing_gui_instance() {
+        let cls = to_wide(win_tray::TRAY_WINDOW_CLASS);
+        let title = to_wide(win_tray::TRAY_WINDOW_TITLE);
+        for _ in 0..50 {
+            let hwnd = unsafe { FindWindowW(cls.as_ptr(), title.as_ptr()) };
+            if !hwnd.is_null() {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid != 0 {
+                        let _ = AllowSetForegroundWindow(pid);
+                    }
+                    let _ = PostMessageW(hwnd, win_tray::WM_TRAY_ACTIVATE, 0, 0);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Acquire the Windows GUI single-instance mutex.
+    /// Returns `None` if another GUI instance is already running (after signaling it to activate).
+    pub fn acquire_gui_single_instance() -> Option<WinSingleInstanceGuard> {
+        let name = to_wide(SINGLE_INSTANCE_MUTEX);
+        let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        if !handle.is_null() && err != ERROR_ALREADY_EXISTS {
+            return Some(WinSingleInstanceGuard {
+                handle: handle as isize,
+            });
+        }
+        if err == ERROR_ALREADY_EXISTS || (handle.is_null() && err == ERROR_ACCESS_DENIED) {
+            if !handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+            notify_existing_gui_instance();
+            return None;
+        }
+        // Fail open on unexpected OS error so the app remains launchable.
+        Some(WinSingleInstanceGuard { handle: 0 })
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win_single_instance::{acquire_gui_single_instance, WinSingleInstanceGuard};
+
 #[cfg(test)]
 mod tests {
     use super::clipboard_codec::{
         decode_dropfiles_utf16, dib_to_png, encode_dropfiles_utf16, png_to_dib,
     };
-    use super::{neg_stick_i16, LR_WIN_INPUT_EXTRA_MAGIC};
+    use super::{bgra_to_rgba_opaque, neg_stick_i16, LR_WIN_INPUT_EXTRA_MAGIC};
+    use crate::codec_fallback::{RgbaLz4Decoder, RgbaLz4Encoder};
+    use crate::traits::VideoDecoder;
+    use lanremote_protocol::VideoCodec;
     use std::path::PathBuf;
 
     #[test]
@@ -3481,5 +3974,90 @@ mod tests {
         assert_eq!(neg_stick_i16(0), 0);
         assert_eq!(neg_stick_i16(-12345), 12345);
         assert_ne!(LR_WIN_INPUT_EXTRA_MAGIC, 0);
+        assert!(LR_WIN_INPUT_EXTRA_MAGIC <= u32::MAX as usize);
+    }
+
+    #[test]
+    fn nv12_pool_packs_256_aligned_strides_and_reuses_buffers() {
+        use super::{fill_nv12_from_pool, NV12_POOL_CAP};
+        use crate::traits::CpuNv12Frame;
+        use std::sync::Arc;
+
+        let mut pool: Vec<Arc<CpuNv12Frame>> = Vec::new();
+        let w = 10u32;
+        let h = 4u32;
+        let src_y_stride = 16u32;
+        let src_uv_stride = 16u32;
+        let mut src_y = vec![0u8; (src_y_stride * h) as usize];
+        let mut src_uv = vec![0u8; (src_uv_stride * (h / 2)) as usize];
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                src_y[r * src_y_stride as usize + c] = (r * 16 + c + 1) as u8;
+            }
+        }
+        for r in 0..(h / 2) as usize {
+            for c in 0..w as usize {
+                src_uv[r * src_uv_stride as usize + c] = (100 + r * 16 + c) as u8;
+            }
+        }
+
+        let f1 = fill_nv12_from_pool(&mut pool, &src_y, src_y_stride, &src_uv, src_uv_stride, w, h)
+            .expect("first frame");
+        assert_eq!(f1.y_stride, 256);
+        assert_eq!(f1.uv_stride, 256);
+        assert_eq!(f1.y_plane[0..w as usize], src_y[0..w as usize]);
+        assert_eq!(
+            f1.y_plane[256..256 + w as usize],
+            src_y[src_y_stride as usize..src_y_stride as usize + w as usize]
+        );
+        assert_eq!(f1.uv_plane[0..w as usize], src_uv[0..w as usize]);
+
+        // Release consumer handle so slot 0 becomes recyclable.
+        let p1 = Arc::as_ptr(&f1);
+        drop(f1);
+        let f2 = fill_nv12_from_pool(&mut pool, &src_y, src_y_stride, &src_uv, src_uv_stride, w, h)
+            .expect("reused frame");
+        assert_eq!(Arc::as_ptr(&f2), p1);
+
+        // Hold multiple frames alive to verify bounded pool growth.
+        let f3 = fill_nv12_from_pool(&mut pool, &src_y, src_y_stride, &src_uv, src_uv_stride, w, h)
+            .expect("second slot");
+        let f4 = fill_nv12_from_pool(&mut pool, &src_y, src_y_stride, &src_uv, src_uv_stride, w, h)
+            .expect("third slot");
+        let f5 = fill_nv12_from_pool(&mut pool, &src_y, src_y_stride, &src_uv, src_uv_stride, w, h)
+            .expect("overflow fresh allocation");
+        assert_eq!(pool.len(), NV12_POOL_CAP);
+        assert!(!Arc::ptr_eq(&f2, &f3));
+        assert!(!Arc::ptr_eq(&f3, &f4));
+        assert!(!Arc::ptr_eq(&f4, &f5));
+    }
+
+    #[test]
+    fn bgra_to_rgba_and_lz4_fallback_roundtrip() {
+        let bgra = vec![
+            10, 20, 30, 0,   // B, G, R, A=0 -> R=30, G=20, B=10, A=255
+            200, 100, 50, 128,
+            0, 0, 255, 255,
+            255, 0, 0, 0,
+        ];
+        let rgba = bgra_to_rgba_opaque(&bgra);
+        assert_eq!(
+            rgba,
+            vec![
+                30, 20, 10, 255,
+                50, 100, 200, 255,
+                255, 0, 0, 255,
+                0, 0, 255, 255,
+            ]
+        );
+        let pkt = RgbaLz4Encoder::new()
+            .encode_rgba(2, 2, 42, &rgba)
+            .expect("lz4 encode");
+        assert_eq!(pkt.codec, VideoCodec::RgbaLz4);
+        let decoded = RgbaLz4Decoder::new()
+            .decode(pkt.codec, pkt.width, pkt.height, pkt.pts_us, &pkt.data)
+            .expect("lz4 decode")
+            .expect("lz4 frame");
+        assert_eq!(decoded.to_rgba().as_deref(), Some(rgba.as_slice()));
     }
 }

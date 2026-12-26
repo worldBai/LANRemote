@@ -193,25 +193,23 @@ bool lr_win_input_mouse_button(uint32_t display_id, float norm_x, float norm_y, 
     DWORD bflags = 0, bdata = 0;
     if (!fill_mouse_button_flags(button, pressed, &bflags, &bdata)) return false;
 
-    INPUT inps[2] = {};
-    inps[0].type = INPUT_MOUSE;
-    inps[0].mi.dx = ax;
-    inps[0].mi.dy = ay;
-    inps[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    inps[0].mi.dwExtraInfo = (ULONG_PTR)LR_WIN_INPUT_EXTRA_MAGIC;
+    // Combine move and button transition into one atomic INPUT so concurrent
+    // MouseMoveCoalescer events cannot interleave between positioning and clicking.
+    INPUT inp = {};
+    inp.type = INPUT_MOUSE;
+    inp.mi.dx = ax;
+    inp.mi.dy = ay;
+    inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | bflags;
+    inp.mi.mouseData = bdata;
+    inp.mi.dwExtraInfo = (ULONG_PTR)LR_WIN_INPUT_EXTRA_MAGIC;
 
-    inps[1].type = INPUT_MOUSE;
-    inps[1].mi.dwFlags = bflags;
-    inps[1].mi.mouseData = bdata;
-    inps[1].mi.dwExtraInfo = (ULONG_PTR)LR_WIN_INPUT_EXTRA_MAGIC;
-
-    UINT sent = SendInput(2, inps, sizeof(INPUT));
-    if (button >= 0 && button < 5) {
+    UINT sent = SendInput(1, &inp, sizeof(INPUT));
+    if (button >= 0 && button < 5 && (sent == 1 || !pressed)) {
         AcquireSRWLockExclusive(&g_input_lock);
         g_held_mouse_btn[button] = pressed ? 1 : 0;
         ReleaseSRWLockExclusive(&g_input_lock);
     }
-    return sent > 0;
+    return sent == 1;
 }
 
 bool lr_win_input_mouse_move_relative(float dx, float dy) {
@@ -253,7 +251,7 @@ bool lr_win_input_mouse_button_relative(int32_t button, bool pressed) {
     inp.mi.dwExtraInfo = (ULONG_PTR)LR_WIN_INPUT_EXTRA_MAGIC;
 
     UINT sent = SendInput(1, &inp, sizeof(INPUT));
-    if (button >= 0 && button < 5) {
+    if (button >= 0 && button < 5 && (sent == 1 || !pressed)) {
         AcquireSRWLockExclusive(&g_input_lock);
         g_held_mouse_btn[button] = pressed ? 1 : 0;
         ReleaseSRWLockExclusive(&g_input_lock);

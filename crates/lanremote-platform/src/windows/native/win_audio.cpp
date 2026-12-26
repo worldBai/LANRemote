@@ -7,7 +7,7 @@
 
 static const uint32_t LR_AUDIO_RATE = 48000;
 static const uint16_t LR_AUDIO_CHANNELS = 2;
-static const uint32_t LR_AUDIO_CHUNK_FRAMES = 480; // 10 ms stereo frames
+static const uint32_t LR_AUDIO_CHUNK_FRAMES = 240; // 5 ms stereo frames (lossless PCM16 fits QUIC MTU)
 
 static void fill_wfx_48k_stereo_i16(WAVEFORMATEX *wfx) {
     memset(wfx, 0, sizeof(*wfx));
@@ -21,7 +21,7 @@ static void fill_wfx_48k_stereo_i16(WAVEFORMATEX *wfx) {
 }
 
 // ============================================================================
-// WASAPI Loopback Audio Capture (48kHz stereo i16, 480-frame chunks)
+// WASAPI Loopback Audio Capture (48kHz stereo i16, 240-frame chunks)
 // ============================================================================
 
 struct LRWinAudioCapture {
@@ -66,13 +66,15 @@ static DWORD WINAPI audio_capture_thread(LPVOID param) {
         if (SUCCEEDED(hr)) {
             hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
         }
+        bool use_event = false;
         if (SUCCEEDED(hr)) {
-            // 20 ms buffer in 100-ns units
-            REFERENCE_TIME buf_dur = 200000;
+            // Prefer 10 ms buffer (100-ns units); fall back to 20 ms before polling mode.
+            REFERENCE_TIME buf_dur = 100000;
             DWORD base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             if (data_event) {
+                ResetEvent(data_event);
                 hr = client->Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -82,17 +84,43 @@ static DWORD WINAPI audio_capture_thread(LPVOID param) {
                     nullptr
                 );
                 if (FAILED(hr)) {
-                    // IAudioClient cannot be re-initialized in place; re-activate before polling fallback.
+                    // IAudioClient cannot be re-initialized in place; re-activate before retrying.
+                    buf_dur = 200000;
                     SafeRelease(client);
                     hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
                     if (SUCCEEDED(hr)) {
-                        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, buf_dur, 0, &wfx, nullptr);
+                        hr = client->Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            buf_dur,
+                            0,
+                            &wfx,
+                            nullptr
+                        );
                     }
-                } else {
+                }
+                if (SUCCEEDED(hr)) {
                     hr = client->SetEventHandle(data_event);
+                    if (SUCCEEDED(hr)) {
+                        use_event = true;
+                    }
+                }
+                if (FAILED(hr)) {
+                    SafeRelease(client);
+                    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
+                    if (SUCCEEDED(hr)) {
+                        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 200000, 0, &wfx, nullptr);
+                    }
                 }
             } else {
                 hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, buf_dur, 0, &wfx, nullptr);
+                if (FAILED(hr)) {
+                    SafeRelease(client);
+                    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
+                    if (SUCCEEDED(hr)) {
+                        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 200000, 0, &wfx, nullptr);
+                    }
+                }
             }
         }
         if (SUCCEEDED(hr)) {
@@ -105,10 +133,11 @@ static DWORD WINAPI audio_capture_thread(LPVOID param) {
 
         if (started) {
             HANDLE waits[2] = { cap->stop_event, data_event };
-            DWORD n_waits = data_event ? 2 : 1;
+            DWORD n_waits = use_event ? 2 : 1;
+            DWORD wait_ms = use_event ? 30 : 5;
 
             while (InterlockedCompareExchange(&cap->running, 1, 1) == 1) {
-                DWORD w = WaitForMultipleObjects(n_waits, waits, FALSE, 10);
+                DWORD w = WaitForMultipleObjects(n_waits, waits, FALSE, wait_ms);
                 if (w == WAIT_OBJECT_0) break;
 
                 bool invalidated = false;
@@ -126,7 +155,7 @@ static DWORD WINAPI audio_capture_thread(LPVOID param) {
                     UINT32 frames = 0;
                     DWORD flags = 0;
                     hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
                         invalidated = true;
                         break;
                     }
@@ -224,7 +253,7 @@ bool lr_win_audio_capture_stop(LRWinAudioCapture *cap) {
 // ============================================================================
 
 static const size_t LR_PLAYER_RING_SAMPLES = 48000;      // 500 ms stereo capacity
-static const size_t LR_PLAYER_MAX_LATENCY_SAMPLES = 5760; // ~60 ms cap
+static const size_t LR_PLAYER_MAX_LATENCY_SAMPLES = 2880; // 30 ms cap (1440 stereo frames)
 
 struct LRWinAudioPlayer {
     SRWLOCK lock;
@@ -284,16 +313,36 @@ static DWORD WINAPI audio_player_thread(LPVOID param) {
         if (SUCCEEDED(hr)) {
             hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
         }
+        bool use_event = false;
         if (SUCCEEDED(hr)) {
-            REFERENCE_TIME buf_dur = 200000; // 20 ms
-            DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                          AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            // Prefer 10 ms buffer (100-ns units); fall back to 20 ms if rejected.
+            REFERENCE_TIME buf_dur = 100000;
+            DWORD base_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                               AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             if (data_event) {
-                flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                ResetEvent(data_event);
             }
+            DWORD flags = base_flags | (data_event ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0);
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_dur, 0, &wfx, nullptr);
+            if (FAILED(hr)) {
+                SafeRelease(client);
+                hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
+                if (SUCCEEDED(hr)) {
+                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wfx, nullptr);
+                }
+            }
             if (SUCCEEDED(hr) && data_event) {
                 hr = client->SetEventHandle(data_event);
+                if (SUCCEEDED(hr)) {
+                    use_event = true;
+                }
+            }
+            if (FAILED(hr) && data_event) {
+                SafeRelease(client);
+                hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client);
+                if (SUCCEEDED(hr)) {
+                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 200000, 0, &wfx, nullptr);
+                }
             }
         }
         if (SUCCEEDED(hr)) {
@@ -314,21 +363,22 @@ static DWORD WINAPI audio_player_thread(LPVOID param) {
 
         if (started) {
             HANDLE waits[2] = { player->stop_event, data_event };
-            DWORD n_waits = data_event ? 2 : 1;
+            DWORD n_waits = use_event ? 2 : 1;
+            DWORD wait_ms = use_event ? 10 : 4;
             while (InterlockedCompareExchange(&player->running, 1, 1) == 1) {
-                DWORD w = WaitForMultipleObjects(n_waits, waits, FALSE, 20);
+                DWORD w = WaitForMultipleObjects(n_waits, waits, FALSE, wait_ms);
                 if (w == WAIT_OBJECT_0) break;
 
                 UINT32 padding = 0;
                 hr = client->GetCurrentPadding(&padding);
-                if (hr == AUDCLNT_E_DEVICE_INVALIDATED) break;
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) break;
                 if (FAILED(hr)) continue;
 
                 if (padding >= buffer_frames) continue;
                 UINT32 avail_frames = buffer_frames - padding;
                 BYTE *out_buf = nullptr;
                 hr = render->GetBuffer(avail_frames, &out_buf);
-                if (hr == AUDCLNT_E_DEVICE_INVALIDATED) break;
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) break;
                 if (FAILED(hr) || !out_buf) continue;
 
                 size_t want_samples = (size_t)avail_frames * LR_AUDIO_CHANNELS;

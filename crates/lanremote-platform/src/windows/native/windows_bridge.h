@@ -9,9 +9,11 @@
 extern "C" {
 #endif
 
-// Magic dwExtraInfo tag embedded in synthetic SendInput events so the privacy
+// Magic 32-bit dwExtraInfo tag embedded in synthetic SendInput events so the privacy
 // low-level input hooks can distinguish remote control input from local input.
-#define LR_WIN_INPUT_EXTRA_MAGIC 0x4C52494E50555431ULL
+// Must fit in 32 bits because Windows kernel MOUSE_INPUT_DATA / KEYBOARD_INPUT_DATA
+// stores ExtraInformation as a 32-bit ULONG and truncates upper bits on 64-bit Windows.
+#define LR_WIN_INPUT_EXTRA_MAGIC 0x4C52494EUL
 
 typedef struct {
     uint32_t display_id;
@@ -48,6 +50,11 @@ typedef struct {
     int16_t right_stick_y;
 } LRWinGamepadState;
 
+// Encoded packet codec identifiers passed to LRWinEncodedPacketCb.
+#define LR_WIN_CODEC_H264     1
+#define LR_WIN_CODEC_RAW_BGRA 2
+#define LR_WIN_CODEC_H265     3
+
 typedef void (*LRWinEncodedPacketCb)(
     void *ctx,
     const uint8_t *data,
@@ -56,7 +63,7 @@ typedef void (*LRWinEncodedPacketCb)(
     uint32_t height,
     uint64_t pts_us,
     bool is_keyframe,
-    bool is_hevc
+    uint8_t codec_id
 );
 
 typedef void (*LRWinDecodedNv12Cb)(
@@ -89,8 +96,9 @@ bool lr_win_restore_display_mode(uint32_t display_id);
 void lr_win_restore_all_display_modes(void);
 bool lr_win_get_display_rect(uint32_t display_id, int32_t *left, int32_t *top, int32_t *right, int32_t *bottom);
 
-// Privacy DDC/CI brightness
+// Privacy backlight dimming (DDC/CI + laptop WMI)
 bool lr_win_privacy_dim_brightness(uint32_t display_id, bool full_black);
+bool lr_win_privacy_update_brightness(bool full_black);
 void lr_win_privacy_restore_brightness(void);
 
 // Input injection (button: 0=Left, 1=Right, 2=Middle, 3=Back, 4=Forward)
@@ -125,6 +133,7 @@ LRWinCaptureSession *lr_win_capture_start(
 );
 const char *lr_win_capture_encoder_name(const LRWinCaptureSession *sess);
 bool lr_win_capture_is_hevc(const LRWinCaptureSession *sess);
+uint8_t lr_win_capture_active_codec(const LRWinCaptureSession *sess);
 bool lr_win_capture_reconfigure(
     LRWinCaptureSession *sess,
     uint32_t display_id,
@@ -147,6 +156,9 @@ LRWinVideoDecoder *lr_win_decoder_create_nv12(
     void *ctx
 );
 const char *lr_win_decoder_name(const LRWinVideoDecoder *dec);
+const char *lr_win_decoder_debug_info(const LRWinVideoDecoder *dec);
+uint32_t lr_win_decoder_last_emit_path(const LRWinVideoDecoder *dec);
+uint64_t lr_win_decoder_last_copy_us(const LRWinVideoDecoder *dec);
 bool lr_win_decoder_decode_annexb(
     LRWinVideoDecoder *dec,
     const uint8_t *data,

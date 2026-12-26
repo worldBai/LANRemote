@@ -4,7 +4,11 @@
 #include <dxgi1_2.h>
 #include <physicalmonitorenumerationapi.h>
 #include <highlevelmonitorconfigurationapi.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <WbemIdl.h>
 #include <math.h>
+#include <wchar.h>
 
 static volatile LONG g_win_nvenc_preset = 0; // 0=P1, 1=P2, 2=P4, 3=P6
 static volatile LONG64 g_win_nvenc_cfg_gen = 0;
@@ -407,47 +411,129 @@ bool lr_win_set_display_mode(
     uint32_t height,
     uint32_t refresh_hz
 ) {
+    if (width == 0 || height == 0) return false;
     wchar_t dev[32] = {};
     if (!lr_win_get_display_device_name(display_id, dev, nullptr, nullptr)) {
         return false;
     }
 
+    DEVMODEW cur = {};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &cur)) {
+        return false;
+    }
+    DWORD cur_hz = cur.dmDisplayFrequency > 1 ? cur.dmDisplayFrequency : 60;
+    DWORD want_hz = refresh_hz > 0 ? refresh_hz : cur_hz;
+    bool has_cur_orient = (cur.dmFields & DM_DISPLAYORIENTATION) != 0;
+
+    auto orient_ok = [&](const DEVMODEW &m) -> bool {
+        return !(has_cur_orient && (m.dmFields & DM_DISPLAYORIENTATION)) ||
+               m.dmDisplayOrientation == cur.dmDisplayOrientation;
+    };
+
     DEVMODEW best = {};
     bool found = false;
     int64_t best_hz_diff = 1000000;
-    DWORD target_hz = refresh_hz;
+    int64_t best_hz = -1;
 
+    // Pass 1: exact (width, height) match from EDID modes that pass CDS_TEST.
+    bool best_prog = false;
     DEVMODEW dm = {};
     dm.dmSize = sizeof(dm);
     for (DWORD i = 0; EnumDisplaySettingsExW(dev, i, &dm, 0); i++) {
-        if (dm.dmBitsPerPel >= 32 && dm.dmPelsWidth == width && dm.dmPelsHeight == height) {
-            DWORD hz = dm.dmDisplayFrequency > 1 ? dm.dmDisplayFrequency : 60;
-            int64_t diff = target_hz > 0
-                ? ((hz > target_hz) ? (int64_t)(hz - target_hz) : (int64_t)(target_hz - hz))
-                : -(int64_t)hz; // Pick highest refresh when unspecified.
-            if (!found || diff < best_hz_diff) {
+        if (dm.dmBitsPerPel >= 32 &&
+            dm.dmPelsWidth == width &&
+            dm.dmPelsHeight == height &&
+            orient_ok(dm)) {
+            int64_t hz = dm.dmDisplayFrequency > 1 ? (int64_t)dm.dmDisplayFrequency : 60;
+            int64_t diff = llabs(hz - (int64_t)want_hz);
+            bool prog = (dm.dmDisplayFlags & DM_INTERLACED) == 0;
+            bool better = !found ||
+                diff < best_hz_diff ||
+                (diff == best_hz_diff && (prog != best_prog ? prog : hz > best_hz));
+            if (better &&
+                ChangeDisplaySettingsExW(dev, &dm, nullptr, CDS_TEST, nullptr) == DISP_CHANGE_SUCCESSFUL) {
                 found = true;
                 best = dm;
                 best_hz_diff = diff;
+                best_hz = hz;
+                best_prog = prog;
             }
         }
+        dm = {};
         dm.dmSize = sizeof(dm);
     }
 
+    // Pass 2: synthetic exact mode (preserves custom/virtual display modes when accepted).
     if (!found) {
-        DEVMODEW cur = {};
-        cur.dmSize = sizeof(cur);
-        if (!EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &cur)) {
+        DEVMODEW cand = cur;
+        cand.dmPelsWidth = width;
+        cand.dmPelsHeight = height;
+        cand.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        if (refresh_hz > 0) {
+            cand.dmDisplayFrequency = refresh_hz;
+            cand.dmFields |= DM_DISPLAYFREQUENCY;
+        }
+        if (ChangeDisplaySettingsExW(dev, &cand, nullptr, CDS_TEST, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+            best = cand;
+            found = true;
+        }
+    }
+
+    // Pass 3: closest aspect-matched EDID fallback (e.g. MacBook 3342x2160 notched 16:10 -> 2560x1600).
+    if (!found) {
+        double target_aspect = (double)width / (double)height;
+        bool best_fits = false;
+        int64_t best_dim_diff = INT64_MAX;
+        best_hz_diff = INT64_MAX;
+        best_hz = -1;
+
+        dm = {};
+        dm.dmSize = sizeof(dm);
+        for (DWORD i = 0; EnumDisplaySettingsExW(dev, i, &dm, 0); i++) {
+            bool size_ok = (dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600) ||
+                           (dm.dmPelsWidth >= 600 && dm.dmPelsHeight >= 800);
+            if (dm.dmBitsPerPel >= 32 && size_ok && orient_ok(dm)) {
+                double cand_aspect = (double)dm.dmPelsWidth / (double)dm.dmPelsHeight;
+                double aspect_err = fabs(cand_aspect - target_aspect) / target_aspect;
+                if (aspect_err <= 0.08) {
+                    bool fits = (dm.dmPelsWidth <= width && dm.dmPelsHeight <= height);
+                    int64_t dim_diff = llabs((int64_t)dm.dmPelsWidth - (int64_t)width) +
+                                       llabs((int64_t)dm.dmPelsHeight - (int64_t)height);
+                    int64_t hz = dm.dmDisplayFrequency > 1 ? (int64_t)dm.dmDisplayFrequency : 60;
+                    int64_t hz_diff = llabs(hz - (int64_t)want_hz);
+                    bool prog = (dm.dmDisplayFlags & DM_INTERLACED) == 0;
+
+                    bool better = !found ||
+                        (fits != best_fits ? fits :
+                        (dim_diff != best_dim_diff ? dim_diff < best_dim_diff :
+                        (hz_diff != best_hz_diff ? hz_diff < best_hz_diff :
+                        (prog != best_prog ? prog : hz > best_hz))));
+                    if (better &&
+                        ChangeDisplaySettingsExW(dev, &dm, nullptr, CDS_TEST, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                        found = true;
+                        best = dm;
+                        best_fits = fits;
+                        best_dim_diff = dim_diff;
+                        best_hz_diff = hz_diff;
+                        best_hz = hz;
+                        best_prog = prog;
+                    }
+                }
+            }
+            dm = {};
+            dm.dmSize = sizeof(dm);
+        }
+
+        if (!found) {
             return false;
         }
-        best = cur;
-        best.dmPelsWidth = width;
-        best.dmPelsHeight = height;
-        best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-        if (refresh_hz > 0) {
-            best.dmDisplayFrequency = refresh_hz;
-            best.dmFields |= DM_DISPLAYFREQUENCY;
-        }
+    }
+
+    if (cur.dmPelsWidth == best.dmPelsWidth &&
+        cur.dmPelsHeight == best.dmPelsHeight &&
+        cur.dmDisplayFrequency == best.dmDisplayFrequency) {
+        return true;
     }
 
     AcquireSRWLockExclusive(&g_mode_lock);
@@ -501,37 +587,329 @@ void lr_win_restore_all_display_modes(void) {
 }
 
 // ============================================================================
-// Privacy DDC/CI brightness dimming & restoration
+// Privacy brightness dimming (DDC/CI + laptop WMI backlight)
 // ============================================================================
 
 struct SavedBrightness {
     bool valid;
     HANDLE phys_handle;
+    DWORD min_value;
     DWORD orig_value;
+    DWORD max_value;
+};
+
+struct SavedWmiBrightness {
+    bool valid;
+    wchar_t instance_name[256];
+    uint8_t orig_level;
 };
 
 static SRWLOCK g_bright_op_lock = SRWLOCK_INIT;
 static SRWLOCK g_bright_lock = SRWLOCK_INIT;
 static SavedBrightness g_saved_bright[32] = {};
+static SavedWmiBrightness g_saved_wmi_bright[16] = {};
+
+static void escape_wmi_string(const wchar_t *src, wchar_t *dst, size_t dst_cap) {
+    size_t di = 0;
+    if (!dst || dst_cap == 0) return;
+    if (!src) {
+        dst[0] = L'\0';
+        return;
+    }
+    for (size_t si = 0; src[si] != L'\0' && di + 2 < dst_cap; si++) {
+        if (src[si] == L'\\' || src[si] == L'\'') {
+            dst[di++] = L'\\';
+        }
+        dst[di++] = src[si];
+    }
+    dst[di] = L'\0';
+}
+
+static bool wmi_connect_root_wmi(
+    IWbemLocator **loc_out,
+    IWbemServices **svc_out,
+    bool *need_co_uninit
+) {
+    *loc_out = nullptr;
+    *svc_out = nullptr;
+    *need_co_uninit = false;
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        *need_co_uninit = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+
+    hr = CoInitializeSecurity(
+        nullptr,
+        -1,
+        nullptr,
+        nullptr,
+        RPC_C_AUTHN_LEVEL_DEFAULT,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+        nullptr,
+        EOAC_NONE,
+        nullptr
+    );
+    if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
+        if (*need_co_uninit) {
+            CoUninitialize();
+            *need_co_uninit = false;
+        }
+        return false;
+    }
+
+    IWbemLocator *loc = nullptr;
+    hr = CoCreateInstance(
+        CLSID_WbemLocator,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_IWbemLocator,
+        (void **)&loc
+    );
+    if (FAILED(hr) || !loc) {
+        if (*need_co_uninit) {
+            CoUninitialize();
+            *need_co_uninit = false;
+        }
+        return false;
+    }
+
+    BSTR ns = SysAllocString(L"ROOT\\WMI");
+    IWbemServices *svc = nullptr;
+    hr = ns ? loc->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &svc) : E_OUTOFMEMORY;
+    if (ns) SysFreeString(ns);
+    if (FAILED(hr) || !svc) {
+        SafeRelease(loc);
+        if (*need_co_uninit) {
+            CoUninitialize();
+            *need_co_uninit = false;
+        }
+        return false;
+    }
+
+    hr = CoSetProxyBlanket(
+        svc,
+        RPC_C_AUTHN_WINNT,
+        RPC_C_AUTHZ_NONE,
+        nullptr,
+        RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+        nullptr,
+        EOAC_NONE
+    );
+    if (FAILED(hr)) {
+        SafeRelease(svc);
+        SafeRelease(loc);
+        if (*need_co_uninit) {
+            CoUninitialize();
+            *need_co_uninit = false;
+        }
+        return false;
+    }
+
+    *loc_out = loc;
+    *svc_out = svc;
+    return true;
+}
+
+static bool wmi_call_set_brightness(
+    IWbemServices *svc,
+    const wchar_t *instance_name,
+    uint8_t level
+) {
+    if (!svc || !instance_name || !instance_name[0]) return false;
+
+    IWbemClassObject *cls = nullptr;
+    BSTR cls_name = SysAllocString(L"WmiMonitorBrightnessMethods");
+    HRESULT hr = cls_name ? svc->GetObject(cls_name, 0, nullptr, &cls, nullptr) : E_OUTOFMEMORY;
+    if (cls_name) SysFreeString(cls_name);
+    if (FAILED(hr) || !cls) return false;
+
+    IWbemClassObject *in_sig = nullptr;
+    hr = cls->GetMethod(L"WmiSetBrightness", 0, &in_sig, nullptr);
+    SafeRelease(cls);
+    if (FAILED(hr) || !in_sig) return false;
+
+    IWbemClassObject *in_params = nullptr;
+    hr = in_sig->SpawnInstance(0, &in_params);
+    SafeRelease(in_sig);
+    if (FAILED(hr) || !in_params) return false;
+
+    VARIANT v_timeout;
+    VariantInit(&v_timeout);
+    // WMI maps CIM_UINT32 (Timeout) to VT_I4 in COM Automation; VT_UI4 fails with WBEM_E_TYPE_MISMATCH.
+    v_timeout.vt = VT_I4;
+    v_timeout.lVal = 0;
+    hr = in_params->Put(L"Timeout", 0, &v_timeout, 0);
+    VariantClear(&v_timeout);
+
+    if (SUCCEEDED(hr)) {
+        VARIANT v_bright;
+        VariantInit(&v_bright);
+        v_bright.vt = VT_UI1;
+        v_bright.bVal = level;
+        hr = in_params->Put(L"Brightness", 0, &v_bright, 0);
+        VariantClear(&v_bright);
+    }
+
+    bool ok = false;
+    if (SUCCEEDED(hr)) {
+        wchar_t escaped[512] = {};
+        wchar_t obj_path[640] = {};
+        escape_wmi_string(instance_name, escaped, 512);
+        swprintf_s(obj_path, 640, L"WmiMonitorBrightnessMethods.InstanceName='%s'", escaped);
+
+        BSTR b_path = SysAllocString(obj_path);
+        BSTR b_method = SysAllocString(L"WmiSetBrightness");
+        IWbemClassObject *out_params = nullptr;
+        if (b_path && b_method) {
+            hr = svc->ExecMethod(b_path, b_method, 0, nullptr, in_params, &out_params, nullptr);
+            ok = SUCCEEDED(hr);
+        }
+        SafeRelease(out_params);
+        if (b_method) SysFreeString(b_method);
+        if (b_path) SysFreeString(b_path);
+    }
+
+    SafeRelease(in_params);
+    return ok;
+}
+
+static bool wmi_dim_brightness(bool full_black) {
+    IWbemLocator *loc = nullptr;
+    IWbemServices *svc = nullptr;
+    bool need_co_uninit = false;
+    if (!wmi_connect_root_wmi(&loc, &svc, &need_co_uninit)) {
+        return false;
+    }
+
+    BSTR lang = SysAllocString(L"WQL");
+    BSTR query = SysAllocString(L"SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness");
+    IEnumWbemClassObject *enumerator = nullptr;
+    HRESULT hr = (lang && query)
+        ? svc->ExecQuery(
+              lang,
+              query,
+              WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+              nullptr,
+              &enumerator
+          )
+        : E_OUTOFMEMORY;
+    if (query) SysFreeString(query);
+    if (lang) SysFreeString(lang);
+
+    SavedWmiBrightness pending[16] = {};
+    int slot = 0;
+    uint8_t target = full_black ? 0 : 15;
+
+    if (SUCCEEDED(hr) && enumerator) {
+        while (slot < 16) {
+            IWbemClassObject *obj = nullptr;
+            ULONG returned = 0;
+            hr = enumerator->Next(2000, 1, &obj, &returned);
+            if (hr != WBEM_S_NO_ERROR || returned == 0 || !obj) {
+                SafeRelease(obj);
+                break;
+            }
+
+            VARIANT v_name;
+            VARIANT v_cur;
+            VariantInit(&v_name);
+            VariantInit(&v_cur);
+            if (SUCCEEDED(obj->Get(L"InstanceName", 0, &v_name, nullptr, nullptr)) &&
+                v_name.vt == VT_BSTR && v_name.bstrVal &&
+                wcslen(v_name.bstrVal) < 256 &&
+                SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &v_cur, nullptr, nullptr))) {
+                uint8_t orig = 100;
+                if (v_cur.vt == VT_UI1) {
+                    orig = v_cur.bVal;
+                } else if (v_cur.vt == VT_I4) {
+                    int32_t lv = v_cur.lVal;
+                    orig = (uint8_t)(lv < 0 ? 0 : (lv > 100 ? 100 : lv));
+                }
+                if (wmi_call_set_brightness(svc, v_name.bstrVal, target)) {
+                    pending[slot].valid = true;
+                    wcsncpy_s(pending[slot].instance_name, 256, v_name.bstrVal, _TRUNCATE);
+                    pending[slot].orig_level = orig;
+                    slot++;
+                }
+            }
+            VariantClear(&v_cur);
+            VariantClear(&v_name);
+            SafeRelease(obj);
+        }
+    }
+
+    SafeRelease(enumerator);
+    SafeRelease(svc);
+    SafeRelease(loc);
+    if (need_co_uninit) {
+        CoUninitialize();
+    }
+
+    if (slot > 0) {
+        AcquireSRWLockExclusive(&g_bright_lock);
+        for (int i = 0; i < slot; i++) {
+            for (int j = 0; j < 16; j++) {
+                if (!g_saved_wmi_bright[j].valid) {
+                    g_saved_wmi_bright[j] = pending[i];
+                    break;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&g_bright_lock);
+        return true;
+    }
+    return false;
+}
+
+static void wmi_restore_brightness(const SavedWmiBrightness saved[16], int count) {
+    if (count <= 0) return;
+    IWbemLocator *loc = nullptr;
+    IWbemServices *svc = nullptr;
+    bool need_co_uninit = false;
+    if (!wmi_connect_root_wmi(&loc, &svc, &need_co_uninit)) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        wmi_call_set_brightness(svc, saved[i].instance_name, saved[i].orig_level);
+    }
+    SafeRelease(svc);
+    SafeRelease(loc);
+    if (need_co_uninit) {
+        CoUninitialize();
+    }
+}
 
 static void restore_brightness_unlocked(void) {
-    SavedBrightness saved[32] = {};
-    int count = 0;
+    SavedBrightness saved_ddc[32] = {};
+    int ddc_count = 0;
+    SavedWmiBrightness saved_wmi[16] = {};
+    int wmi_count = 0;
 
     AcquireSRWLockExclusive(&g_bright_lock);
     for (int i = 0; i < 32; i++) {
         if (g_saved_bright[i].valid) {
-            saved[count++] = g_saved_bright[i];
+            saved_ddc[ddc_count++] = g_saved_bright[i];
             g_saved_bright[i].valid = false;
             g_saved_bright[i].phys_handle = nullptr;
         }
     }
+    for (int i = 0; i < 16; i++) {
+        if (g_saved_wmi_bright[i].valid) {
+            saved_wmi[wmi_count++] = g_saved_wmi_bright[i];
+            g_saved_wmi_bright[i].valid = false;
+        }
+    }
     ReleaseSRWLockExclusive(&g_bright_lock);
 
-    for (int i = 0; i < count; i++) {
-        SetMonitorBrightness(saved[i].phys_handle, saved[i].orig_value);
-        DestroyPhysicalMonitor(saved[i].phys_handle);
+    for (int i = 0; i < ddc_count; i++) {
+        SetMonitorBrightness(saved_ddc[i].phys_handle, saved_ddc[i].orig_value);
+        DestroyPhysicalMonitor(saved_ddc[i].phys_handle);
     }
+    wmi_restore_brightness(saved_wmi, wmi_count);
 }
 
 bool lr_win_privacy_dim_brightness(uint32_t display_id, bool full_black) {
@@ -547,40 +925,39 @@ bool lr_win_privacy_dim_brightness(uint32_t display_id, bool full_black) {
 
     SavedBrightness pending[32] = {};
     int slot = 0;
-    bool any_dimmed = false;
+    bool ddc_dimmed = false;
 
     for (int m = 0; m < n_mon && slot < 32; m++) {
         // When display_id is specified, dim that monitor; if 0, dim all monitors.
         if (display_id != 0 && (uint32_t)(m + 1) != display_id) continue;
 
         DWORD count = 0;
-        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(mons[m].hmon, &count) || count == 0) {
-            continue;
-        }
-        if (count > 8) count = 8;
-        PHYSICAL_MONITOR pm[8] = {};
-        if (!GetPhysicalMonitorsFromHMONITOR(mons[m].hmon, count, pm)) {
-            continue;
-        }
-
-        for (DWORD p = 0; p < count; p++) {
-            DWORD min_v = 0, cur_v = 0, max_v = 0;
-            bool kept = false;
-            if (slot < 32 && GetMonitorBrightness(pm[p].hPhysicalMonitor, &min_v, &cur_v, &max_v)) {
-                DWORD target = full_black
-                    ? min_v
-                    : (min_v + (max_v > min_v ? (max_v - min_v) * 15 / 100 : 0));
-                if (SetMonitorBrightness(pm[p].hPhysicalMonitor, target)) {
-                    pending[slot].valid = true;
-                    pending[slot].phys_handle = pm[p].hPhysicalMonitor;
-                    pending[slot].orig_value = cur_v;
-                    slot++;
-                    kept = true;
-                    any_dimmed = true;
+        if (GetNumberOfPhysicalMonitorsFromHMONITOR(mons[m].hmon, &count) && count > 0) {
+            if (count > 8) count = 8;
+            PHYSICAL_MONITOR pm[8] = {};
+            if (GetPhysicalMonitorsFromHMONITOR(mons[m].hmon, count, pm)) {
+                for (DWORD p = 0; p < count; p++) {
+                    DWORD min_v = 0, cur_v = 0, max_v = 0;
+                    bool kept = false;
+                    if (slot < 32 && GetMonitorBrightness(pm[p].hPhysicalMonitor, &min_v, &cur_v, &max_v)) {
+                        DWORD target = full_black
+                            ? min_v
+                            : (min_v + (max_v > min_v ? (max_v - min_v) * 15 / 100 : 0));
+                        if (SetMonitorBrightness(pm[p].hPhysicalMonitor, target)) {
+                            pending[slot].valid = true;
+                            pending[slot].phys_handle = pm[p].hPhysicalMonitor;
+                            pending[slot].min_value = min_v;
+                            pending[slot].orig_value = cur_v;
+                            pending[slot].max_value = max_v;
+                            slot++;
+                            kept = true;
+                            ddc_dimmed = true;
+                        }
+                    }
+                    if (!kept) {
+                        DestroyPhysicalMonitor(pm[p].hPhysicalMonitor);
+                    }
                 }
-            }
-            if (!kept) {
-                DestroyPhysicalMonitor(pm[p].hPhysicalMonitor);
             }
         }
     }
@@ -609,8 +986,70 @@ bool lr_win_privacy_dim_brightness(uint32_t display_id, bool full_black) {
         DestroyPhysicalMonitor(overflow[i].phys_handle);
     }
 
+    bool wmi_dimmed = false;
+    if (!ddc_dimmed || display_id == 0) {
+        wmi_dimmed = wmi_dim_brightness(full_black);
+    }
+
     ReleaseSRWLockExclusive(&g_bright_op_lock);
-    return any_dimmed;
+    return ddc_dimmed || wmi_dimmed;
+}
+
+bool lr_win_privacy_update_brightness(bool full_black) {
+    AcquireSRWLockExclusive(&g_bright_op_lock);
+
+    SavedBrightness saved_ddc[32] = {};
+    int ddc_count = 0;
+    SavedWmiBrightness saved_wmi[16] = {};
+    int wmi_count = 0;
+
+    AcquireSRWLockExclusive(&g_bright_lock);
+    for (int i = 0; i < 32; i++) {
+        if (g_saved_bright[i].valid && g_saved_bright[i].phys_handle) {
+            saved_ddc[ddc_count++] = g_saved_bright[i];
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        if (g_saved_wmi_bright[i].valid) {
+            saved_wmi[wmi_count++] = g_saved_wmi_bright[i];
+        }
+    }
+    ReleaseSRWLockExclusive(&g_bright_lock);
+
+    bool ddc_ok = false;
+    for (int i = 0; i < ddc_count; i++) {
+        DWORD min_v = saved_ddc[i].min_value;
+        DWORD max_v = saved_ddc[i].max_value;
+        DWORD target = full_black
+            ? min_v
+            : (min_v + (max_v > min_v ? (max_v - min_v) * 15 / 100 : 0));
+        if (SetMonitorBrightness(saved_ddc[i].phys_handle, target)) {
+            ddc_ok = true;
+        }
+    }
+
+    bool wmi_ok = false;
+    if (wmi_count > 0) {
+        IWbemLocator *loc = nullptr;
+        IWbemServices *svc = nullptr;
+        bool need_co_uninit = false;
+        if (wmi_connect_root_wmi(&loc, &svc, &need_co_uninit)) {
+            uint8_t target = full_black ? 0 : 15;
+            for (int i = 0; i < wmi_count; i++) {
+                if (wmi_call_set_brightness(svc, saved_wmi[i].instance_name, target)) {
+                    wmi_ok = true;
+                }
+            }
+            SafeRelease(svc);
+            SafeRelease(loc);
+            if (need_co_uninit) {
+                CoUninitialize();
+            }
+        }
+    }
+
+    ReleaseSRWLockExclusive(&g_bright_op_lock);
+    return ddc_ok || wmi_ok;
 }
 
 void lr_win_privacy_restore_brightness(void) {

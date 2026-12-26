@@ -73,13 +73,106 @@ void lr_open_privacy_settings(int32_t kind) {
 // Displays & Mode Management
 // ============================================================================
 
+// Runtime-only declarations for Apple's CGVirtualDisplay (instantiated via NSClassFromString).
+@interface LRCGVirtualDisplayDescriptor : NSObject
+@property (nonatomic) unsigned int vendorID;
+@property (nonatomic) unsigned int productID;
+@property (nonatomic) unsigned int serialNum;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic) CGSize sizeInMillimeters;
+@property (nonatomic) unsigned int maxPixelsWide;
+@property (nonatomic) unsigned int maxPixelsHigh;
+@property (nonatomic) CGPoint redPrimary;
+@property (nonatomic) CGPoint greenPrimary;
+@property (nonatomic) CGPoint bluePrimary;
+@property (nonatomic) CGPoint whitePoint;
+@property (nonatomic, retain) dispatch_queue_t queue;
+@end
+
+@interface LRCGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+@end
+
+@interface LRCGVirtualDisplaySettings : NSObject
+@property (nonatomic) unsigned int hiDPI;
+@property (nonatomic, copy) NSArray *modes;
+@end
+
+@interface LRCGVirtualDisplay : NSObject
+@property (nonatomic, readonly) CGDirectDisplayID displayID;
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (BOOL)applySettings:(id)settings;
+@end
+
 static NSMutableDictionary<NSNumber *, NSValue *> *g_saved_display_modes = nil;
+static pthread_mutex_t g_display_op_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_display_mutex = PTHREAD_MUTEX_INITIALIZER;
+static id g_vdisp = nil;
+static CGDirectDisplayID g_vdisp_orig_did = 0;
+static CGDirectDisplayID g_vdisp_id = 0;
+static uint32_t g_vdisp_pixel_w = 0;
+static uint32_t g_vdisp_pixel_h = 0;
+static uint32_t g_vdisp_hz = 60;
+static bool g_vdisp_hidpi = false;
+
+static void invalidate_display_bounds_cache(void);
 
 static void ensure_saved_modes_dict(void) {
     if (!g_saved_display_modes) {
         g_saved_display_modes = [NSMutableDictionary dictionary];
     }
+}
+
+static CGDirectDisplayID effective_display_id(uint32_t display_id) {
+    CGDirectDisplayID resolved = (display_id == 0) ? CGMainDisplayID() : display_id;
+    pthread_mutex_lock(&g_display_mutex);
+    CGDirectDisplayID vdid = (g_vdisp != nil) ? g_vdisp_id : 0;
+    CGDirectDisplayID vorig = g_vdisp_orig_did;
+    pthread_mutex_unlock(&g_display_mutex);
+    if (vdid != 0 && (resolved == vorig || resolved == vdid)) {
+        return vdid;
+    }
+    return resolved;
+}
+
+static bool teardown_virtual_display_for(CGDirectDisplayID orig_did, bool any_display) {
+    id old_vdisp = nil;
+    CGDirectDisplayID phys_did = 0;
+    pthread_mutex_lock(&g_display_mutex);
+    if (g_vdisp != nil &&
+        (any_display || orig_did == 0 || orig_did == g_vdisp_orig_did || orig_did == g_vdisp_id)) {
+        old_vdisp = g_vdisp;
+        phys_did = g_vdisp_orig_did;
+        g_vdisp = nil;
+        g_vdisp_orig_did = 0;
+        g_vdisp_id = 0;
+        g_vdisp_pixel_w = 0;
+        g_vdisp_pixel_h = 0;
+        g_vdisp_hz = 60;
+        g_vdisp_hidpi = false;
+    }
+    pthread_mutex_unlock(&g_display_mutex);
+
+    if (!old_vdisp) return false;
+
+    fprintf(stderr, "[lr-mac-disp] teardown CGVirtualDisplay orig=%u\n", phys_did);
+    fflush(stderr);
+    if (phys_did != 0) {
+        CGDisplayConfigRef cfg = NULL;
+        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+            if (CGConfigureDisplayMirrorOfDisplay(cfg, phys_did, kCGNullDirectDisplay) == kCGErrorSuccess) {
+                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            } else {
+                CGCancelDisplayConfiguration(cfg);
+            }
+        }
+    }
+    @autoreleasepool {
+        old_vdisp = nil;
+    }
+    usleep(250000);
+    invalidate_display_bounds_cache();
+    return true;
 }
 
 int32_t lr_list_displays(LRDisplayInfo *out, int32_t max_count) {
@@ -93,13 +186,53 @@ int32_t lr_list_displays(LRDisplayInfo *out, int32_t max_count) {
             return 0;
         }
     }
+    pthread_mutex_lock(&g_display_mutex);
+    CGDirectDisplayID vdid = (g_vdisp != nil) ? g_vdisp_id : 0;
+    CGDirectDisplayID vorig = g_vdisp_orig_did;
+    uint32_t vpw = g_vdisp_pixel_w;
+    uint32_t vph = g_vdisp_pixel_h;
+    uint32_t vhz = g_vdisp_hz;
+    bool vhidpi = g_vdisp_hidpi;
+    pthread_mutex_unlock(&g_display_mutex);
+
+    bool has_vdid = false;
+    if (vdid != 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (ids[i] == vdid) {
+                has_vdid = true;
+                break;
+            }
+        }
+    }
+
     CGDirectDisplayID main_id = CGMainDisplayID();
     int32_t written = 0;
     for (uint32_t i = 0; i < count && written < max_count; i++) {
         CGDirectDisplayID did = ids[i];
-        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+        // When CGGetOnlineDisplayList fallback returns both mirror master and slave, avoid duplicate display_id.
+        if (has_vdid && did == vorig) {
+            continue;
+        }
         LRDisplayInfo info;
         memset(&info, 0, sizeof(info));
+        if (vdid != 0 && did == vdid) {
+            // Keep reporting the original physical display_id so host.rs keeps active_display_id stable.
+            info.display_id = vorig;
+            info.width = vpw;
+            info.height = vph;
+            info.scale_percent = vhidpi ? 200 : 100;
+            info.refresh_hz = vhz > 0 ? vhz : 60;
+            info.is_primary = (did == main_id || vorig == main_id);
+            snprintf(
+                info.name,
+                sizeof(info.name),
+                info.is_primary ? "Main Display (%u)" : "Display %u",
+                vorig
+            );
+            out[written++] = info;
+            continue;
+        }
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
         info.display_id = did;
         info.is_primary = (did == main_id);
         if (mode) {
@@ -165,17 +298,139 @@ int32_t lr_list_display_modes(uint32_t display_id, LRDisplayMode *out, int32_t m
     }
 }
 
-static void invalidate_display_bounds_cache(void);
-
-bool lr_set_display_mode(uint32_t display_id, uint32_t width, uint32_t height, uint32_t refresh_hz) {
+static id create_virtual_display_mirror(
+    CGDirectDisplayID orig_did,
+    uint32_t pixel_w,
+    uint32_t pixel_h,
+    uint32_t logical_w,
+    uint32_t logical_h,
+    bool use_hidpi,
+    uint32_t want_hz,
+    CGDirectDisplayID *out_vdid
+) {
     @autoreleasepool {
-        if (display_id == 0) display_id = CGMainDisplayID();
+        @try {
+            Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+            Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+            Class settCls = NSClassFromString(@"CGVirtualDisplaySettings");
+            Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+            if (!descCls || !modeCls || !settCls || !dispCls) {
+                return nil;
+            }
+
+            LRCGVirtualDisplayDescriptor *desc = [[descCls alloc] init];
+            desc.vendorID = 0x1E6D;
+            desc.productID = 0x5B11;
+            desc.serialNum = 0x4C520001;
+            desc.name = @"LANRemote Virtual Display";
+            desc.maxPixelsWide = pixel_w;
+            desc.maxPixelsHigh = pixel_h;
+            desc.sizeInMillimeters = CGSizeMake(600.0, 600.0 * (double)pixel_h / (double)pixel_w);
+            desc.redPrimary = CGPointMake(0.680, 0.320);
+            desc.greenPrimary = CGPointMake(0.265, 0.690);
+            desc.bluePrimary = CGPointMake(0.150, 0.060);
+            desc.whitePoint = CGPointMake(0.3127, 0.3290);
+            desc.queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+            LRCGVirtualDisplay *vdisp = [[dispCls alloc] initWithDescriptor:desc];
+            if (!vdisp || vdisp.displayID == 0) {
+                return nil;
+            }
+            CGDirectDisplayID vdid = vdisp.displayID;
+
+            LRCGVirtualDisplaySettings *sett = [[settCls alloc] init];
+            sett.hiDPI = use_hidpi ? 1 : 0;
+            NSMutableArray *vmodes = [NSMutableArray array];
+            double primary_hz = (want_hz > 0) ? (double)want_hz : 60.0;
+            id primary_mode = [[modeCls alloc] initWithWidth:logical_w height:logical_h refreshRate:primary_hz];
+            if (primary_mode) {
+                [vmodes addObject:primary_mode];
+            }
+            if (want_hz > 0 && want_hz != 60) {
+                id fallback_mode = [[modeCls alloc] initWithWidth:logical_w height:logical_h refreshRate:60.0];
+                if (fallback_mode) {
+                    [vmodes addObject:fallback_mode];
+                }
+            }
+            if (vmodes.count == 0) {
+                return nil;
+            }
+            sett.modes = vmodes;
+            if (![vdisp applySettings:sett]) {
+                return nil;
+            }
+            usleep(200000);
+
+            CGDisplayConfigRef cfg = NULL;
+            CGError err = CGBeginDisplayConfiguration(&cfg);
+            if (err == kCGErrorSuccess) {
+                err = CGConfigureDisplayMirrorOfDisplay(cfg, orig_did, vdid);
+                if (err == kCGErrorSuccess) {
+                    err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+                } else {
+                    CGCancelDisplayConfiguration(cfg);
+                }
+            }
+            if (err != kCGErrorSuccess) {
+                return nil;
+            }
+            if (out_vdid) *out_vdid = vdid;
+            return vdisp;
+        } @catch (NSException *ex) {
+            fprintf(
+                stderr,
+                "[lr-mac-disp] CGVirtualDisplay exception: %s\n",
+                ex.reason ? ex.reason.UTF8String : (ex.name ? ex.name.UTF8String : "unknown")
+            );
+            fflush(stderr);
+            return nil;
+        }
+    }
+}
+
+static bool lr_set_display_mode_locked(uint32_t display_id, uint32_t width, uint32_t height, uint32_t refresh_hz) {
+    @autoreleasepool {
+        if (width == 0 || height == 0) return false;
+        uint32_t safe_w = width & ~1u;
+        uint32_t safe_h = height & ~1u;
+        if (safe_w < 320) safe_w = 320;
+        if (safe_h < 240) safe_h = 240;
+
+        pthread_mutex_lock(&g_display_mutex);
+        CGDirectDisplayID cur_vdid = (g_vdisp != nil) ? g_vdisp_id : 0;
+        CGDirectDisplayID cur_vorig = g_vdisp_orig_did;
+        uint32_t cur_vpw = g_vdisp_pixel_w;
+        uint32_t cur_vph = g_vdisp_pixel_h;
+        uint32_t cur_vhz = g_vdisp_hz;
+        pthread_mutex_unlock(&g_display_mutex);
+
+        CGDirectDisplayID orig_did = (display_id == 0) ? CGMainDisplayID() : display_id;
+        if (cur_vdid != 0 && orig_did == cur_vdid) {
+            orig_did = cur_vorig;
+        }
+
+        bool use_hidpi = (safe_w >= 3000 && safe_h >= 1600);
+        uint32_t expected_lw = use_hidpi ? ((safe_w / 2) & ~1u) : safe_w;
+        uint32_t expected_lh = use_hidpi ? ((safe_h / 2) & ~1u) : safe_h;
+        uint32_t expected_pw = use_hidpi ? (expected_lw * 2) : expected_lw;
+        uint32_t expected_ph = use_hidpi ? (expected_lh * 2) : expected_lh;
+
+        // Short-circuit when a matching virtual display is already active for orig_did.
+        if (cur_vdid != 0 && orig_did == cur_vorig &&
+            cur_vpw == expected_pw && cur_vph == expected_ph &&
+            (refresh_hz == 0 || refresh_hz == cur_vhz)) {
+            return true;
+        }
+
+        double target_aspect = (double)safe_w / (double)safe_h;
         NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display_id, (__bridge CFDictionaryRef)opts);
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(orig_did, (__bridge CFDictionaryRef)opts);
         if (!modes) return false;
 
-        CGDisplayModeRef best = NULL;
-        int64_t best_score = INT64_MAX;
+        CGDisplayModeRef best_phys = NULL;
+        int64_t best_phys_score = INT64_MAX;
+        CGDisplayModeRef best_aspect_phys = NULL;
+        int64_t best_aspect_score = INT64_MAX;
         CFIndex total = CFArrayGetCount(modes);
         for (CFIndex i = 0; i < total; i++) {
             CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
@@ -184,54 +439,138 @@ bool lr_set_display_mode(uint32_t display_id, uint32_t width, uint32_t height, u
             uint32_t lh = (uint32_t)CGDisplayModeGetHeight(mode);
             uint32_t pw = (uint32_t)CGDisplayModeGetPixelWidth(mode);
             uint32_t ph = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+            if (pw == 0 || ph == 0) continue;
             double hz = CGDisplayModeGetRefreshRate(mode);
             uint32_t r = (hz > 0.0) ? (uint32_t)(hz + 0.5) : 60;
 
-            // Prefer matching logical or pixel resolution, with HiDPI tie-breaker and closest refresh.
             int64_t l_diff = llabs((int64_t)lw - (int64_t)width) + llabs((int64_t)lh - (int64_t)height);
             int64_t p_diff = llabs((int64_t)pw - (int64_t)width) + llabs((int64_t)ph - (int64_t)height);
             int64_t dim_diff = (l_diff <= p_diff) ? l_diff : p_diff;
             int64_t hz_diff = (refresh_hz > 0) ? llabs((int64_t)r - (int64_t)refresh_hz) : 0;
             int64_t hidpi_penalty = (pw > lw) ? 0 : 1;
             int64_t score = dim_diff * 10000 + hz_diff * 10 + hidpi_penalty;
-            if (score < best_score) {
-                best_score = score;
-                best = mode;
+            if (score < best_phys_score) {
+                best_phys_score = score;
+                best_phys = mode;
+            }
+
+            double cand_aspect = (double)pw / (double)ph;
+            double aspect_err = fabs(cand_aspect - target_aspect) / target_aspect;
+            if (aspect_err <= 0.05 && score < best_aspect_score) {
+                best_aspect_score = score;
+                best_aspect_phys = mode;
             }
         }
 
-        bool ok = false;
-        if (best) {
-            CGDisplayModeRef orig = NULL;
-            pthread_mutex_lock(&g_display_mutex);
-            ensure_saved_modes_dict();
-            NSNumber *key = @(display_id);
-            bool has_saved = (g_saved_display_modes[key] != nil);
-            pthread_mutex_unlock(&g_display_mutex);
-            if (!has_saved) {
-                orig = CGDisplayCopyDisplayMode(display_id);
-            }
+        // Preserve original physical mode before switching or mirroring.
+        CGDisplayModeRef saved_check = NULL;
+        pthread_mutex_lock(&g_display_mutex);
+        ensure_saved_modes_dict();
+        NSNumber *key = @(orig_did);
+        bool has_saved = (g_saved_display_modes[key] != nil);
+        bool has_vdisp = (g_vdisp != nil && g_vdisp_orig_did == orig_did);
+        pthread_mutex_unlock(&g_display_mutex);
+        if (!has_saved && !has_vdisp) {
+            saved_check = CGDisplayCopyDisplayMode(orig_did);
+        }
 
+        uint32_t want_hz = refresh_hz;
+        if (want_hz == 0) {
+            CGDisplayModeRef ref_mode = saved_check ? saved_check : CGDisplayCopyDisplayMode(orig_did);
+            double r = ref_mode ? CGDisplayModeGetRefreshRate(ref_mode) : 60.0;
+            want_hz = (r > 0.0) ? (uint32_t)(r + 0.5) : 60;
+            if (ref_mode && ref_mode != saved_check) CGDisplayModeRelease(ref_mode);
+        }
+
+        if (!best_aspect_phys) {
+            // No physical mode matches requested aspect (e.g. 16:9 on MacBook 16:10):
+            // mirror onto a CGVirtualDisplay matching the controller's exact aspect/resolution.
+            if (saved_check) {
+                pthread_mutex_lock(&g_display_mutex);
+                ensure_saved_modes_dict();
+                if (!g_saved_display_modes[key]) {
+                    g_saved_display_modes[key] = [NSValue valueWithPointer:saved_check];
+                    saved_check = NULL;
+                }
+                pthread_mutex_unlock(&g_display_mutex);
+            }
+            teardown_virtual_display_for(orig_did, true);
+
+            uint32_t logical_w = expected_lw;
+            uint32_t logical_h = expected_lh;
+            uint32_t pixel_w = expected_pw;
+            uint32_t pixel_h = expected_ph;
+
+            CGDirectDisplayID vdid = 0;
+            id vdisp = create_virtual_display_mirror(
+                orig_did, pixel_w, pixel_h, logical_w, logical_h, use_hidpi, want_hz, &vdid
+            );
+            if (vdisp && vdid != 0) {
+                pthread_mutex_lock(&g_display_mutex);
+                g_vdisp = vdisp;
+                g_vdisp_orig_did = orig_did;
+                g_vdisp_id = vdid;
+                g_vdisp_pixel_w = pixel_w;
+                g_vdisp_pixel_h = pixel_h;
+                g_vdisp_hz = want_hz;
+                g_vdisp_hidpi = use_hidpi;
+                pthread_mutex_unlock(&g_display_mutex);
+                CFRelease(modes);
+                if (saved_check) CGDisplayModeRelease(saved_check);
+                fprintf(
+                    stderr,
+                    "[lr-mac-disp] created CGVirtualDisplay mirror orig=%u -> vdid=%u px=%ux%u logical=%ux%u hidpi=%d hz=%u\n",
+                    orig_did, vdid, pixel_w, pixel_h, logical_w, logical_h, use_hidpi ? 1 : 0, want_hz
+                );
+                fflush(stderr);
+                usleep(250000);
+                invalidate_display_bounds_cache();
+                return true;
+            }
+            fprintf(
+                stderr,
+                "[lr-mac-disp] CGVirtualDisplay creation failed for orig=%u target=%ux%u, falling back to physical mode\n",
+                orig_did, pixel_w, pixel_h
+            );
+            fflush(stderr);
+        }
+
+        CGDisplayModeRef target_mode = best_aspect_phys ? best_aspect_phys : best_phys;
+        bool ok = false;
+        if (target_mode) {
+            teardown_virtual_display_for(orig_did, false);
             CGDisplayConfigRef cfg = NULL;
             if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-                if (CGConfigureDisplayWithDisplayMode(cfg, display_id, best, NULL) == kCGErrorSuccess) {
+                if (CGConfigureDisplayWithDisplayMode(cfg, orig_did, target_mode, NULL) == kCGErrorSuccess) {
                     ok = (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess);
                 } else {
                     CGCancelDisplayConfiguration(cfg);
                 }
             }
-            if (ok && orig) {
+            fprintf(
+                stderr,
+                "[lr-mac-disp] physical mode set orig=%u ok=%d aspect_matched=%d logical=%zux%zu px=%zux%zu\n",
+                orig_did,
+                ok ? 1 : 0,
+                best_aspect_phys ? 1 : 0,
+                CGDisplayModeGetWidth(target_mode),
+                CGDisplayModeGetHeight(target_mode),
+                CGDisplayModeGetPixelWidth(target_mode),
+                CGDisplayModeGetPixelHeight(target_mode)
+            );
+            fflush(stderr);
+            if (ok && saved_check) {
                 pthread_mutex_lock(&g_display_mutex);
                 ensure_saved_modes_dict();
                 if (!g_saved_display_modes[key]) {
-                    g_saved_display_modes[key] = [NSValue valueWithPointer:orig];
-                    orig = NULL;
+                    g_saved_display_modes[key] = [NSValue valueWithPointer:saved_check];
+                    saved_check = NULL;
                 }
                 pthread_mutex_unlock(&g_display_mutex);
             }
-            if (orig) {
-                CGDisplayModeRelease(orig);
-            }
+        }
+        if (saved_check) {
+            CGDisplayModeRelease(saved_check);
         }
         CFRelease(modes);
         if (ok) invalidate_display_bounds_cache();
@@ -239,13 +578,31 @@ bool lr_set_display_mode(uint32_t display_id, uint32_t width, uint32_t height, u
     }
 }
 
-bool lr_restore_display_mode(uint32_t display_id) {
+bool lr_set_display_mode(uint32_t display_id, uint32_t width, uint32_t height, uint32_t refresh_hz) {
+    pthread_mutex_lock(&g_display_op_mutex);
+    bool ok = lr_set_display_mode_locked(display_id, width, height, refresh_hz);
+    pthread_mutex_unlock(&g_display_op_mutex);
+    return ok;
+}
+
+static bool lr_restore_display_mode_locked(uint32_t display_id) {
     @autoreleasepool {
-        if (display_id == 0) display_id = CGMainDisplayID();
+        pthread_mutex_lock(&g_display_mutex);
+        CGDirectDisplayID cur_vdid = (g_vdisp != nil) ? g_vdisp_id : 0;
+        CGDirectDisplayID cur_vorig = g_vdisp_orig_did;
+        pthread_mutex_unlock(&g_display_mutex);
+
+        CGDirectDisplayID orig_did = display_id;
+        if (orig_did == 0 || (cur_vdid != 0 && orig_did == cur_vdid)) {
+            orig_did = (cur_vorig != 0) ? cur_vorig : CGMainDisplayID();
+        }
+
+        bool tore_down_vdisp = teardown_virtual_display_for(orig_did, false);
+
         CGDisplayModeRef orig = NULL;
         pthread_mutex_lock(&g_display_mutex);
         if (g_saved_display_modes) {
-            NSNumber *key = @(display_id);
+            NSNumber *key = @(orig_did);
             NSValue *val = g_saved_display_modes[key];
             if (val) {
                 orig = (CGDisplayModeRef)[val pointerValue];
@@ -254,7 +611,7 @@ bool lr_restore_display_mode(uint32_t display_id) {
         }
         pthread_mutex_unlock(&g_display_mutex);
 
-        if (!orig) return false;
+        if (!orig) return tore_down_vdisp;
         bool ok = false;
         for (int attempt = 0; attempt < 3 && !ok; attempt++) {
             if (attempt > 0) {
@@ -262,7 +619,7 @@ bool lr_restore_display_mode(uint32_t display_id) {
             }
             CGDisplayConfigRef cfg = NULL;
             if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-                if (CGConfigureDisplayWithDisplayMode(cfg, display_id, orig, NULL) == kCGErrorSuccess) {
+                if (CGConfigureDisplayWithDisplayMode(cfg, orig_did, orig, NULL) == kCGErrorSuccess) {
                     ok = (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess);
                 } else {
                     CGCancelDisplayConfiguration(cfg);
@@ -276,7 +633,7 @@ bool lr_restore_display_mode(uint32_t display_id) {
             // Retain the original mode so a later restore retry can succeed.
             pthread_mutex_lock(&g_display_mutex);
             ensure_saved_modes_dict();
-            NSNumber *key = @(display_id);
+            NSNumber *key = @(orig_did);
             if (!g_saved_display_modes[key]) {
                 g_saved_display_modes[key] = [NSValue valueWithPointer:orig];
             } else {
@@ -284,12 +641,21 @@ bool lr_restore_display_mode(uint32_t display_id) {
             }
             pthread_mutex_unlock(&g_display_mutex);
         }
-        return ok;
+        return ok || tore_down_vdisp;
     }
 }
 
+bool lr_restore_display_mode(uint32_t display_id) {
+    pthread_mutex_lock(&g_display_op_mutex);
+    bool ok = lr_restore_display_mode_locked(display_id);
+    pthread_mutex_unlock(&g_display_op_mutex);
+    return ok;
+}
+
 void lr_restore_all_display_modes(void) {
+    pthread_mutex_lock(&g_display_op_mutex);
     @autoreleasepool {
+        teardown_virtual_display_for(0, true);
         NSArray<NSNumber *> *keys = nil;
         pthread_mutex_lock(&g_display_mutex);
         if (g_saved_display_modes) {
@@ -298,9 +664,10 @@ void lr_restore_all_display_modes(void) {
         pthread_mutex_unlock(&g_display_mutex);
 
         for (NSNumber *k in keys) {
-            lr_restore_display_mode([k unsignedIntValue]);
+            lr_restore_display_mode_locked([k unsignedIntValue]);
         }
     }
+    pthread_mutex_unlock(&g_display_op_mutex);
 }
 
 // ============================================================================
@@ -1089,10 +1456,11 @@ static void show_curtain_windows_on_main(CGDirectDisplayID target_display, bool 
     pthread_mutex_unlock(&g_privacy_mutex);
 
     bool attached_ui = false;
+    CGDirectDisplayID eff_target = (target_display != 0) ? effective_display_id(target_display) : 0;
     for (NSScreen *screen in [NSScreen screens]) {
         NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
         CGDirectDisplayID sid = num ? [num unsignedIntValue] : 0;
-        if (target_display != 0 && sid != target_display) continue;
+        if (eff_target != 0 && sid != eff_target) continue;
 
         NSWindow *win = [[NSWindow alloc]
             initWithContentRect:screen.frame
@@ -1244,6 +1612,12 @@ LRPrivacyStatus lr_privacy_enable(
 ) {
     @autoreleasepool {
         CGDirectDisplayID target = (display_id == 0) ? CGMainDisplayID() : display_id;
+        // Map an active virtual display back to its physical display for brightness control.
+        pthread_mutex_lock(&g_display_mutex);
+        if (g_vdisp != nil && target == g_vdisp_id && g_vdisp_orig_did != 0) {
+            target = g_vdisp_orig_did;
+        }
+        pthread_mutex_unlock(&g_display_mutex);
 
         // If re-enabling on a different display or turning off local input blocking, restore prior state first.
         CGDirectDisplayID prev_did = 0;
@@ -1694,6 +2068,27 @@ static void vt_encode_output_cb(
     }
 }
 
+static void apply_vt_bitrate_limits(VTCompressionSessionRef session, uint32_t bitrate_kbps) {
+    if (!session || bitrate_kbps == 0) return;
+    @autoreleasepool {
+        int64_t bitrate_bps = (int64_t)bitrate_kbps * 1000LL;
+        if (bitrate_bps > 200000000LL) bitrate_bps = 200000000LL;
+        CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bitrate_bps);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br_num);
+        CFRelease(br_num);
+
+        // Hard 0.5s peak window (1.25x average) prevents Wi-Fi bufferbloat spikes (e.g. 31.5 Mbps / 468 KB IDR).
+        int64_t peak_bytes_half_sec = (bitrate_bps / 8LL) * 5LL / 8LL;
+        if (peak_bytes_half_sec < 65536LL) peak_bytes_half_sec = 65536LL;
+        NSArray *limits = @[@(peak_bytes_half_sec), @(0.5)];
+        VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_DataRateLimits,
+            (__bridge CFArrayRef)limits
+        );
+    }
+}
+
 static bool configure_vt_session(LRH264Encoder *enc) {
     @autoreleasepool {
         if (enc->session) {
@@ -1783,16 +2178,16 @@ static bool configure_vt_session(LRH264Encoder *enc) {
             kVTCompressionPropertyKey_ProfileLevel,
             enc->is_hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
         );
-        int32_t max_gop = (int32_t)(enc->fps * 2);
+        int32_t max_gop = (int32_t)(enc->fps * 5);
         CFNumberRef gop_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_gop);
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gop_num);
         CFRelease(gop_num);
+        double max_gop_dur = 5.0;
+        CFNumberRef gop_dur_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &max_gop_dur);
+        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gop_dur_num);
+        CFRelease(gop_dur_num);
 
-        int64_t bitrate_bps = (int64_t)enc->bitrate_kbps * 1000LL;
-        if (bitrate_bps > 200000000LL) bitrate_bps = 200000000LL;
-        CFNumberRef br_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bitrate_bps);
-        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AverageBitRate, br_num);
-        CFRelease(br_num);
+        apply_vt_bitrate_limits(enc->session, enc->bitrate_kbps);
 
         int32_t fps_val = (int32_t)enc->fps;
         CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps_val);
@@ -1941,11 +2336,7 @@ void lr_h264_encoder_set_bitrate(LRH264Encoder *enc, uint32_t bitrate_kbps) {
     pthread_mutex_lock(&enc->lock);
     enc->bitrate_kbps = bitrate_kbps;
     if (enc->session) {
-        int64_t bitrate_bps = (int64_t)bitrate_kbps * 1000LL;
-        if (bitrate_bps > 200000000LL) bitrate_bps = 200000000LL;
-        CFNumberRef br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bitrate_bps);
-        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AverageBitRate, br);
-        CFRelease(br);
+        apply_vt_bitrate_limits(enc->session, bitrate_kbps);
     }
     pthread_mutex_unlock(&enc->lock);
 }
@@ -1959,10 +2350,14 @@ void lr_h264_encoder_set_fps(LRH264Encoder *enc, uint32_t fps) {
         CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps_val);
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
         CFRelease(fps_num);
-        int32_t max_gop = (int32_t)(fps * 2);
+        int32_t max_gop = (int32_t)(fps * 5);
         CFNumberRef gop_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_gop);
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gop_num);
         CFRelease(gop_num);
+        double max_gop_dur = 5.0;
+        CFNumberRef gop_dur_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &max_gop_dur);
+        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gop_dur_num);
+        CFRelease(gop_dur_num);
     }
     pthread_mutex_unlock(&enc->lock);
 }
@@ -2649,6 +3044,7 @@ void lr_h264_decoder_destroy(LRH264Decoder *dec) {
 @interface LRCaptureDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, assign) LRH264Encoder *encoder;
 @property (nonatomic, assign) uint64_t startUptimeNs;
+@property (atomic, assign) BOOL stopped;
 @end
 
 @implementation LRCaptureDelegate
@@ -2669,7 +3065,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
-    (void)error;
+    self.stopped = YES;
+    fprintf(
+        stderr,
+        "[lr-mac-cap] SCStream didStopWithError: %s\n",
+        error ? error.localizedDescription.UTF8String : "none"
+    );
+    fflush(stderr);
 }
 @end
 
@@ -2778,7 +3180,8 @@ static SCContentFilter *build_filter(
     SCShareableContent *content,
     uint32_t display_id,
     const uint32_t *excluded_ids,
-    int32_t excluded_count
+    int32_t excluded_count,
+    CGDirectDisplayID *out_selected_did
 ) {
     SCDisplay *target = nil;
     for (SCDisplay *d in content.displays) {
@@ -2789,6 +3192,9 @@ static SCContentFilter *build_filter(
     }
     if (!target) target = content.displays.firstObject;
     if (!target) return nil;
+    if (out_selected_did) {
+        *out_selected_did = target.displayID;
+    }
 
     NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
     if (excluded_ids && excluded_count > 0) {
@@ -2811,6 +3217,7 @@ static SCStreamConfiguration *build_stream_config(uint32_t width, uint32_t heigh
     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps > 0 ? fps : 60));
     cfg.queueDepth = 3;
+    cfg.scalesToFit = YES;
     cfg.showsCursor = show_cursor ? YES : NO;
     return cfg;
 }
@@ -2838,7 +3245,9 @@ LRCaptureSession *lr_capture_start(
                 write_err(err_buf, err_buf_len, sc_err ? sc_err.localizedDescription.UTF8String : "no shareable content");
                 return NULL;
             }
-            SCContentFilter *filter = build_filter(content, display_id, excluded_window_ids, excluded_count);
+            uint32_t eff_did = effective_display_id(display_id);
+            CGDirectDisplayID selected_did = 0;
+            SCContentFilter *filter = build_filter(content, eff_did, excluded_window_ids, excluded_count, &selected_did);
             if (!filter) {
                 write_err(err_buf, err_buf_len, "no display found for capture");
                 return NULL;
@@ -2877,18 +3286,22 @@ LRCaptureSession *lr_capture_start(
                 dispatch_semaphore_signal(sem);
             }];
             long wait_res = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
-            if (wait_res != 0 || start_err) {
-                write_err(
-                    err_buf,
-                    err_buf_len,
-                    (wait_res != 0)
-                        ? "SCStream startCapture timed out"
-                        : start_err.localizedDescription.UTF8String
-                );
+            if (wait_res != 0) {
+                write_err(err_buf, err_buf_len, "SCStream startCapture timed out");
+                [stream stopCaptureWithCompletionHandler:^(NSError *e) { (void)e; }];
+                [stream removeStreamOutput:delegate type:SCStreamOutputTypeScreen error:nil];
                 dispatch_sync(q, ^{
                     delegate.encoder = NULL;
                 });
+                lr_h264_encoder_destroy(enc);
+                return NULL;
+            }
+            if (start_err) {
+                write_err(err_buf, err_buf_len, start_err.localizedDescription.UTF8String);
                 [stream removeStreamOutput:delegate type:SCStreamOutputTypeScreen error:nil];
+                dispatch_sync(q, ^{
+                    delegate.encoder = NULL;
+                });
                 lr_h264_encoder_destroy(enc);
                 return NULL;
             }
@@ -2907,7 +3320,7 @@ LRCaptureSession *lr_capture_start(
             sess->delegate = delegate;
             sess->encoder = enc;
             sess->sample_queue = q;
-            sess->display_id = display_id;
+            sess->display_id = selected_did ? selected_did : eff_did;
             sess->width = safe_w;
             sess->height = safe_h;
             sess->fps = fps;
@@ -2930,17 +3343,19 @@ bool lr_capture_reconfigure(
     const uint32_t *excluded_window_ids,
     int32_t excluded_count
 ) {
-    if (!sess || !sess->stream) return false;
+    if (!sess || !sess->delegate || !sess->encoder) return false;
     @autoreleasepool {
         uint32_t safe_w = width & ~1u;
         uint32_t safe_h = height & ~1u;
         if (safe_w < 320) safe_w = 320;
         if (safe_h < 240) safe_h = 240;
 
+        uint32_t eff_did = effective_display_id(display_id);
         uint32_t next_fps = (fps > 0) ? fps : sess->fps;
         bool fps_changed = (next_fps != sess->fps);
         bool size_changed = (safe_w != sess->width || safe_h != sess->height);
-        bool display_changed = (display_id != sess->display_id);
+        bool display_changed = (eff_did != sess->display_id);
+        bool stream_stopped = sess->delegate.stopped || !sess->stream;
         bool excluded_changed = !excluded_ids_equal(
             sess->excluded_window_ids,
             sess->excluded_count,
@@ -2949,7 +3364,6 @@ bool lr_capture_reconfigure(
         );
 
         if (fps_changed) {
-            sess->fps = next_fps;
             lr_h264_encoder_set_fps(sess->encoder, next_fps);
         }
         if (bitrate_kbps > 0) {
@@ -2957,49 +3371,225 @@ bool lr_capture_reconfigure(
         }
 
         __block bool ok = true;
-        if (size_changed || fps_changed) {
-            SCStreamConfiguration *cfg = build_stream_config(safe_w, safe_h, sess->fps, sess->show_cursor);
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            [sess->stream updateConfiguration:cfg completionHandler:^(NSError *error) {
-                if (error) ok = false;
-                dispatch_semaphore_signal(sem);
-            }];
-            long cfg_wait = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
-            if (cfg_wait != 0) {
+        bool filter_updated = false;
+        bool need_restart = display_changed || stream_stopped;
+
+        if (need_restart) {
+            NSError *sc_err = nil;
+            SCShareableContent *content = nil;
+            bool found_disp = false;
+            for (int attempt = 0; attempt < 15; attempt++) {
+                content = fetch_shareable_content_with_excluded(excluded_window_ids, excluded_count, &sc_err);
+                if (content) {
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == eff_did) {
+                            found_disp = true;
+                            fprintf(
+                                stderr,
+                                "[lr-mac-cap] found SCDisplay id=%u size=%ldx%ld (attempt=%d)\n",
+                                d.displayID, (long)d.width, (long)d.height, attempt
+                            );
+                            fflush(stderr);
+                            break;
+                        }
+                    }
+                    if (found_disp) break;
+                }
+                usleep(80000);
+            }
+            if (!content) {
+                fprintf(
+                    stderr,
+                    "[lr-mac-cap] restart failed: no shareable content err=%s\n",
+                    sc_err ? sc_err.localizedDescription.UTF8String : "none"
+                );
+                fflush(stderr);
                 return false;
             }
-            if (ok) {
-                sess->width = safe_w;
-                sess->height = safe_h;
+            if (!found_disp) {
+                fprintf(
+                    stderr,
+                    "[lr-mac-cap] WARNING: eff_did=%u not in SCShareableContent (count=%lu):\n",
+                    eff_did, (unsigned long)content.displays.count
+                );
+                for (SCDisplay *d in content.displays) {
+                    fprintf(stderr, "  SCDisplay id=%u size=%ldx%ld\n", d.displayID, (long)d.width, (long)d.height);
+                }
+                fflush(stderr);
             }
+
+            CGDirectDisplayID selected_did = 0;
+            SCContentFilter *filter = build_filter(content, eff_did, excluded_window_ids, excluded_count, &selected_did);
+            if (!filter) {
+                fprintf(stderr, "[lr-mac-cap] restart failed: build_filter returned nil for did=%u\n", eff_did);
+                fflush(stderr);
+                return false;
+            }
+            SCStreamConfiguration *cfg = build_stream_config(safe_w, safe_h, next_fps, sess->show_cursor);
+
+            // Stop and remove output on the old stream BEFORE draining sample_queue so no
+            // late callback from old_stream can race on encoder or poison the new delegate.
+            SCStream *old_stream = sess->stream;
+            LRCaptureDelegate *old_delegate = sess->delegate;
+            uint64_t start_uptime_ns = old_delegate.startUptimeNs;
+            sess->stream = nil;
+            if (old_stream) {
+                dispatch_semaphore_t stop_sem = dispatch_semaphore_create(0);
+                [old_stream stopCaptureWithCompletionHandler:^(NSError *stop_err) {
+                    (void)stop_err;
+                    dispatch_semaphore_signal(stop_sem);
+                }];
+                dispatch_semaphore_wait(stop_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+                [old_stream removeStreamOutput:old_delegate type:SCStreamOutputTypeScreen error:nil];
+            }
+            dispatch_sync(sess->sample_queue, ^{
+                old_delegate.encoder = NULL;
+            });
+
+            LRCaptureDelegate *new_delegate = [[LRCaptureDelegate alloc] init];
+            new_delegate.startUptimeNs = start_uptime_ns;
+            new_delegate.encoder = sess->encoder;
+
+            SCStream *new_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:new_delegate];
+            NSError *add_err = nil;
+            if (![new_stream addStreamOutput:new_delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:sess->sample_queue error:&add_err]) {
+                fprintf(
+                    stderr,
+                    "[lr-mac-cap] restart addStreamOutput failed: %s\n",
+                    add_err ? add_err.localizedDescription.UTF8String : "unknown"
+                );
+                fflush(stderr);
+                dispatch_sync(sess->sample_queue, ^{
+                    new_delegate.encoder = NULL;
+                });
+                return false;
+            }
+            dispatch_semaphore_t start_sem = dispatch_semaphore_create(0);
+            __block NSError *start_err = nil;
+            [new_stream startCaptureWithCompletionHandler:^(NSError *error) {
+                start_err = error;
+                dispatch_semaphore_signal(start_sem);
+            }];
+            long start_wait = dispatch_semaphore_wait(start_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+            if (start_wait != 0) {
+                // Never read __block NSError * after timeout; completion handler may still write it.
+                fprintf(stderr, "[lr-mac-cap] restart startCapture failed: timeout\n");
+                fflush(stderr);
+                [new_stream stopCaptureWithCompletionHandler:^(NSError *e) { (void)e; }];
+                [new_stream removeStreamOutput:new_delegate type:SCStreamOutputTypeScreen error:nil];
+                dispatch_sync(sess->sample_queue, ^{
+                    new_delegate.encoder = NULL;
+                });
+                return false;
+            }
+            if (start_err) {
+                fprintf(
+                    stderr,
+                    "[lr-mac-cap] restart startCapture failed: %s\n",
+                    start_err.localizedDescription.UTF8String
+                );
+                fflush(stderr);
+                [new_stream removeStreamOutput:new_delegate type:SCStreamOutputTypeScreen error:nil];
+                dispatch_sync(sess->sample_queue, ^{
+                    new_delegate.encoder = NULL;
+                });
+                return false;
+            }
+
+            uint32_t actual_did = selected_did ? selected_did : eff_did;
+            sess->stream = new_stream;
+            sess->delegate = new_delegate;
+            sess->display_id = actual_did;
+            sess->width = safe_w;
+            sess->height = safe_h;
+            sess->fps = next_fps;
+            save_excluded_ids(sess, excluded_window_ids, excluded_count);
+            lr_h264_encoder_request_keyframe(sess->encoder);
+            fprintf(
+                stderr,
+                "[lr-mac-cap] restarted SCStream ok did=%u target=%ux%u\n",
+                actual_did, safe_w, safe_h
+            );
+            fflush(stderr);
+            return true;
         }
 
-        bool filter_updated = false;
-        if (display_changed || excluded_changed) {
+        if (excluded_changed) {
             NSError *sc_err = nil;
             SCShareableContent *content = fetch_shareable_content_with_excluded(excluded_window_ids, excluded_count, &sc_err);
             if (!content) {
+                fprintf(
+                    stderr,
+                    "[lr-mac-cap] updateContentFilter fetch failed: %s\n",
+                    sc_err ? sc_err.localizedDescription.UTF8String : "none"
+                );
+                fflush(stderr);
                 ok = false;
             } else {
-                SCContentFilter *filter = build_filter(content, display_id, excluded_window_ids, excluded_count);
+                SCContentFilter *filter = build_filter(content, eff_did, excluded_window_ids, excluded_count, NULL);
                 if (!filter) {
                     ok = false;
                 } else {
                     dispatch_semaphore_t fsem = dispatch_semaphore_create(0);
                     __block bool filter_ok = true;
+                    __block NSError *flt_err = nil;
                     [sess->stream updateContentFilter:filter completionHandler:^(NSError *error) {
-                        if (error) filter_ok = false;
+                        if (error) {
+                            filter_ok = false;
+                            flt_err = error;
+                        }
                         dispatch_semaphore_signal(fsem);
                     }];
                     long flt_wait = dispatch_semaphore_wait(fsem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
-                    if (flt_wait != 0 || !filter_ok) {
+                    if (flt_wait != 0) {
+                        fprintf(stderr, "[lr-mac-cap] updateContentFilter failed: timeout\n");
+                        fflush(stderr);
+                        ok = false;
+                    } else if (!filter_ok) {
+                        fprintf(
+                            stderr,
+                            "[lr-mac-cap] updateContentFilter failed: %s\n",
+                            flt_err ? flt_err.localizedDescription.UTF8String : "none"
+                        );
+                        fflush(stderr);
                         ok = false;
                     } else {
-                        sess->display_id = display_id;
                         save_excluded_ids(sess, excluded_window_ids, excluded_count);
                         filter_updated = true;
                     }
                 }
+            }
+        }
+
+        if (size_changed || fps_changed) {
+            SCStreamConfiguration *cfg = build_stream_config(safe_w, safe_h, next_fps, sess->show_cursor);
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block bool cfg_ok = true;
+            __block NSError *cfg_err = nil;
+            [sess->stream updateConfiguration:cfg completionHandler:^(NSError *error) {
+                if (error) {
+                    cfg_ok = false;
+                    cfg_err = error;
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+            long cfg_wait = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
+            if (cfg_wait != 0) {
+                fprintf(stderr, "[lr-mac-cap] updateConfiguration failed: timeout\n");
+                fflush(stderr);
+                ok = false;
+            } else if (!cfg_ok) {
+                fprintf(
+                    stderr,
+                    "[lr-mac-cap] updateConfiguration failed: %s\n",
+                    cfg_err ? cfg_err.localizedDescription.UTF8String : "none"
+                );
+                fflush(stderr);
+                ok = false;
+            } else {
+                sess->width = safe_w;
+                sess->height = safe_h;
+                sess->fps = next_fps;
             }
         }
 
@@ -3016,9 +3606,10 @@ void lr_capture_request_keyframe(LRCaptureSession *sess) {
 }
 
 bool lr_capture_set_show_cursor(LRCaptureSession *sess, bool show) {
-    if (!sess || !sess->stream) return false;
+    if (!sess) return false;
+    sess->show_cursor = show;
+    if (!sess->stream) return false;
     @autoreleasepool {
-        sess->show_cursor = show;
         SCStreamConfiguration *cfg = build_stream_config(sess->width, sess->height, sess->fps, show);
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block bool ok = true;
@@ -3114,12 +3705,12 @@ static void invalidate_display_bounds_cache(void) {
 }
 
 static CGRect cached_display_bounds(uint32_t display_id) {
+    uint32_t eff_did = effective_display_id(display_id);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     pthread_mutex_lock(&g_bounds_mutex);
-    if (g_cached_bounds_did != display_id || (now - g_cached_bounds_ns) >= 5000000000ULL) {
-        CGDirectDisplayID did = (display_id == 0) ? CGMainDisplayID() : display_id;
-        g_cached_bounds = CGDisplayBounds(did);
-        g_cached_bounds_did = display_id;
+    if (g_cached_bounds_did != eff_did || (now - g_cached_bounds_ns) >= 5000000000ULL) {
+        g_cached_bounds = CGDisplayBounds((CGDirectDisplayID)eff_did);
+        g_cached_bounds_did = eff_did;
         g_cached_bounds_ns = now;
     }
     CGRect bounds = g_cached_bounds;
@@ -3679,18 +4270,21 @@ LRAudioCaptureSession *lr_audio_capture_start(
                 dispatch_semaphore_signal(sem);
             }];
             long wait_res = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
-            if (wait_res != 0 || start_err) {
-                write_err(
-                    err_buf,
-                    err_buf_len,
-                    (wait_res != 0)
-                        ? "SCStream audio startCapture timed out"
-                        : start_err.localizedDescription.UTF8String
-                );
+            if (wait_res != 0) {
+                write_err(err_buf, err_buf_len, "SCStream audio startCapture timed out");
+                [stream stopCaptureWithCompletionHandler:^(NSError *e) { (void)e; }];
+                [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
                 dispatch_sync(q, ^{
                     delegate.cb = NULL;
                 });
+                return NULL;
+            }
+            if (start_err) {
+                write_err(err_buf, err_buf_len, start_err.localizedDescription.UTF8String);
                 [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
+                dispatch_sync(q, ^{
+                    delegate.cb = NULL;
+                });
                 return NULL;
             }
 
