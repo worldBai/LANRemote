@@ -1452,9 +1452,19 @@ fn render_viewport(
                 .map(|(lx, ly)| (norm_x - lx).abs() > 1e-4 || (norm_y - ly).abs() > 1e-4)
                 .unwrap_or(true);
             if moved {
-                sess.last_mouse_norm = Some((norm_x, norm_y));
-                sess.client
-                    .send_input(InputEvent::MouseMove { norm_x, norm_y });
+                let elapsed = sess.last_mouse_send_at.map(|t| t.elapsed());
+                let window = std::time::Duration::from_millis(8);
+                if elapsed.map(|e| e >= window).unwrap_or(true) {
+                    sess.last_mouse_send_at = Some(std::time::Instant::now());
+                    sess.last_mouse_norm = Some((norm_x, norm_y));
+                    sess.perf_mouse_tx += 1;
+                    sess.client
+                        .send_input(InputEvent::MouseMove { norm_x, norm_y });
+                } else {
+                    ctx.request_repaint_after(
+                        window.saturating_sub(elapsed.unwrap_or_default()),
+                    );
+                }
             }
 
             let inside_image = image_rect.contains(pos);

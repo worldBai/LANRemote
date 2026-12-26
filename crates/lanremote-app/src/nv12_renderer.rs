@@ -7,7 +7,19 @@ use lanremote_platform::macos::MacosNv12Surface;
 use metal::foreign_types::ForeignType;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
+
+static CPU_UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
+static CPU_UPLOAD_US_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_cpu_upload_stats() -> (u64, u64) {
+    (
+        CPU_UPLOAD_COUNT.swap(0, Ordering::Relaxed),
+        CPU_UPLOAD_US_TOTAL.swap(0, Ordering::Relaxed),
+    )
+}
 
 const NV12_WGSL: &str = r#"
 struct VsOut {
@@ -321,6 +333,7 @@ impl CallbackTrait for CpuNv12PaintCallback {
             let y_needed = (self.frame.y_stride as usize).saturating_mul(self.height as usize);
             let uv_needed = (self.frame.uv_stride as usize).saturating_mul(uv_h as usize);
             if self.frame.y_plane.len() >= y_needed && self.frame.uv_plane.len() >= uv_needed {
+                let t0 = Instant::now();
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: y_tex,
@@ -360,6 +373,8 @@ impl CallbackTrait for CpuNv12PaintCallback {
                     },
                 );
                 res.cpu_last_seq = self.seq;
+                CPU_UPLOAD_COUNT.fetch_add(1, Ordering::Relaxed);
+                CPU_UPLOAD_US_TOTAL.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
         Vec::new()

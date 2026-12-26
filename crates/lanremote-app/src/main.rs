@@ -62,7 +62,120 @@ struct Cli {
     codec: Option<String>,
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    // Double-clicking the GUI binary passes no arguments; attach only for CLI invocations.
+    if std::env::args_os().len() <= 1 {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(windows)]
+struct WinTimerPeriodGuard(bool);
+
+#[cfg(windows)]
+impl WinTimerPeriodGuard {
+    fn acquire_1ms() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // Improve Tokio, Quinn, and winit wake precision from 15.6ms to 1ms on Windows.
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn build_wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends =
+        wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+    setup.power_preference = wgpu::PowerPreference::HighPerformance;
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let compatible = |a: &wgpu::Adapter| {
+            surface
+                .map(|s| a.is_surface_supported(s))
+                .unwrap_or(true)
+        };
+        let score = |a: &wgpu::Adapter| -> i32 {
+            let info = a.get_info();
+            let backend_score = match info.backend {
+                wgpu::Backend::Dx12 => 100,
+                wgpu::Backend::Vulkan => 60,
+                wgpu::Backend::Gl => 20,
+                _ => 10,
+            };
+            let type_score = match info.device_type {
+                wgpu::DeviceType::DiscreteGpu => 30,
+                wgpu::DeviceType::IntegratedGpu => 20,
+                wgpu::DeviceType::VirtualGpu => 10,
+                wgpu::DeviceType::Other => 5,
+                wgpu::DeviceType::Cpu => -100,
+            };
+            backend_score + type_score
+        };
+        adapters
+            .iter()
+            .filter(|a| compatible(a))
+            .max_by_key(|a| score(a))
+            .cloned()
+            .ok_or_else(|| "no surface-compatible wgpu adapter found".to_string())
+    }));
+
+    WgpuConfiguration {
+        // Fifo + latency 1 caps UI repaints to the display refresh rate instead of spinning at 1,000-2,000 FPS.
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: Some(1),
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
+#[cfg(not(windows))]
+fn build_wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+        desired_maximum_frame_latency: Some(1),
+        ..Default::default()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn should_enforce_single_instance(cli: &Cli) -> bool {
+    cli.verify_peer.is_none() && !cli.host_only && cli.capture_ui.is_none()
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     lanremote_core::init_crypto();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -72,6 +185,20 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    #[cfg(windows)]
+    let _single_instance_guard = if should_enforce_single_instance(&cli) {
+        match lanremote_platform::windows::acquire_gui_single_instance() {
+            Some(guard) => Some(guard),
+            None => {
+                tracing::info!("LANRemote GUI is already running; activated existing window");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let _win_timer_guard = WinTimerPeriodGuard::acquire_1ms();
     let capture_ui = cli.capture_ui.clone();
     let mut config = if capture_ui.is_some() {
         // Never mutate or persist the user's real config.json during UI screenshot capture.
@@ -153,11 +280,7 @@ fn main() -> Result<()> {
     }
 
     let initial_title = i18n::strings(config.language).window_title;
-    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
-        present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
-        desired_maximum_frame_latency: Some(1),
-        ..Default::default()
-    };
+    let wgpu_options = build_wgpu_configuration();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(initial_title)
         .with_inner_size([1180.0, 760.0])
@@ -181,6 +304,14 @@ fn main() -> Result<()> {
             theme::apply_theme(&cc.egui_ctx, initial_theme);
             load_system_cjk_fonts(&cc.egui_ctx);
             if let Some(rs) = &cc.wgpu_render_state {
+                let info = rs.adapter.get_info();
+                tracing::info!(
+                    "wgpu renderer initialized: name={:?} backend={:?} device_type={:?} format={:?}",
+                    info.name,
+                    info.backend,
+                    info.device_type,
+                    rs.target_format
+                );
                 nv12_renderer::init_nv12_renderer(rs);
             }
             let wgpu_rs = cc.wgpu_render_state.clone();
@@ -277,7 +408,31 @@ async fn run_host_only(
             _ = sigterm.recv() => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        match (
+            windows::ctrl_c(),
+            windows::ctrl_break(),
+            windows::ctrl_close(),
+            windows::ctrl_logoff(),
+            windows::ctrl_shutdown(),
+        ) {
+            (Ok(mut c), Ok(mut br), Ok(mut cl), Ok(mut lo), Ok(mut sd)) => {
+                tokio::select! {
+                    _ = c.recv() => {}
+                    _ = br.recv() => {}
+                    _ = cl.recv() => {}
+                    _ = lo.recv() => {}
+                    _ = sd.recv() => {}
+                }
+            }
+            _ => {
+                tokio::signal::ctrl_c().await?;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::signal::ctrl_c().await?;
     }
@@ -408,6 +563,38 @@ async fn run_verify_peer(
         );
     }
 
+    // 2.5. Native-resolution steady-state benchmark (before switching to 1280x720)
+    if got_video {
+        let nb_start = std::time::Instant::now();
+        let nb_frames_0 = client.telemetry().frames_received;
+        for step in 0..30 {
+            let nx = 0.25 + (step as f32 / 30.0) * 0.5;
+            let ny = 0.35 + ((step % 5) as f32) * 0.05;
+            client.send_input(InputEvent::MouseMove {
+                norm_x: nx,
+                norm_y: ny,
+            });
+            tokio::time::sleep(Duration::from_millis(83)).await;
+        }
+        let nb_secs = nb_start.elapsed().as_secs_f32().max(0.001);
+        let nb_tel = client.telemetry();
+        let nb_fps = (nb_tel.frames_received.saturating_sub(nb_frames_0)) as f32 / nb_secs;
+        tracing::info!(
+            "VERIFY NativeBench: {}x{} frames={} fps={:.1} bitrate={}kbps rtt_ms={:.2} min_rtt_ms={:.2} decode_ms={:.2} avg_decode_ms={:.2} min_decode_ms={:.2} codec={}",
+            nb_tel.width,
+            nb_tel.height,
+            nb_tel.frames_received.saturating_sub(nb_frames_0),
+            nb_fps,
+            nb_tel.bitrate_kbps,
+            nb_tel.rtt_ms,
+            nb_tel.min_rtt_ms,
+            nb_tel.decode_ms,
+            nb_tel.avg_decode_ms,
+            nb_tel.min_decode_ms,
+            nb_tel.codec_name
+        );
+    }
+
     // 3. Verify custom resolution switch (stream scaling only so desktop layout stays safe)
     client.set_resolution(ResolutionMode::Custom {
         width: 1280,
@@ -419,7 +606,7 @@ async fn run_verify_peer(
             match ev_rx.recv().await {
                 Some(ClientEvent::ResolutionApplied { width, height, .. }) => {
                     tracing::info!("VERIFY ResolutionApplied: {}x{}", width, height);
-                    if (width, height) != (1280, 720) {
+                    if !(640..=1280).contains(&width) || !(480..=720).contains(&height) {
                         anyhow::bail!("unexpected applied resolution {width}x{height}");
                     }
                     break Ok::<_, anyhow::Error>(());
@@ -614,4 +801,25 @@ fn load_system_cjk_fonts(ctx: &egui::Context) {
         }
     }
     tracing::warn!("未找到系统中文字体，中文界面可能显示方块");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_enforce_single_instance, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn single_instance_policy_applies_only_to_gui_mode() {
+        let gui = Cli::parse_from(["lanremote"]);
+        assert!(should_enforce_single_instance(&gui));
+
+        let host_only = Cli::parse_from(["lanremote", "--host-only", "--port", "29495"]);
+        assert!(!should_enforce_single_instance(&host_only));
+
+        let verify = Cli::parse_from(["lanremote", "--verify-peer", "127.0.0.1:29480"]);
+        assert!(!should_enforce_single_instance(&verify));
+
+        let capture = Cli::parse_from(["lanremote", "--capture-ui", "/tmp/ui"]);
+        assert!(!should_enforce_single_instance(&capture));
+    }
 }

@@ -158,6 +158,10 @@ pub struct ActiveSessionState {
     pub pending_offers: Vec<ReceivedFileOffer>,
     pub transfers: BTreeMap<String, TransferProgress>,
     pub pressed_keys: BTreeMap<String, u16>,
+    pub last_mouse_send_at: Option<Instant>,
+    pub perf_window_start: Instant,
+    pub perf_repaints: u64,
+    pub perf_mouse_tx: u64,
 }
 
 pub struct LanRemoteApp {
@@ -852,6 +856,10 @@ impl LanRemoteApp {
                                 pending_offers: Vec::new(),
                                 transfers: BTreeMap::new(),
                                 pressed_keys: BTreeMap::new(),
+                                last_mouse_send_at: None,
+                                perf_window_start: Instant::now(),
+                                perf_repaints: 0,
+                                perf_mouse_tx: 0,
                             });
                         }
                         Err(e) => {
@@ -1004,8 +1012,15 @@ impl eframe::App for LanRemoteApp {
                         .last_mouse_norm
                         .map(|(lx, ly)| (norm_x - lx).abs() > 1e-4 || (norm_y - ly).abs() > 1e-4)
                         .unwrap_or(true);
-                    if moved {
+                    if moved
+                        && sess
+                            .last_mouse_send_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(8))
+                            .unwrap_or(true)
+                    {
+                        sess.last_mouse_send_at = Some(Instant::now());
                         sess.last_mouse_norm = Some((norm_x, norm_y));
+                        sess.perf_mouse_tx += 1;
                         sess.client
                             .send_input(lanremote_protocol::InputEvent::MouseMove {
                                 norm_x,
@@ -1067,6 +1082,28 @@ impl eframe::App for LanRemoteApp {
 
         if self.session.is_some() {
             views::session::render(self, ctx);
+            if let Some(sess) = self.session.as_mut() {
+                sess.perf_repaints += 1;
+                let elapsed = sess.perf_window_start.elapsed().as_secs_f32();
+                if elapsed >= 2.0 {
+                    let (uploads, upload_us) = crate::nv12_renderer::take_cpu_upload_stats();
+                    let avg_upload_ms = if uploads > 0 {
+                        (upload_us as f32 / uploads as f32) / 1000.0
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(
+                        "ui perf: repaints/s={:.1} uploads/s={:.1} avg_upload_ms={:.2} mouse_tx/s={:.1}",
+                        sess.perf_repaints as f32 / elapsed,
+                        uploads as f32 / elapsed,
+                        avg_upload_ms,
+                        sess.perf_mouse_tx as f32 / elapsed
+                    );
+                    sess.perf_window_start = Instant::now();
+                    sess.perf_repaints = 0;
+                    sess.perf_mouse_tx = 0;
+                }
+            }
         } else {
             views::home::render(self, ctx);
         }
@@ -1281,6 +1318,10 @@ impl LanRemoteApp {
             pending_offers: Vec::new(),
             transfers: BTreeMap::new(),
             pressed_keys: BTreeMap::new(),
+            last_mouse_send_at: None,
+            perf_window_start: Instant::now(),
+            perf_repaints: 0,
+            perf_mouse_tx: 0,
         });
     }
 
