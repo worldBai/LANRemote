@@ -8,6 +8,7 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -40,6 +41,12 @@ class HardwareVideoDecoder {
     private var pendingPtsUs: Long = 0L
     private var pendingIsHevc: Boolean = false
     private val loggedFirstRender = AtomicBoolean(false)
+    @Volatile
+    private var waitingForKeyframe: Boolean = true
+    private val drainBroken = AtomicBoolean(false)
+    private val lastRenderTimeNs = AtomicLong(0L)
+    private val inputsSinceRender = AtomicInteger(0)
+    private var configuredMaxInputSize: Int = 0
 
     fun attachSurface(newSurface: Surface?) {
         lock.withLock {
@@ -67,10 +74,8 @@ class HardwareVideoDecoder {
                     if (w > 0) cachedParamsWidth = w
                     if (h > 0) cachedParamsHeight = h
                     submitAnnexBLocked(kf, w, h, pts, hevc)
-                } else if (currentWidth > 0 && currentHeight > 0 &&
-                    cachedSps != null && cachedPps != null && (!currentIsHevc || cachedVps != null)
-                ) {
-                    configureLocked(currentWidth, currentHeight, currentIsHevc)
+                } else {
+                    waitingForKeyframe = true
                 }
             }
         }
@@ -92,11 +97,13 @@ class HardwareVideoDecoder {
             pendingPtsUs = 0L
             pendingIsHevc = false
             loggedFirstRender.set(false)
+            configuredMaxInputSize = 0
         }
     }
 
-    fun submitAnnexB(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean) {
-        if (data.isEmpty()) return
+    fun submitAnnexB(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean): Boolean {
+        if (data.isEmpty()) return true
+        val isKf = containsKeyframe(data, isHevc)
         lock.withLock {
             val streamChanged = cachedParamsIsHevc != isHevc ||
                 (width > 0 && cachedParamsWidth > 0 && width != cachedParamsWidth) ||
@@ -112,52 +119,93 @@ class HardwareVideoDecoder {
             if (height > 0) cachedParamsHeight = height
             val targetSurface = surface
             if (targetSurface == null || !targetSurface.isValid) {
-                if (containsKeyframe(data, isHevc)) {
+                if (isKf) {
                     pendingKeyframe = data.copyOf()
                     pendingWidth = width
                     pendingHeight = height
                     pendingPtsUs = ptsUs
                     pendingIsHevc = isHevc
                 }
-                return
+                return true
             }
-            submitAnnexBLocked(data, width, height, ptsUs, isHevc)
+            return submitAnnexBLocked(data, width, height, ptsUs, isHevc)
         }
     }
 
-    private fun submitAnnexBLocked(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean) {
-        val targetSurface = surface ?: return
-        if (!targetSurface.isValid) return
+    private fun submitAnnexBLocked(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean): Boolean {
+        val targetSurface = surface ?: return true
+        if (!targetSurface.isValid) return true
+
+        val isKf = containsKeyframe(data, isHevc)
+        if (drainBroken.getAndSet(false)) {
+            Log.w(TAG, "Decoder output thread exited unexpectedly, resetting")
+            releaseCodecLocked()
+        }
+        if (configured && !isKf && inputsSinceRender.get() >= 15) {
+            val lastR = lastRenderTimeNs.get()
+            if (lastR > 0L && (System.nanoTime() - lastR) > 1_000_000_000L) {
+                Log.w(TAG, "Decoder output stalled >1s after ${inputsSinceRender.get()} inputs, resetting")
+                releaseCodecLocked()
+                return false
+            }
+        }
 
         val needReconfig = !configured ||
             currentIsHevc != isHevc ||
             (width > 0 && width != currentWidth) ||
-            (height > 0 && height != currentHeight)
+            (height > 0 && height != currentHeight) ||
+            (configuredMaxInputSize > 0 && data.size > configuredMaxInputSize)
+
+        if (waitingForKeyframe && !isKf) {
+            return false
+        }
 
         if (needReconfig) {
+            if (!isKf) {
+                waitingForKeyframe = true
+                return false
+            }
             val w = if (width > 0) width else currentWidth.coerceAtLeast(1280)
             val h = if (height > 0) height else currentHeight.coerceAtLeast(720)
-            if (!configureLocked(w, h, isHevc)) {
-                return
+            if (!configureLocked(w, h, isHevc, data.size)) {
+                waitingForKeyframe = true
+                return false
             }
         }
 
-        val mc = codec ?: return
+        val mc = codec ?: return false
         try {
-            val inIdx = mc.dequeueInputBuffer(5_000L)
-            if (inIdx >= 0) {
-                val buf = mc.getInputBuffer(inIdx)
-                if (buf != null && buf.capacity() >= data.size) {
-                    buf.clear()
-                    buf.put(data)
-                    mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, 0)
+            val inIdx = mc.dequeueInputBuffer(25_000L)
+            if (inIdx < 0) {
+                Log.w(TAG, "dequeueInputBuffer timed out (isKf=$isKf, size=${data.size}); requesting keyframe")
+                waitingForKeyframe = true
+                return false
+            }
+            val buf = mc.getInputBuffer(inIdx)
+            if (buf != null && buf.capacity() >= data.size) {
+                buf.clear()
+                buf.put(data)
+                val flags = if (isKf) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
+                if (isKf) {
+                    waitingForKeyframe = false
+                    inputsSinceRender.set(1)
+                    lastRenderTimeNs.set(System.nanoTime())
                 } else {
-                    mc.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
+                    inputsSinceRender.incrementAndGet()
                 }
+                return true
+            } else {
+                Log.w(TAG, "Input buffer too small (cap=${buf?.capacity()}, need=${data.size}); reconfiguring and requesting keyframe")
+                val nextCap = maxOf(configuredMaxInputSize, data.size * 2)
+                releaseCodecLocked()
+                configuredMaxInputSize = nextCap
+                return false
             }
         } catch (e: Exception) {
             Log.w(TAG, "MediaCodec decode error, resetting: ${e.message}")
             releaseCodecLocked()
+            return false
         }
     }
 
@@ -171,8 +219,15 @@ class HardwareVideoDecoder {
                 val outIdx = try {
                     mc.dequeueOutputBuffer(info, 10_000L)
                 } catch (_: IllegalStateException) {
+                    if (drainRunning && codecGen.get() == gen) {
+                        drainBroken.set(true)
+                    }
                     break
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (drainRunning && codecGen.get() == gen) {
+                        Log.w(TAG, "Decoder output loop failed: ${e.message}")
+                        drainBroken.set(true)
+                    }
                     break
                 }
                 if (outIdx >= 0) {
@@ -193,7 +248,11 @@ class HardwareVideoDecoder {
                             break
                         }
                     }
-                    runCatching { mc.releaseOutputBuffer(latestIdx, true) }
+                    runCatching {
+                        mc.releaseOutputBuffer(latestIdx, true)
+                        lastRenderTimeNs.set(System.nanoTime())
+                        inputsSinceRender.set(0)
+                    }
                     if (loggedFirstRender.compareAndSet(false, true)) {
                         Log.i(TAG, "First video frame rendered on Surface (${currentWidth}x${currentHeight})")
                     }
@@ -214,14 +273,21 @@ class HardwareVideoDecoder {
         width: Int,
         height: Int,
         isHevc: Boolean,
-        lowLatencyHints: Boolean,
+        tier: Int,
+        maxInputSize: Int,
     ): MediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
-        if (lowLatencyHints) {
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, 240)
+        when (tier) {
+            0 -> {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+            }
+            1 -> {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+            }
         }
-        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * height).coerceAtLeast(1_048_576))
+        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
         if (isHevc) {
             val vps = cachedVps
             val sps = cachedSps
@@ -239,14 +305,16 @@ class HardwareVideoDecoder {
         }
     }
 
-    private fun configureLocked(width: Int, height: Int, isHevc: Boolean): Boolean {
+    private fun configureLocked(width: Int, height: Int, isHevc: Boolean, minInputSize: Int = 0): Boolean {
         val targetSurface = surface ?: return false
         if (!targetSurface.isValid) return false
         releaseCodecLocked()
 
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        for (lowLatencyHints in listOf(true, false)) {
-            val format = buildMediaFormat(mime, width, height, isHevc, lowLatencyHints)
+        val maxInput = maxOf(width * height, 1_048_576, minInputSize)
+        val tierNames = listOf("low-latency+120fps", "low-latency", "standard fallback")
+        for (tier in tierNames.indices) {
+            val format = buildMediaFormat(mime, width, height, isHevc, tier, maxInput)
             var mc: MediaCodec? = null
             try {
                 mc = MediaCodec.createDecoderByType(mime)
@@ -257,19 +325,19 @@ class HardwareVideoDecoder {
                 currentHeight = height
                 currentIsHevc = isHevc
                 configured = true
+                configuredMaxInputSize = maxInput
                 loggedFirstRender.set(false)
                 val gen = codecGen.incrementAndGet()
                 startDrainThreadLocked(mc, gen)
-                val mode = if (lowLatencyHints) "low-latency=1" else "standard fallback"
-                Log.i(TAG, "Started ${mc.name} ($mime ${width}x${height}, $mode)")
+                Log.i(TAG, "Started ${mc.name} ($mime ${width}x${height}, ${tierNames[tier]})")
                 return true
             } catch (e: Exception) {
                 try {
                     mc?.release()
                 } catch (_: Exception) {
                 }
-                if (lowLatencyHints) {
-                    Log.w(TAG, "Low-latency configure failed ($mime ${width}x${height}): ${e.message}; retrying standard format")
+                if (tier < tierNames.lastIndex) {
+                    Log.w(TAG, "${tierNames[tier]} configure failed ($mime ${width}x${height}): ${e.message}; retrying ${tierNames[tier + 1]}")
                 } else {
                     Log.e(TAG, "Failed to start MediaCodec decoder ($mime ${width}x${height}): ${e.message}")
                 }
@@ -281,6 +349,10 @@ class HardwareVideoDecoder {
 
     private fun releaseCodecLocked() {
         configured = false
+        waitingForKeyframe = true
+        drainBroken.set(false)
+        inputsSinceRender.set(0)
+        lastRenderTimeNs.set(0L)
         drainRunning = false
         codecGen.incrementAndGet()
         val dt = drainThread

@@ -32,6 +32,7 @@ import android.view.Surface
 import com.lanremote.app.R
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.lanremote.app.MainActivity
 import com.lanremote.app.bridge.NativeBridge
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,7 +60,20 @@ class ScreenCaptureService : Service() {
     private var currentFps = 60
     private var currentBitrateKbps = 12_000
     private var currentIsHevc = false
+    private var requestedWidth = 1080
+    private var requestedHeight = 1920
+    private var requestedFps = 60
+    private var requestedIsHevc = false
     private var currentDensityDpi = DisplayMetrics.DENSITY_HIGH
+
+    private data class EncoderParams(
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateBps: Int,
+        val profile: Int?,
+        val level: Int?,
+    )
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -83,6 +97,12 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun alignDown(value: Int, align: Int, minVal: Int): Int {
+        val a = align.coerceAtLeast(2)
+        val minAligned = ((minVal + a - 1) / a) * a
+        return ((value / a) * a).coerceAtLeast(minAligned)
+    }
+
     private fun clampAspectPreserving(width: Int, height: Int): Pair<Int, Int> {
         var w = width.coerceAtLeast(1).toDouble()
         var h = height.coerceAtLeast(1).toDouble()
@@ -91,9 +111,91 @@ class ScreenCaptureService : Service() {
             w = kotlin.math.round(w * scale)
             h = kotlin.math.round(h * scale)
         }
-        val cw = (w.toInt().coerceIn(320, 3840)) and 1.inv()
-        val ch = (h.toInt().coerceIn(240, 2160)) and 1.inv()
+        val cw = (w.toInt().coerceIn(320, 3840)) and 15.inv()
+        val ch = (h.toInt().coerceIn(240, 2160)) and 15.inv()
         return cw.coerceAtLeast(320) to ch.coerceAtLeast(240)
+    }
+
+    private fun resolveEncoderParams(
+        mc: MediaCodec,
+        mime: String,
+        reqW: Int,
+        reqH: Int,
+        reqFps: Int,
+        reqBitrateKbps: Int,
+        isHevc: Boolean,
+    ): EncoderParams {
+        val caps = runCatching { mc.codecInfo.getCapabilitiesForType(mime) }.getOrNull()
+        val vc = caps?.videoCapabilities
+        val wAlign = maxOf(16, vc?.widthAlignment ?: 16)
+        val hAlign = maxOf(16, vc?.heightAlignment ?: 16)
+
+        val (baseW, baseH) = clampAspectPreserving(reqW, reqH)
+        var w = alignDown(baseW, wAlign, 320)
+        var h = alignDown(baseH, hAlign, 240)
+        var fps = reqFps.coerceIn(15, 120)
+        var bitrateBps = reqBitrateKbps.coerceIn(500, 60_000) * 1000
+
+        if (vc != null) {
+            val maxW = vc.supportedWidths.upper
+            val maxH = vc.supportedHeights.upper
+            val minW = vc.supportedWidths.lower
+            val minH = vc.supportedHeights.lower
+            if (w > maxW || h > maxH) {
+                val scale = minOf(maxW.toDouble() / w.toDouble(), maxH.toDouble() / h.toDouble())
+                w = alignDown(kotlin.math.round(w * scale).toInt(), wAlign, minW.coerceAtLeast(320))
+                h = alignDown(kotlin.math.round(h * scale).toInt(), hAlign, minH.coerceAtLeast(240))
+            }
+            if (!vc.isSizeSupported(w, h)) {
+                val origW = w
+                val origH = h
+                for (scale in listOf(0.85, 0.75, 0.6, 0.5)) {
+                    val cw = alignDown(kotlin.math.round(origW * scale).toInt(), wAlign, minW)
+                    val ch = alignDown(kotlin.math.round(origH * scale).toInt(), hAlign, minH)
+                    if (vc.isSizeSupported(cw, ch)) {
+                        w = cw
+                        h = ch
+                        break
+                    }
+                }
+            }
+            val maxFps = runCatching { vc.getSupportedFrameRatesFor(w, h).upper.toInt() }.getOrNull()
+            if (maxFps != null && maxFps > 0) {
+                fps = reqFps.coerceIn(15, maxFps.coerceAtLeast(15))
+            }
+            bitrateBps = (reqBitrateKbps.toLong() * 1000L)
+                .coerceIn(vc.bitrateRange.lower.toLong(), vc.bitrateRange.upper.toLong())
+                .toInt()
+        }
+
+        val profilePair = caps?.profileLevels?.let { levels ->
+            val wanted = if (isHevc) {
+                listOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            } else {
+                listOf(
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+                )
+            }
+            var best: Pair<Int, Int>? = null
+            for (prof in wanted) {
+                val maxLevel = levels.filter { it.profile == prof }.maxOfOrNull { it.level }
+                if (maxLevel != null) {
+                    best = prof to maxLevel
+                    break
+                }
+            }
+            best
+        }
+
+        return EncoderParams(
+            width = w,
+            height = h,
+            fps = fps,
+            bitrateBps = bitrateBps,
+            profile = profilePair?.first,
+            level = profilePair?.second,
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -132,7 +234,7 @@ class ScreenCaptureService : Service() {
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
-        val data = intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        val data = intent?.let { IntentCompat.getParcelableExtra(it, EXTRA_RESULT_DATA, Intent::class.java) }
         if (mediaProjection == null) {
             if (data == null || resultCode == 0) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -199,22 +301,30 @@ class ScreenCaptureService : Service() {
     }
 
     @Synchronized
-    fun startOrReconfigure(width: Int, height: Int, fps: Int, bitrateKbps: Int, isHevc: Boolean) {
+    fun startOrReconfigure(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        isHevc: Boolean,
+        allowDownscaleFallback: Boolean = true,
+    ) {
         val proj = mediaProjection ?: return
         val (w, h) = clampAspectPreserving(width, height)
         val f = fps.coerceIn(15, 120)
         val br = bitrateKbps.coerceIn(500, 60_000)
 
-        // Update bitrate in place to avoid tearing down MediaCodec or flashing an IDR glitch.
+        // Update bitrate in place to avoid tearing down MediaCodec or flashing an IDR glitch,
+        // matching against requested parameters so encoder-clamped dimensions don't trigger restarts.
         val activeEnc = encoder
         if (encoding.get() && activeEnc != null &&
-            w == currentWidth && h == currentHeight && f == currentFps && isHevc == currentIsHevc
+            w == requestedWidth && h == requestedHeight && f == requestedFps && isHevc == requestedIsHevc
         ) {
             if (br != currentBitrateKbps) {
                 currentBitrateKbps = br
                 runCatching {
                     activeEnc.setParameters(Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, br * 1000)
+                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, br.coerceIn(500, 60_000) * 1000)
                     })
                 }
             }
@@ -222,55 +332,70 @@ class ScreenCaptureService : Service() {
         }
 
         stopEncoderOnly()
-        currentWidth = w
-        currentHeight = h
-        currentFps = f
-        currentBitrateKbps = br
-        currentIsHevc = isHevc
+        requestedWidth = w
+        requestedHeight = h
+        requestedFps = f
+        requestedIsHevc = isHevc
 
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         var mc: MediaCodec? = null
         var surf: Surface? = null
         var opened = false
-        for (withProfile in listOf(true, false)) {
-            val format = MediaFormat.createVideoFormat(mime, w, h).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                setInteger(MediaFormat.KEY_BIT_RATE, br * 1000)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                setInteger(MediaFormat.KEY_FRAME_RATE, f)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, f)
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger(MediaFormat.KEY_PRIORITY, 0)
-                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-                if (withProfile) {
-                    setInteger(
-                        MediaFormat.KEY_PROFILE,
-                        if (isHevc) {
-                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
-                        } else {
-                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
-                        },
-                    )
-                }
-            }
+        var actualW = w
+        var actualH = h
+        var actualFps = f
+        var actualBrKbps = br
+        var lastError: String? = null
+        val tierNames = listOf("low-latency+profile", "vbr+bt709-compat", "minimal-omx")
+        for (tier in tierNames.indices) {
+            var candidate: MediaCodec? = null
             try {
-                mc = MediaCodec.createEncoderByType(mime).also {
-                    it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                candidate = MediaCodec.createEncoderByType(mime)
+                val params = resolveEncoderParams(candidate, mime, w, h, f, br, isHevc)
+                val format = MediaFormat.createVideoFormat(mime, params.width, params.height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, params.bitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, params.fps)
+                    when (tier) {
+                        0 -> {
+                            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                            setInteger(MediaFormat.KEY_OPERATING_RATE, params.fps)
+                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 4)
+                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+                            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                            setInteger(MediaFormat.KEY_PRIORITY, 0)
+                            setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                            if (params.profile != null && params.level != null) {
+                                setInteger(MediaFormat.KEY_PROFILE, params.profile)
+                                setInteger(MediaFormat.KEY_LEVEL, params.level)
+                            }
+                        }
+                        1 -> {
+                            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
+                        }
+                        else -> {
+                            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                        }
+                    }
                 }
-                surf = mc.createInputSurface()
-                mc.start()
+                candidate.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surf = candidate.createInputSurface()
+                candidate.start()
                 val vd = virtualDisplay
                 if (vd == null) {
                     virtualDisplay = proj.createVirtualDisplay(
                         "LANRemote-Host",
-                        w,
-                        h,
+                        params.width,
+                        params.height,
                         currentDensityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                         surf,
@@ -278,39 +403,61 @@ class ScreenCaptureService : Service() {
                         mainHandler,
                     )
                 } else {
-                    vd.resize(w, h, currentDensityDpi)
+                    vd.resize(params.width, params.height, currentDensityDpi)
                     vd.surface = surf
                 }
+                mc = candidate
+                actualW = params.width
+                actualH = params.height
+                actualFps = params.fps
+                actualBrKbps = (params.bitrateBps / 1000).coerceAtLeast(1)
                 opened = true
+                Log.i(TAG, "Configured ${candidate.name} using tier=${tierNames[tier]} (${params.width}x${params.height}@${params.fps}fps ${actualBrKbps}kbps)")
                 break
             } catch (e: Exception) {
-                if (withProfile) {
-                    Log.w(TAG, "Encoder open with explicit profile failed ($mime ${w}x${h}): ${e.message}; retrying default profile")
-                } else {
-                    Log.e(TAG, "Encoder open failed ($mime ${w}x${h}): ${e.message}")
-                }
-                runCatching { mc?.stop() }
-                runCatching { mc?.release() }
+                lastError = e.message ?: e.javaClass.simpleName
+                Log.w(TAG, "Encoder tier=${tierNames[tier]} failed ($mime ${w}x${h}@${f}fps): $lastError")
+                runCatching { candidate?.stop() }
+                runCatching { candidate?.release() }
                 runCatching { surf?.release() }
-                mc = null
                 surf = null
             }
         }
         if (!opened || mc == null || surf == null) {
             if (isHevc) {
-                startOrReconfigure(w, h, f, br, false)
+                startOrReconfigure(w, h, f, br, false, allowDownscaleFallback)
+                return
             }
+            if (allowDownscaleFallback && (w > 1280 || h > 1280 || f > 30)) {
+                val scale = minOf(1.0, 1280.0 / maxOf(w, h).toDouble())
+                val fw = alignDown(kotlin.math.round(w * scale).toInt(), 16, 320)
+                val fh = alignDown(kotlin.math.round(h * scale).toInt(), 16, 240)
+                val ff = minOf(f, 30)
+                Log.w(TAG, "Retrying H.264 encoder at downscaled fallback ${fw}x${fh}@${ff}fps")
+                startOrReconfigure(fw, fh, ff, minOf(br, 8_000), false, allowDownscaleFallback = false)
+                return
+            }
+            val safeErr = (lastError ?: "unknown").replace("\\", "\\\\").replace("\"", "\\\"")
+            Log.e(TAG, "All encoder fallbacks failed ($mime ${w}x${h}@${f}fps): $safeErr")
+            NativeBridge.onEventJson(
+                """{"type":"host_error","message":"视频编码器启动失败 ($mime ${w}x${h}@${f}fps): $safeErr"}""",
+            )
             return
         }
 
+        currentWidth = actualW
+        currentHeight = actualH
+        currentFps = actualFps
+        currentBitrateKbps = actualBrKbps
+        currentIsHevc = isHevc
         encoder = mc
         inputSurface = surf
         encoding.set(true)
-        encodeThread = Thread({ drainEncoderLoop(mc, w, h, isHevc) }, "lanremote-enc").apply {
+        encodeThread = Thread({ drainEncoderLoop(mc, actualW, actualH, isHevc) }, "lanremote-enc").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
-        Log.i(TAG, "Started host encoder ${mc.name} ($mime ${w}x${h}@${f}fps ${br}kbps)")
+        Log.i(TAG, "Started host encoder ${mc.name} ($mime ${actualW}x${actualH}@${actualFps}fps ${actualBrKbps}kbps)")
     }
 
     @Synchronized
@@ -353,7 +500,8 @@ class ScreenCaptureService : Service() {
                 buf.get(packet)
 
                 val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                val isKey = ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) ||
+                    containsKeyframeNal(packet, isHevc)
                 if (isConfig) {
                     csdBytes = packet
                 } else {
@@ -381,6 +529,32 @@ class ScreenCaptureService : Service() {
                 break
             }
         }
+    }
+
+    private fun containsKeyframeNal(data: ByteArray, isHevc: Boolean): Boolean {
+        var i = 0
+        while (i + 4 < data.size) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                val sc = when {
+                    data[i + 2] == 1.toByte() -> 3
+                    i + 5 < data.size && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> 4
+                    else -> 0
+                }
+                if (sc > 0) {
+                    val nal = data[i + sc].toInt()
+                    if (isHevc) {
+                        val ntype = (nal shr 1) and 0x3F
+                        if (ntype in 16..21) return true
+                    } else if ((nal and 0x1F) == 5) {
+                        return true
+                    }
+                    i += sc + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 
     private fun containsParameterSet(data: ByteArray, isHevc: Boolean): Boolean {

@@ -68,8 +68,8 @@ object NativeBridge {
         eventListener?.invoke(json)
     }
 
-    fun onVideoPacket(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean) {
-        videoDecoder.submitAnnexB(data, width, height, ptsUs, isHevc)
+    fun onVideoPacket(data: ByteArray, width: Int, height: Int, ptsUs: Long, isHevc: Boolean): Boolean {
+        return videoDecoder.submitAnnexB(data, width, height, ptsUs, isHevc)
     }
 
     fun onAudioPcm(pcm: ShortArray) {

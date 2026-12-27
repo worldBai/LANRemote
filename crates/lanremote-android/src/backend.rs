@@ -550,12 +550,12 @@ impl VideoDecoder for AndroidSurfaceDecoder {
     ) -> Result<Option<DecodedFrame>, PlatformError> {
         self.codec = codec;
         let is_hevc = codec == VideoCodec::H265AnnexB;
-        with_bridge(|env, obj| {
+        let accepted = with_bridge(|env, obj| {
             let jbytes = env.byte_array_from_slice(data)?;
             env.call_method(
                 obj,
                 "onVideoPacket",
-                "([BIIJZ)V",
+                "([BIIJZ)Z",
                 &[
                     JValue::Object(&jbytes),
                     JValue::Int(width as i32),
@@ -563,19 +563,27 @@ impl VideoDecoder for AndroidSurfaceDecoder {
                     JValue::Long(pts_us as i64),
                     JValue::Bool(u8::from(is_hevc)),
                 ],
-            )?;
-            Ok(())
+            )?
+            .z()
         });
-        Ok(Some(DecodedFrame {
-            width,
-            height,
-            pts_us,
-            codec,
-            #[cfg(target_os = "android")]
-            data: FramePixelData::AndroidSurface,
-            #[cfg(not(target_os = "android"))]
-            data: FramePixelData::CpuRgba(Vec::new()),
-        }))
+        match accepted {
+            Some(true) => Ok(Some(DecodedFrame {
+                width,
+                height,
+                pts_us,
+                codec,
+                #[cfg(target_os = "android")]
+                data: FramePixelData::AndroidSurface,
+                #[cfg(not(target_os = "android"))]
+                data: FramePixelData::CpuRgba(Vec::new()),
+            })),
+            Some(false) => Err(PlatformError::Codec(
+                "android decoder requested keyframe".into(),
+            )),
+            None => Err(PlatformError::Codec(
+                "android bridge unavailable".into(),
+            )),
+        }
     }
 
     fn decoder_name(&self) -> &'static str {
