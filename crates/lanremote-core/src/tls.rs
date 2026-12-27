@@ -191,8 +191,7 @@ fn low_latency_transport() -> TransportConfig {
     cfg.keep_alive_interval(Some(Duration::from_secs(2)));
     // LAN baseline instead of Quinn's default 333ms WAN initial RTT.
     cfg.initial_rtt(Duration::from_millis(4));
-    // Avoid Linux UDP GSO sendmsg EIO (os error 5) burst drop on first keyframe.
-    #[cfg(target_os = "linux")]
+    // Avoid UDP GSO burst drops across Wi-Fi / Linux sendmsg EIO (os error 5) on large keyframes.
     cfg.enable_segmentation_offload(false);
     // Acknowledge every 4th packet (<=1ms tail delay) to avoid Wi-Fi reverse-ACK contention.
     let mut ack_cfg = quinn::AckFrequencyConfig::default();
@@ -212,10 +211,10 @@ fn low_latency_transport() -> TransportConfig {
     cfg.datagram_send_buffer_size(16 * 1024);
     cfg.max_concurrent_bidi_streams(64u32.into());
     cfg.max_concurrent_uni_streams(256u32.into());
-    // Balance headroom for 30-80 Mbps @ 120fps bursts against bounded in-QUIC buffering.
-    cfg.stream_receive_window((2 * 1024 * 1024u32).into());
-    cfg.receive_window((16 * 1024 * 1024u32).into());
-    cfg.send_window(16 * 1024 * 1024u64);
+    // Tighten per-stream window to limit in-QUIC bufferbloat on Wi-Fi jitter.
+    cfg.stream_receive_window((512 * 1024u32).into());
+    cfg.receive_window((8 * 1024 * 1024u32).into());
+    cfg.send_window(8 * 1024 * 1024u64);
     cfg
 }
 

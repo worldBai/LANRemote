@@ -1687,6 +1687,7 @@ async fn video_sender_loop(
             };
             let raw_hdr = hdr.encode();
             let kind_byte = [StreamKind::VideoGop as u8];
+            let write_t0 = Instant::now();
             let write_res = if opened_new {
                 let mut chunks = [
                     bytes::Bytes::copy_from_slice(&kind_byte),
@@ -1705,6 +1706,15 @@ async fn video_sender_loop(
                 current_stream = None;
                 let _ = kf_req_tx.send(());
             } else {
+                if !pkt.is_keyframe && write_t0.elapsed() > MAX_FRAME_AGE {
+                    if let Some(mut old) = current_stream.take() {
+                        let _ = old.reset(0u32.into());
+                    }
+                    if last_age_kf.elapsed() >= Duration::from_millis(200) {
+                        last_age_kf = Instant::now();
+                        let _ = kf_req_tx.send(());
+                    }
+                }
                 perf_frames += 1;
                 perf_bytes += payload_len as u64;
                 let elapsed = perf_start.elapsed().as_secs_f32();

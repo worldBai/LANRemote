@@ -710,6 +710,9 @@ impl LanRemoteClient {
             let dec_drops = Arc::clone(&dec_drops_acc);
             let dec_wake = on_frame_wake.clone();
             let dec_q_worker = Arc::clone(&dec_queue);
+            let dec_kf_tx = vid_kf_tx.clone();
+            let dec_last_kf_ms = Arc::clone(&last_kf_req_ms);
+            let dec_kf_reqs = Arc::clone(&kf_reqs_acc);
             let _ = std::thread::Builder::new()
                 .name("lanremote-video-dec".into())
                 .spawn(move || {
@@ -802,6 +805,23 @@ impl LanRemoteClient {
                                     job.gop,
                                     job.uni_frame
                                 );
+                                let now_ms = session_start.elapsed().as_millis() as u64;
+                                if now_ms >= 200 {
+                                    let prev = dec_last_kf_ms.load(Ordering::Relaxed);
+                                    if (prev == 0 || now_ms.saturating_sub(prev) >= KF_DEBOUNCE_MS)
+                                        && dec_last_kf_ms
+                                            .compare_exchange(
+                                                prev,
+                                                now_ms.max(1),
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                    {
+                                        dec_kf_reqs.fetch_add(1, Ordering::Relaxed);
+                                        let _ = dec_kf_tx.send(ControlMessage::RequestKeyFrame);
+                                    }
+                                }
                             }
                         }
                     }
@@ -832,13 +852,11 @@ impl LanRemoteClient {
                         return;
                     }
                     let my_gop = uni.id().index() + 1;
-                    let prev_gop = latest_gop_ref.fetch_max(my_gop, Ordering::AcqRel);
-                    if my_gop <= prev_gop {
+                    if my_gop <= latest_gop_ref.load(Ordering::Acquire) {
                         let _ = uni.stop(0u32.into());
                         return;
                     }
-                    g_acc.fetch_add(1, Ordering::Relaxed);
-                    let _ = gop_tx_ref.send(my_gop);
+                    let mut promoted = false;
                     let mut uni_frames = 0u64;
                     loop {
                         if *rx_watch.borrow() > my_gop {
@@ -863,6 +881,18 @@ impl LanRemoteClient {
                                 break;
                             }
                         };
+                        // Promote this GOP only after its first frame finishes reading so the
+                        // previous GOP keeps playing smoothly during large IDR transfers.
+                        if !promoted {
+                            let prev_gop = latest_gop_ref.fetch_max(my_gop, Ordering::AcqRel);
+                            if my_gop <= prev_gop {
+                                let _ = uni.stop(0u32.into());
+                                break;
+                            }
+                            promoted = true;
+                            g_acc.fetch_add(1, Ordering::Relaxed);
+                            let _ = gop_tx_ref.send(my_gop);
+                        }
                         uni_frames += 1;
                         if uni_frames == 1 && my_gop <= 3 {
                             tracing::info!(
