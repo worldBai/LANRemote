@@ -721,7 +721,7 @@ static void mf_encoder_apply_rate_control(
         set_codec_api_u32(codec_api, CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
         set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMeanBitRate, avg_bps);
     }
-    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 10U);
+    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 4U);
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonQualityVsSpeed, preset_to_quality_vs_speed(preset));
     if (!is_hevc) {
         set_codec_api_bool(codec_api, CODECAPI_AVEncH264CABACEnable, true);
@@ -742,7 +742,7 @@ static void mf_encoder_update_bitrate_runtime(
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMeanBitRate, avg_bps);
     // Re-apply MaxBitRate after MeanBitRate so decreasing bitrate keeps Mean <= Max on strict MFTs.
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonMaxBitRate, max_bps);
-    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 10U);
+    set_codec_api_u32(codec_api, CODECAPI_AVEncMPVGOPSize, safe_fps * 4U);
     set_codec_api_u32(codec_api, CODECAPI_AVEncCommonQualityVsSpeed, preset_to_quality_vs_speed(preset));
 }
 
@@ -1209,8 +1209,10 @@ static bool mf_encoder_submit_sample(
     bool force_keyframe,
     HANDLE stop_event,
     LRWinEncodedPacketCb cb,
-    void *ctx
+    void *ctx,
+    bool *submitted_out = nullptr
 ) {
+    if (submitted_out) *submitted_out = false;
     if (!enc || !enc->mft || !sample) return false;
 
     if (enc->is_async) {
@@ -1236,6 +1238,7 @@ static bool mf_encoder_submit_sample(
     if (FAILED(hr)) {
         return false;
     }
+    if (submitted_out) *submitted_out = true;
 
     if (enc->is_async) {
         if (enc->need_input_credits > 0) enc->need_input_credits--;
@@ -1994,11 +1997,15 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
     size_t raw_bgra_cap = 0;
     uint64_t bgra_gen = 0;
     uint64_t cursor_gen = 0;
+    uint64_t last_enc_bgra_gen = 0;
+    uint64_t last_enc_cursor_gen = 0;
     uint64_t seen_nvenc_gen = lr_win_nvenc_get_gen();
     uint64_t last_dupl_retry_us = 0;
     uint64_t last_enc_retry_us = 0;
     uint64_t enc_retry_backoff_us = 1000000ULL;
     uint64_t start_us = lr_win_monotonic_us();
+    uint64_t last_change_us = start_us;
+    uint64_t last_enc_us = 0;
     uint64_t next_frame_us = start_us;
 
     bool stats_on = lr_win_video_stats_enabled();
@@ -2016,6 +2023,10 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
         has_bgra_frame = false;
         bgra_gen = 0;
         cursor_gen = 0;
+        last_enc_bgra_gen = 0;
+        last_enc_cursor_gen = 0;
+        last_enc_us = 0;
+        last_change_us = lr_win_monotonic_us();
         SafeRelease(bgra_readback);
         readback_w = 0;
         readback_h = 0;
@@ -2077,6 +2088,10 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
             ok = mf_encoder_open(&enc, d3d_dev, capture_vendor_id, cur_w, cur_h, cur_fps, cur_br, cur_pref, false);
         }
         if (ok) {
+            last_enc_bgra_gen = 0;
+            last_enc_cursor_gen = 0;
+            last_enc_us = 0;
+            last_change_us = lr_win_monotonic_us();
             enc_retry_backoff_us = 1000000ULL;
             AcquireSRWLockExclusive(&sess->cfg_lock);
             sess->is_hevc = enc.is_hevc;
@@ -2199,13 +2214,19 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
 
         st_loops++;
         bool encoded = false;
+        bool submitted_frame = false;
+        bool skipped_idle = false;
         bool gpu_vp_failed = false;
         ID3D11Texture2D *src_tex = bgra_copy;
         if (dupl) {
             IDXGIResource *res = nullptr;
             DXGI_OUTDUPL_FRAME_INFO fi = {};
-            // Once we hold a desktop texture, poll DXGI non-blockingly so encoder pacing stays exact.
-            DWORD acquire_ms = has_bgra_frame ? 0U : 8U;
+            // Wait up to 8ms when idle so DXGI wakes immediately on clicks/updates while
+            // keeping non-blocking pacing during active motion.
+            bool is_static_idle = has_bgra_frame && enc.mft && !force_kf && !dirty && !nvenc_changed &&
+                                  (bgra_gen == last_enc_bgra_gen) && (cursor_gen == last_enc_cursor_gen) &&
+                                  (now_us >= last_change_us) && ((now_us - last_change_us) >= 250000ULL);
+            DWORD acquire_ms = (!has_bgra_frame || is_static_idle) ? 8U : 0U;
             uint64_t t_acq0 = stats_on ? lr_win_monotonic_us() : 0;
             HRESULT hr = dupl->AcquireNextFrame(acquire_ms, &fi, &res);
             if (stats_on) st_acq_us += (lr_win_monotonic_us() - t_acq0);
@@ -2300,93 +2321,115 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
                 dupl->ReleaseFrame();
             }
 
+            uint64_t post_acq_us = lr_win_monotonic_us();
+            bool content_changed = (bgra_gen != last_enc_bgra_gen) || (cursor_gen != last_enc_cursor_gen) ||
+                                   force_kf || dirty || nvenc_changed;
+            if (content_changed) {
+                last_change_us = post_acq_us;
+            }
+            bool should_encode = !has_bgra_frame || !enc.mft || content_changed ||
+                                 (post_acq_us >= last_change_us && (post_acq_us - last_change_us) < 250000ULL) ||
+                                 (post_acq_us >= last_enc_us && (post_acq_us - last_enc_us) >= 250000ULL);
+
             if (bgra_copy && has_bgra_frame && src_w >= 2 && src_h >= 2) {
-                src_tex = show_cursor
-                    ? composite_dxgi_cursor_bgra(
-                          d3d_dev,
-                          d3d_ctx,
-                          bgra_copy,
-                          &bgra_copy_desc,
-                          src_w,
-                          src_h,
-                          bgra_gen,
-                          cursor_gen,
-                          &vp,
-                          &cursor
-                      )
-                    : bgra_copy;
-                if (enc.mft) {
-                    bool can_submit = true;
-                    if (enc.is_async) {
-                        uint64_t wait_us = interval_us / 2ULL;
-                        if (wait_us > 4000ULL) wait_us = 4000ULL;
-                        uint64_t now_chk = lr_win_monotonic_us();
-                        mf_encoder_prune_in_flight(&enc, now_chk);
-                        bool stalled = (enc.in_flight_len >= 3);
-                        if (enc.need_input_credits == 0 || stalled) {
-                            if (!mf_encoder_wait_for_events(
-                                    &enc,
-                                    sess->stop_event,
-                                    wait_us,
-                                    true,
-                                    sess->cb,
-                                    sess->ctx)) {
-                                recover_encoder_if_needed(force_kf);
+                if (should_encode) {
+                    src_tex = show_cursor
+                        ? composite_dxgi_cursor_bgra(
+                              d3d_dev,
+                              d3d_ctx,
+                              bgra_copy,
+                              &bgra_copy_desc,
+                              src_w,
+                              src_h,
+                              bgra_gen,
+                              cursor_gen,
+                              &vp,
+                              &cursor
+                          )
+                        : bgra_copy;
+                    if (enc.mft) {
+                        bool can_submit = true;
+                        if (enc.is_async) {
+                            uint64_t wait_us = interval_us / 2ULL;
+                            if (wait_us > 4000ULL) wait_us = 4000ULL;
+                            uint64_t now_chk = lr_win_monotonic_us();
+                            mf_encoder_prune_in_flight(&enc, now_chk);
+                            bool stalled = (enc.in_flight_len >= 3);
+                            if (enc.need_input_credits == 0 || stalled) {
+                                if (!mf_encoder_wait_for_events(
+                                        &enc,
+                                        sess->stop_event,
+                                        wait_us,
+                                        true,
+                                        sess->cb,
+                                        sess->ctx)) {
+                                    recover_encoder_if_needed(force_kf);
+                                }
+                            }
+                            can_submit = (enc.mft && bgra_copy && has_bgra_frame &&
+                                          (!enc.is_async || enc.need_input_credits > 0));
+                            if (!bgra_copy || !has_bgra_frame) {
+                                src_tex = nullptr;
                             }
                         }
-                        can_submit = (enc.mft && bgra_copy && has_bgra_frame &&
-                                      (!enc.is_async || enc.need_input_credits > 0));
-                        if (!bgra_copy || !has_bgra_frame) {
-                            src_tex = nullptr;
+                        if (!can_submit) {
+                            st_skip_cred++;
                         }
-                    }
-                    if (!can_submit) {
-                        st_skip_cred++;
-                    }
-                    if (can_submit) {
-                        uint64_t t_vp0 = stats_on ? lr_win_monotonic_us() : 0;
-                        if (gpu_vp_ensure(&vp, d3d_dev, d3d_ctx, src_w, src_h, cur_w, cur_h)) {
-                            ID3D11Texture2D *nv12_out = gpu_vp_convert(&vp, src_tex, true);
-                            if (nv12_out) {
-                                if (enc.uses_d3d) {
-                                    d3d_ctx->Flush();
-                                }
-                                if (stats_on) {
-                                    st_vp_ok++;
-                                    st_vp_us += (lr_win_monotonic_us() - t_vp0);
-                                }
-                                uint64_t pts = lr_win_monotonic_us() - start_us;
-                                IMFSample *sample = build_nv12_sample_from_tex(
-                                    d3d_dev,
-                                    d3d_ctx,
-                                    nv12_out,
-                                    enc.uses_d3d,
-                                    cur_w,
-                                    cur_h,
-                                    pts,
-                                    cur_fps,
-                                    &nv12_staging
-                                );
-                                if (sample) {
-                                    uint64_t t_sub0 = stats_on ? lr_win_monotonic_us() : 0;
-                                    if (!mf_encoder_submit_sample(&enc, sample, force_kf, sess->stop_event, sess->cb, sess->ctx)) {
-                                        recover_encoder_if_needed(force_kf);
-                                    } else {
-                                        encoded = true;
-                                        st_sub_ok++;
+                        if (can_submit) {
+                            uint64_t t_vp0 = stats_on ? lr_win_monotonic_us() : 0;
+                            if (gpu_vp_ensure(&vp, d3d_dev, d3d_ctx, src_w, src_h, cur_w, cur_h)) {
+                                ID3D11Texture2D *nv12_out = gpu_vp_convert(&vp, src_tex, true);
+                                if (nv12_out) {
+                                    if (enc.uses_d3d) {
+                                        d3d_ctx->Flush();
                                     }
-                                    if (stats_on) st_sub_us += (lr_win_monotonic_us() - t_sub0);
-                                    SafeRelease(sample);
+                                    if (stats_on) {
+                                        st_vp_ok++;
+                                        st_vp_us += (lr_win_monotonic_us() - t_vp0);
+                                    }
+                                    uint64_t pts = lr_win_monotonic_us() - start_us;
+                                    IMFSample *sample = build_nv12_sample_from_tex(
+                                        d3d_dev,
+                                        d3d_ctx,
+                                        nv12_out,
+                                        enc.uses_d3d,
+                                        cur_w,
+                                        cur_h,
+                                        pts,
+                                        cur_fps,
+                                        &nv12_staging
+                                    );
+                                    if (sample) {
+                                        uint64_t t_sub0 = stats_on ? lr_win_monotonic_us() : 0;
+                                        bool sub_ok = false;
+                                        if (!mf_encoder_submit_sample(&enc, sample, force_kf, sess->stop_event, sess->cb, sess->ctx, &sub_ok)) {
+                                            recover_encoder_if_needed(force_kf);
+                                        } else {
+                                            encoded = true;
+                                            submitted_frame = sub_ok;
+                                            if (sub_ok) {
+                                                last_enc_bgra_gen = bgra_gen;
+                                                last_enc_cursor_gen = cursor_gen;
+                                                last_enc_us = lr_win_monotonic_us();
+                                                st_sub_ok++;
+                                            }
+                                        }
+                                        if (stats_on) st_sub_us += (lr_win_monotonic_us() - t_sub0);
+                                        SafeRelease(sample);
+                                    }
+                                } else {
+                                    st_vp_fail++;
+                                    gpu_vp_failed = true;
                                 }
                             } else {
                                 st_vp_fail++;
                                 gpu_vp_failed = true;
                             }
-                        } else {
-                            st_vp_fail++;
-                            gpu_vp_failed = true;
                         }
                     }
+                } else {
+                    skipped_idle = true;
+                    encoded = true;
                 }
             }
         }
@@ -2452,7 +2495,11 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
                 InterlockedExchange(&sess->active_codec, LR_WIN_CODEC_RAW_BGRA);
                 InterlockedExchangePointer((PVOID volatile *)&sess->encoder_name, (PVOID)"RGBA+LZ4");
                 sess->cb(sess->ctx, raw_bgra_buf, need, cur_w, cur_h, pts, true, LR_WIN_CODEC_RAW_BGRA);
+                last_enc_bgra_gen = bgra_gen;
+                last_enc_cursor_gen = cursor_gen;
+                last_enc_us = lr_win_monotonic_us();
                 encoded = true;
+                submitted_frame = true;
             }
         }
 
@@ -2525,8 +2572,14 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
                     sample = build_nv12_sample_from_cpu(gdi_buf, gw, gh, gw * 4, cur_w, cur_h, pts, cur_fps);
                 }
                 if (sample) {
-                    if (!mf_encoder_submit_sample(&enc, sample, force_kf, sess->stop_event, sess->cb, sess->ctx)) {
+                    bool sub_ok = false;
+                    if (!mf_encoder_submit_sample(&enc, sample, force_kf, sess->stop_event, sess->cb, sess->ctx, &sub_ok)) {
                         recover_encoder_if_needed(force_kf);
+                    } else if (sub_ok) {
+                        submitted_frame = true;
+                        last_enc_bgra_gen = bgra_gen;
+                        last_enc_cursor_gen = cursor_gen;
+                        last_enc_us = lr_win_monotonic_us();
                     }
                     SafeRelease(sample);
                 }
@@ -2534,9 +2587,18 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
             if (stats_on) st_gdi_us += (lr_win_monotonic_us() - t_gdi0);
         }
 
-        next_frame_us += interval_us;
+        // Preserve keyframe requests if the frame was skipped before ProcessInput.
+        if (force_kf && !submitted_frame) {
+            InterlockedExchange(&sess->force_kf, 1);
+        }
+
+        if (skipped_idle) {
+            next_frame_us = lr_win_monotonic_us();
+        } else {
+            next_frame_us += interval_us;
+        }
         uint64_t after_us = lr_win_monotonic_us();
-        if (after_us + 500ULL < next_frame_us) {
+        if (!skipped_idle && after_us + 500ULL < next_frame_us) {
             uint64_t t_wait0 = stats_on ? after_us : 0;
             if (enc.mft && enc.is_async && enc.evt_relay) {
                 if (!mf_encoder_wait_for_events(
