@@ -66,6 +66,7 @@ data class TelemetryState(
     val width: Int = 0,
     val height: Int = 0,
     val codecName: String = "",
+    val decoderName: String = "",
 )
 
 data class SessionState(
@@ -102,7 +103,7 @@ data class HostState(
 data class SettingsState(
     val language: UiLang = UiLang.ZH_HANS,
     val fps: Int = 60,
-    val bitrateKbps: Int = 12_000,
+    val bitrateKbps: Int = 20_000,
     val isHevc: Boolean = false,
     val enableAudio: Boolean = true,
     val syncHostResolution: Boolean = true,
@@ -159,14 +160,17 @@ class AppViewModel : ViewModel() {
                     val tJson = NativeBridge.nativeGetTelemetryJson()
                     runCatching {
                         val o = JSONObject(tJson)
+                        val decStats = NativeBridge.videoDecoder.getStats()
                         val tel = TelemetryState(
                             rttMs = o.optDouble("rtt_ms", 0.0).toFloat(),
                             fps = o.optDouble("fps", 0.0).toFloat(),
                             bitrateKbps = o.optInt("bitrate_kbps", 0),
-                            decodeMs = o.optDouble("decode_ms", 0.0).toFloat(),
+                            decodeMs = decStats.decodeMs.takeIf { it > 0f }
+                                ?: o.optDouble("decode_ms", 0.0).toFloat(),
                             width = o.optInt("width", 0),
                             height = o.optInt("height", 0),
                             codecName = o.optNonNullString("codec_name", ""),
+                            decoderName = decStats.decoderName,
                         )
                         _state.update { s ->
                             s.session?.let { sess -> s.copy(session = sess.copy(telemetry = tel)) } ?: s
@@ -240,7 +244,7 @@ class AppViewModel : ViewModel() {
             val settings = SettingsState(
                 language = UiLang.fromWire(o.optNonNullString("language", "ZhHans")),
                 fps = o.optInt("default_fps", 60),
-                bitrateKbps = o.optInt("default_bitrate_kbps", 12_000),
+                bitrateKbps = o.optInt("default_bitrate_kbps", 20_000),
                 isHevc = codecStr == "H265AnnexB",
                 enableAudio = o.optBoolean("enable_audio", true),
                 syncHostResolution = o.optBoolean("sync_host_resolution", true),

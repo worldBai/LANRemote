@@ -1,4 +1,5 @@
-use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::{JNIEnv, JavaVM};
 use lanremote_platform::{
     AudioCapture, AudioPlayer, CapturePipeline, ClipboardContent, ClipboardMonitor, DecodedFrame,
@@ -13,9 +14,20 @@ use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[derive(Clone, Copy)]
+struct CachedMethodId(JMethodID);
+
+// Safety: JNI jmethodIDs remain valid for the lifetime of the loaded class
+// (held alive by `bridge_obj: GlobalRef`) and are safe to share across threads.
+unsafe impl Send for CachedMethodId {}
+unsafe impl Sync for CachedMethodId {}
+
 struct JniBridgeTarget {
     vm: JavaVM,
     bridge_obj: GlobalRef,
+    on_video_direct: Option<CachedMethodId>,
+    on_audio_direct: Option<CachedMethodId>,
+    on_remote_input: Option<CachedMethodId>,
 }
 
 static JNI_TARGET: OnceLock<Mutex<Option<Arc<JniBridgeTarget>>>> = OnceLock::new();
@@ -24,20 +36,75 @@ fn jni_slot() -> &'static Mutex<Option<Arc<JniBridgeTarget>>> {
     JNI_TARGET.get_or_init(|| Mutex::new(None))
 }
 
-/// Register the Kotlin `NativeBridge` singleton object so Rust worker threads can invoke callbacks.
-pub fn register_jni_bridge(vm: JavaVM, bridge_obj: GlobalRef) {
-    *jni_slot().lock() = Some(Arc::new(JniBridgeTarget { vm, bridge_obj }));
+fn lookup_method_id(
+    env: &mut JNIEnv,
+    class: &jni::objects::JClass,
+    name: &str,
+    sig: &str,
+) -> Option<CachedMethodId> {
+    match env.get_method_id(class, name, sig) {
+        Ok(id) => Some(CachedMethodId(id)),
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            tracing::warn!("JNI method lookup failed for {name}{sig}: {err}");
+            None
+        }
+    }
 }
 
-/// Execute a closure with an attached `JNIEnv` and a reference to the Kotlin `NativeBridge` object.
-pub fn with_bridge<R, F>(f: F) -> Option<R>
+/// Register the Kotlin `NativeBridge` singleton object so Rust worker threads can invoke callbacks.
+pub fn register_jni_bridge(env: &mut JNIEnv, bridge_obj: JObject) -> bool {
+    let Ok(vm) = env.get_java_vm() else {
+        return false;
+    };
+    let Ok(global_ref) = env.new_global_ref(&bridge_obj) else {
+        return false;
+    };
+    let (on_video_direct, on_audio_direct, on_remote_input) = match env.get_object_class(&bridge_obj)
+    {
+        Ok(cls) => (
+            lookup_method_id(
+                env,
+                &cls,
+                "onVideoPacketDirect",
+                "(Ljava/nio/ByteBuffer;IIJZ)Z",
+            ),
+            lookup_method_id(env, &cls, "onAudioPcmDirect", "(Ljava/nio/ByteBuffer;)V"),
+            lookup_method_id(
+                env,
+                &cls,
+                "onRemoteInput",
+                "(IFFIZFFLjava/lang/String;II)V",
+            ),
+        ),
+        Err(err) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            tracing::warn!("JNI get_object_class failed for NativeBridge: {err}");
+            (None, None, None)
+        }
+    };
+    *jni_slot().lock() = Some(Arc::new(JniBridgeTarget {
+        vm,
+        bridge_obj: global_ref,
+        on_video_direct,
+        on_audio_direct,
+        on_remote_input,
+    }));
+    true
+}
+
+/// Execute a closure with an attached `JNIEnv` and the full `JniBridgeTarget` (including cached method IDs).
+fn with_bridge_target<R, F>(f: F) -> Option<R>
 where
-    F: FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
+    F: FnOnce(&mut JNIEnv, &JniBridgeTarget) -> jni::errors::Result<R>,
 {
     let target = jni_slot().lock().clone()?;
     let mut env = target.vm.attach_current_thread_as_daemon().ok()?;
-    let obj = target.bridge_obj.as_obj();
-    match env.with_local_frame(16, |env| f(env, obj)) {
+    match env.with_local_frame(16, |env| f(env, &target)) {
         Ok(val) => Some(val),
         Err(err) => {
             if env.exception_check().unwrap_or(false) {
@@ -47,6 +114,14 @@ where
             None
         }
     }
+}
+
+/// Execute a closure with an attached `JNIEnv` and a reference to the Kotlin `NativeBridge` object.
+pub fn with_bridge<R, F>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>,
+{
+    with_bridge_target(|env, target| f(env, target.bridge_obj.as_obj()))
 }
 
 /// Emit a JSON-encoded event string to Kotlin `NativeBridge.onEventJson(String)`.
@@ -341,25 +416,49 @@ impl InputInjector for AndroidPlatformBackend {
             }
         };
 
-        let _ = with_bridge(|env, obj| {
+        let _ = with_bridge_target(|env, target| {
+            let obj = target.bridge_obj.as_obj();
             let jkey = env.new_string(key_str)?;
-            env.call_method(
-                obj,
-                "onRemoteInput",
-                "(IFFIZFFLjava/lang/String;II)V",
-                &[
-                    JValue::Int(kind),
-                    JValue::Float(nx),
-                    JValue::Float(ny),
-                    JValue::Int(btn),
-                    JValue::Bool(u8::from(pressed)),
-                    JValue::Float(dx),
-                    JValue::Float(dy),
-                    JValue::Object(&jkey),
-                    JValue::Int(vk),
-                    JValue::Int(mods),
-                ],
-            )?;
+            if let Some(mid) = target.on_remote_input {
+                // Safety: signature `(IFFIZFFLjava/lang/String;II)V` matches lookup above.
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        mid.0,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[
+                            JValue::Int(kind).as_jni(),
+                            JValue::Float(nx).as_jni(),
+                            JValue::Float(ny).as_jni(),
+                            JValue::Int(btn).as_jni(),
+                            JValue::Bool(u8::from(pressed)).as_jni(),
+                            JValue::Float(dx).as_jni(),
+                            JValue::Float(dy).as_jni(),
+                            JValue::Object(&jkey).as_jni(),
+                            JValue::Int(vk).as_jni(),
+                            JValue::Int(mods).as_jni(),
+                        ],
+                    )?;
+                }
+            } else {
+                env.call_method(
+                    obj,
+                    "onRemoteInput",
+                    "(IFFIZFFLjava/lang/String;II)V",
+                    &[
+                        JValue::Int(kind),
+                        JValue::Float(nx),
+                        JValue::Float(ny),
+                        JValue::Int(btn),
+                        JValue::Bool(u8::from(pressed)),
+                        JValue::Float(dx),
+                        JValue::Float(dy),
+                        JValue::Object(&jkey),
+                        JValue::Int(vk),
+                        JValue::Int(mods),
+                    ],
+                )?;
+            }
             Ok(())
         });
         Ok(())
@@ -548,23 +647,48 @@ impl VideoDecoder for AndroidSurfaceDecoder {
         pts_us: u64,
         data: &[u8],
     ) -> Result<Option<DecodedFrame>, PlatformError> {
+        if data.is_empty() {
+            return Ok(None);
+        }
         self.codec = codec;
         let is_hevc = codec == VideoCodec::H265AnnexB;
-        let accepted = with_bridge(|env, obj| {
-            let jbytes = env.byte_array_from_slice(data)?;
-            env.call_method(
-                obj,
-                "onVideoPacket",
-                "([BIIJZ)Z",
-                &[
-                    JValue::Object(&jbytes),
-                    JValue::Int(width as i32),
-                    JValue::Int(height as i32),
-                    JValue::Long(pts_us as i64),
-                    JValue::Bool(u8::from(is_hevc)),
-                ],
-            )?
-            .z()
+        let accepted = with_bridge_target(|env, target| {
+            let obj = target.bridge_obj.as_obj();
+            if let Some(mid) = target.on_video_direct {
+                // Safety: `data` stays alive and unmodified for the entire synchronous JNI call,
+                // and Kotlin MUST NOT retain the DirectByteBuffer past return.
+                let jbuf = unsafe { env.new_direct_byte_buffer(data.as_ptr() as *mut u8, data.len()) }?;
+                let res = unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        mid.0,
+                        ReturnType::Primitive(Primitive::Boolean),
+                        &[
+                            JValue::Object(&jbuf).as_jni(),
+                            JValue::Int(width as i32).as_jni(),
+                            JValue::Int(height as i32).as_jni(),
+                            JValue::Long(pts_us as i64).as_jni(),
+                            JValue::Bool(u8::from(is_hevc)).as_jni(),
+                        ],
+                    )?
+                };
+                res.z()
+            } else {
+                let jbytes = env.byte_array_from_slice(data)?;
+                env.call_method(
+                    obj,
+                    "onVideoPacket",
+                    "([BIIJZ)Z",
+                    &[
+                        JValue::Object(&jbytes),
+                        JValue::Int(width as i32),
+                        JValue::Int(height as i32),
+                        JValue::Long(pts_us as i64),
+                        JValue::Bool(u8::from(is_hevc)),
+                    ],
+                )?
+                .z()
+            }
         });
         match accepted {
             Some(true) => Ok(Some(DecodedFrame {
@@ -623,10 +747,28 @@ struct AndroidAudioPlayer;
 
 impl AudioPlayer for AndroidAudioPlayer {
     fn push_pcm(&self, pcm_i16: &[i16]) {
-        let _ = with_bridge(|env, obj| {
-            let jshorts = env.new_short_array(pcm_i16.len() as i32)?;
-            env.set_short_array_region(&jshorts, 0, pcm_i16)?;
-            env.call_method(obj, "onAudioPcm", "([S)V", &[JValue::Object(&jshorts)])?;
+        if pcm_i16.is_empty() {
+            return;
+        }
+        let _ = with_bridge_target(|env, target| {
+            let obj = target.bridge_obj.as_obj();
+            if let Some(mid) = target.on_audio_direct {
+                // Safety: `pcm_i16` stays alive for the synchronous JNI call and is read-only on Kotlin side.
+                let byte_len = std::mem::size_of_val(pcm_i16);
+                let jbuf = unsafe { env.new_direct_byte_buffer(pcm_i16.as_ptr() as *mut u8, byte_len) }?;
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        mid.0,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[JValue::Object(&jbuf).as_jni()],
+                    )?;
+                }
+            } else {
+                let jshorts = env.new_short_array(pcm_i16.len() as i32)?;
+                env.set_short_array_region(&jshorts, 0, pcm_i16)?;
+                env.call_method(obj, "onAudioPcm", "([S)V", &[JValue::Object(&jshorts)])?;
+            }
             Ok(())
         });
     }

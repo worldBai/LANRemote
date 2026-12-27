@@ -57,7 +57,7 @@ fun SettingsScreen(
     val s = stringsFor(st.language)
     var pwdInput by remember { mutableStateOf("") }
     var draftBitrateMbps by remember(st.bitrateKbps) {
-        mutableFloatStateOf((st.bitrateKbps / 1000f).coerceIn(4f, 60f))
+        mutableFloatStateOf((st.bitrateKbps / 1000f).coerceIn(4f, 80f))
     }
 
     BackHandler { vm.navigateTo(AppScreen.HOME) }
@@ -120,7 +120,7 @@ fun SettingsScreen(
                         value = draftBitrateMbps,
                         onValueChange = { draftBitrateMbps = it },
                         onValueChangeFinished = { vm.setBitrate(draftBitrateMbps.toInt() * 1000) },
-                        valueRange = 4f..60f,
+                        valueRange = 4f..80f,
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(

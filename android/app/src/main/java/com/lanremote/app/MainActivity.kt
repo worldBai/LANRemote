@@ -13,6 +13,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -39,6 +40,7 @@ import com.lanremote.app.ui.SettingsScreen
 import com.lanremote.app.ui.i18n.stringsFor
 import com.lanremote.app.ui.theme.LANRemoteTheme
 import com.lanremote.app.util.GamepadInputMapper
+import com.lanremote.app.util.LowLatencyWifiLock
 import com.lanremote.app.util.MulticastLockHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -48,6 +50,7 @@ import java.util.UUID
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
     private lateinit var multicastLock: MulticastLockHelper
+    private lateinit var lowLatencyWifiLock: LowLatencyWifiLock
     private val gamepadMapper = GamepadInputMapper()
 
     private val projectionLauncher = registerForActivityResult(
@@ -78,6 +81,7 @@ class MainActivity : ComponentActivity() {
 
         multicastLock = MulticastLockHelper(this)
         multicastLock.acquire()
+        lowLatencyWifiLock = LowLatencyWifiLock(this, "lanremote_session_ll")
 
         NativeBridge.ensureInitialized(this)
         NativeBridge.openAccessibilitySettingsHandler = {
@@ -92,6 +96,22 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(state.session == null) {
                 if (state.session == null) {
                     gamepadMapper.reset()
+                }
+            }
+
+            LaunchedEffect(state.screen, state.settings.fps) {
+                if (state.screen == AppScreen.SESSION) {
+                    lowLatencyWifiLock.acquire()
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    window.attributes = window.attributes.apply {
+                        preferredRefreshRate = state.settings.fps.toFloat()
+                    }
+                } else {
+                    lowLatencyWifiLock.release()
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    window.attributes = window.attributes.apply {
+                        preferredRefreshRate = 0f
+                    }
                 }
             }
 
@@ -151,6 +171,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         NativeBridge.openAccessibilitySettingsHandler = null
+        lowLatencyWifiLock.release()
         multicastLock.release()
         super.onDestroy()
     }

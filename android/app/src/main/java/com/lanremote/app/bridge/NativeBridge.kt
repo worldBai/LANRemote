@@ -8,6 +8,7 @@ import com.lanremote.app.host.ScreenCaptureService
 import com.lanremote.app.media.HardwareVideoDecoder
 import com.lanremote.app.media.LowLatencyAudioPlayer
 import com.lanremote.app.util.ClipboardBridge
+import java.nio.ByteBuffer
 
 /**
  * Singleton JNI gateway between Kotlin Android services/UI and Rust `liblanremote_android.so`.
@@ -72,8 +73,16 @@ object NativeBridge {
         return videoDecoder.submitAnnexB(data, width, height, ptsUs, isHevc)
     }
 
+    fun onVideoPacketDirect(data: ByteBuffer, width: Int, height: Int, ptsUs: Long, isHevc: Boolean): Boolean {
+        return videoDecoder.submitAnnexBDirect(data, width, height, ptsUs, isHevc)
+    }
+
     fun onAudioPcm(pcm: ShortArray) {
         audioPlayer.pushPcm(pcm)
+    }
+
+    fun onAudioPcmDirect(pcmBytes: ByteBuffer) {
+        audioPlayer.pushPcmDirect(pcmBytes)
     }
 
     fun onAudioVolume(volume: Float) {
@@ -194,6 +203,20 @@ object NativeBridge {
         isKeyframe: Boolean,
         isHevc: Boolean,
     )
+
+    external fun nativeOnEncodedVideoBuffer(
+        buf: ByteBuffer,
+        offset: Int,
+        size: Int,
+        csd: ByteArray?,
+        width: Int,
+        height: Int,
+        ptsUs: Long,
+        isKeyframe: Boolean,
+        isHevc: Boolean,
+    )
+
+    external fun nativeRequestKeyframe()
 
     external fun nativeOnCapturedAudioPcm(pcm: ShortArray)
     external fun nativeOnClipboardChanged()

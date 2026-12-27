@@ -2,6 +2,7 @@ package com.lanremote.app.host
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -62,6 +63,11 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateScreenBounds()
+    }
+
     override fun onDestroy() {
         removeCurtainNow()
         removeCursorNow()
@@ -97,7 +103,6 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             return
         }
         mainHandler.post {
-            updateScreenBounds()
             val x = (normX.coerceIn(0f, 1f) * (screenW - 1)).coerceIn(0f, (screenW - 1).toFloat())
             val y = (normY.coerceIn(0f, 1f) * (screenH - 1)).coerceIn(0f, (screenH - 1).toFloat())
 

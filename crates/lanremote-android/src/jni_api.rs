@@ -1,6 +1,6 @@
 use crate::backend::{emit_event_json, register_jni_bridge, AndroidPlatformBackend};
 use crate::parse_endpoint;
-use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JShortArray, JString};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JObject, JObjectArray, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use lanremote_core::{
@@ -133,13 +133,9 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeInit(
     device_name: JString,
 ) -> jboolean {
     init_logging();
-    let Ok(vm) = env.get_java_vm() else {
+    if !register_jni_bridge(&mut env, bridge_obj) {
         return 0;
-    };
-    let Ok(global_ref) = env.new_global_ref(bridge_obj) else {
-        return 0;
-    };
-    register_jni_bridge(vm, global_ref);
+    }
 
     let cfg_dir = PathBuf::from(jstr_to_string(&mut env, &files_dir));
     let dl_dir = PathBuf::from(jstr_to_string(&mut env, &download_dir));
@@ -610,6 +606,69 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeOnEncode
         is_keyframe != 0,
         is_hevc != 0,
     );
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeOnEncodedVideoBuffer(
+    env: JNIEnv,
+    _class: JClass,
+    buf: JByteBuffer,
+    offset: jint,
+    size: jint,
+    csd: JByteArray,
+    width: jint,
+    height: jint,
+    pts_us: jlong,
+    is_keyframe: jboolean,
+    is_hevc: jboolean,
+) {
+    let Some(st) = STATE.get() else { return };
+    if offset < 0 || size <= 0 || buf.is_null() {
+        return;
+    }
+    let off = offset as usize;
+    let len = size as usize;
+    let Ok(ptr) = env.get_direct_buffer_address(&buf) else {
+        return;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&buf) else {
+        return;
+    };
+    if off.checked_add(len).is_none_or(|end| end > cap) {
+        tracing::warn!("ignoring out-of-bounds encoded video buffer (off={off}, len={len}, cap={cap})");
+        return;
+    }
+    let csd_bytes = if csd.is_null() {
+        None
+    } else {
+        env.convert_byte_array(&csd).ok()
+    };
+    let total_len = len + csd_bytes.as_ref().map_or(0, Vec::len);
+    let mut out = Vec::with_capacity(total_len);
+    if let Some(prefix) = csd_bytes {
+        out.extend_from_slice(&prefix);
+    }
+    // Safety: bounds verified against `get_direct_buffer_capacity` above, and buffer stays valid during JNI call.
+    let slice = unsafe { std::slice::from_raw_parts(ptr.add(off), len) };
+    out.extend_from_slice(slice);
+    st.platform.push_encoded_video_packet(
+        out,
+        width.max(0) as u32,
+        height.max(0) as u32,
+        pts_us.max(0) as u64,
+        is_keyframe != 0,
+        is_hevc != 0,
+    );
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeRequestKeyframe(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Some(client) = STATE.get().and_then(|s| s.client.lock().clone()) {
+        client.request_keyframe();
+    }
 }
 
 #[no_mangle]

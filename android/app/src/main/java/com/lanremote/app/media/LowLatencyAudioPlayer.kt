@@ -3,6 +3,7 @@ package com.lanremote.app.media
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import java.nio.ByteBuffer
 
 /**
  * Low-latency 48 kHz stereo PCM16 `AudioTrack` player for remote game/desktop audio.
@@ -65,6 +66,23 @@ class LowLatencyAudioPlayer {
         val t = ensureTrack() ?: return
         try {
             val written = t.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+            if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Writes native-endian PCM16 stereo bytes directly from a JNI DirectByteBuffer without array copies.
+     */
+    @Synchronized
+    fun pushPcmDirect(pcmBytes: ByteBuffer) {
+        val len = pcmBytes.remaining()
+        if (muted || len <= 0) return
+        val t = ensureTrack() ?: return
+        try {
+            val written = t.write(pcmBytes, len, AudioTrack.WRITE_NON_BLOCKING)
             if (written == AudioTrack.ERROR_DEAD_OBJECT) {
                 release()
             }

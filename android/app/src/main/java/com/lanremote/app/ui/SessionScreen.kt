@@ -53,6 +53,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -64,6 +65,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,6 +102,7 @@ fun SessionScreen(
     var showMenu by remember { mutableStateOf(false) }
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
+    val targetFpsState = rememberUpdatedState(state.settings.fps.toFloat().coerceIn(30f, 120f))
     val scope = rememberCoroutineScope()
 
     BackHandler { showMenu = true }
@@ -209,19 +212,20 @@ fun SessionScreen(
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 runCatching {
                                     holder.surface.setFrameRate(
-                                        sess.telemetry.fps.takeIf { it >= 30f } ?: 120f,
-                                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                        targetFpsState.value,
+                                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                                         Surface.CHANGE_FRAME_RATE_ALWAYS,
                                     )
                                 }
                                 NativeBridge.videoDecoder.attachSurface(holder.surface)
+                                NativeBridge.nativeRequestKeyframe()
                             }
 
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
                                 runCatching {
                                     holder.surface.setFrameRate(
-                                        sess.telemetry.fps.takeIf { it >= 30f } ?: 120f,
-                                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                        targetFpsState.value,
+                                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                                         Surface.CHANGE_FRAME_RATE_ALWAYS,
                                     )
                                 }
@@ -232,6 +236,18 @@ fun SessionScreen(
                                 NativeBridge.videoDecoder.attachSurface(null)
                             }
                         })
+                    }
+                },
+                update = { sv ->
+                    val sfc = sv.holder.surface
+                    if (sfc != null && sfc.isValid) {
+                        runCatching {
+                            sfc.setFrameRate(
+                                state.settings.fps.toFloat().coerceIn(30f, 120f),
+                                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                Surface.CHANGE_FRAME_RATE_ALWAYS,
+                            )
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -344,7 +360,13 @@ fun SessionScreen(
                         Text(sess.hostName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         val codecTag = if (sess.isHevc) "H.265" else "H.264"
                         val resTag = if (sess.telemetry.width > 0) "${sess.telemetry.width}×${sess.telemetry.height}" else "—"
-                        Text("$resTag · $codecTag · ${sess.telemetry.fps.toInt()} FPS", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val mbpsTag = "%.1f Mbps".format(sess.telemetry.bitrateKbps / 1000f)
+                        val decTag = if (sess.telemetry.decodeMs > 0f) " · %.1f ms".format(sess.telemetry.decodeMs) else ""
+                        Text(
+                            "$resTag · $codecTag · ${sess.telemetry.fps.toInt()} FPS · $mbpsTag$decTag",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     TextButton(onClick = {
                         showMenu = false
@@ -460,6 +482,32 @@ fun SessionScreen(
                             shape = SegmentedButtonDefaults.itemShape(1, 2),
                         ) { Text("H.265") }
                     }
+                }
+
+                var draftSessionBitrateMbps by remember(state.settings.bitrateKbps) {
+                    mutableFloatStateOf((state.settings.bitrateKbps / 1000f).coerceIn(4f, 80f))
+                }
+                Text(s.fpsLabel, style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(30, 60, 90, 120).forEach { fps ->
+                        FilterChip(
+                            selected = state.settings.fps == fps,
+                            onClick = { vm.setFps(fps) },
+                            label = { Text("${fps} FPS") },
+                        )
+                    }
+                }
+                Column {
+                    Text(
+                        "${s.bitrateLabel}: ${draftSessionBitrateMbps.toInt()} Mbps",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Slider(
+                        value = draftSessionBitrateMbps,
+                        onValueChange = { draftSessionBitrateMbps = it },
+                        onValueChangeFinished = { vm.setBitrate(draftSessionBitrateMbps.toInt() * 1000) },
+                        valueRange = 4f..80f,
+                    )
                 }
 
                 Row(
