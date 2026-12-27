@@ -972,7 +972,8 @@ async fn handle_connection(
         .as_ref()
         .map(|d| (d.width, d.height))
         .unwrap_or((1280, 720));
-    let (mut active_w, mut active_h) = fit_aspect_preserving(native_w, native_h, 3840, 2160, false);
+    let (max_w, max_h) = max_4k_bounds_for(native_w, native_h);
+    let (mut active_w, mut active_h) = fit_aspect_preserving(native_w, native_h, max_w, max_h, false);
 
     // Outbound control writer task
     let _ = ctrl_send.set_priority(50);
@@ -1391,7 +1392,8 @@ async fn handle_connection(
                         mode_changed = platform.displays().restore_mode(active_display_id).is_ok();
                         let (nw, nh) =
                             current_display_size(&platform, active_display_id, (native_w, native_h));
-                        fit_aspect_preserving(nw, nh, 3840, 2160, false)
+                        let (max_w, max_h) = max_4k_bounds_for(nw, nh);
+                        fit_aspect_preserving(nw, nh, max_w, max_h, false)
                     }
                     #[allow(deprecated)]
                     ResolutionMode::Adaptive {
@@ -1404,7 +1406,8 @@ async fn handle_connection(
                         height,
                         apply_host_mode,
                     } => {
-                        let (sw, sh) = fit_aspect_preserving(width, height, 3840, 2160, false);
+                        let (max_w, max_h) = max_4k_bounds_for(width, height);
+                        let (sw, sh) = fit_aspect_preserving(width, height, max_w, max_h, false);
                         if apply_host_mode {
                             mode_changed = platform
                                 .displays()
@@ -1418,7 +1421,8 @@ async fn handle_connection(
                         if (cur_dw as i64 - sw as i64).abs() <= 4
                             && (cur_dh as i64 - sh as i64).abs() <= 4
                         {
-                            fit_aspect_preserving(cur_dw, cur_dh, 3840, 2160, false)
+                            let (cmax_w, cmax_h) = max_4k_bounds_for(cur_dw, cur_dh);
+                            fit_aspect_preserving(cur_dw, cur_dh, cmax_w, cmax_h, false)
                         } else {
                             fit_aspect_preserving(cur_dw, cur_dh, sw, sh, false)
                         }
@@ -1458,7 +1462,8 @@ async fn handle_connection(
                 active_display_id = desc.id;
                 native_w = desc.width;
                 native_h = desc.height;
-                let (sw, sh) = fit_aspect_preserving(native_w, native_h, 3840, 2160, false);
+                let (max_w, max_h) = max_4k_bounds_for(native_w, native_h);
+                let (sw, sh) = fit_aspect_preserving(native_w, native_h, max_w, max_h, false);
                 active_w = sw;
                 active_h = sh;
                 dgram_display_id.store(active_display_id as u64, Ordering::Relaxed);
@@ -1774,6 +1779,14 @@ fn spawn_clipboard_watcher(
     })
 }
 
+fn max_4k_bounds_for(w: u32, h: u32) -> (u32, u32) {
+    if h > w {
+        (2160, 3840)
+    } else {
+        (3840, 2160)
+    }
+}
+
 fn fit_aspect_preserving(
     src_w: u32,
     src_h: u32,
@@ -1808,7 +1821,7 @@ fn current_display_size(
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_aspect_preserving, FastInputKind, MouseMoveCoalescer};
+    use super::{fit_aspect_preserving, max_4k_bounds_for, FastInputKind, MouseMoveCoalescer};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1860,5 +1873,14 @@ mod tests {
         assert_eq!(fit_aspect_preserving(1920, 1200, 1920, 1080, false), (1728, 1080));
         assert_eq!(fit_aspect_preserving(1920, 1080, 3840, 2160, false), (1920, 1080));
         assert_eq!(fit_aspect_preserving(1920, 1080, 3840, 2160, true), (3840, 2160));
+    }
+
+    #[test]
+    fn max_4k_bounds_preserves_portrait_native_resolution() {
+        assert_eq!(max_4k_bounds_for(1080, 2400), (2160, 3840));
+        assert_eq!(max_4k_bounds_for(2400, 1080), (3840, 2160));
+        assert_eq!(max_4k_bounds_for(1920, 1080), (3840, 2160));
+        let (max_w, max_h) = max_4k_bounds_for(1080, 2400);
+        assert_eq!(fit_aspect_preserving(1080, 2400, max_w, max_h, false), (1080, 2400));
     }
 }

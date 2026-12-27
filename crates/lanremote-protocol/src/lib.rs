@@ -45,10 +45,17 @@ pub fn sanitize_dimension(val: u32, min_val: u32, max_val: u32) -> u32 {
 
 /// Sanitize a requested (width, height) pair for hardware H.264 encoding.
 pub fn sanitize_resolution(width: u32, height: u32) -> (u32, u32) {
-    (
-        sanitize_dimension(width, 320, 3840),
-        sanitize_dimension(height, 240, 2160),
-    )
+    if height > width {
+        (
+            sanitize_dimension(width, 240, 2160),
+            sanitize_dimension(height, 320, 3840),
+        )
+    } else {
+        (
+            sanitize_dimension(width, 320, 3840),
+            sanitize_dimension(height, 240, 2160),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -61,6 +68,8 @@ mod tests {
         assert_eq!(sanitize_resolution(1921, 1081), (1920, 1080));
         assert_eq!(sanitize_resolution(5000, 3000), (3840, 2160));
         assert_eq!(sanitize_resolution(1280, 720), (1280, 720));
+        assert_eq!(sanitize_resolution(1080, 2400), (1080, 2400));
+        assert_eq!(sanitize_resolution(3000, 5000), (2160, 3840));
     }
 
     #[tokio::test]

@@ -617,6 +617,10 @@ impl LanRemoteClient {
                     hdr: lanremote_protocol::VideoFrameHeader,
                     payload: Vec<u8>,
                 }
+                // MediaCodec already buffers several input frames internally; keep Android's queue tighter.
+                #[cfg(target_os = "android")]
+                const MAX_PENDING_DEC_FRAMES: usize = 6;
+                #[cfg(not(target_os = "android"))]
                 const MAX_PENDING_DEC_FRAMES: usize = 10;
                 const KF_DEBOUNCE_MS: u64 = 250;
                 struct DecodeQueueState {
