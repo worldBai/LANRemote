@@ -1,7 +1,9 @@
 Unicode True
 
 !define APP_NAME "LANRemote"
-!define APP_VERSION "0.1.0"
+!ifndef APP_VERSION
+  !define APP_VERSION "0.2.0"
+!endif
 !define APP_PUBLISHER "worldBai"
 !define APP_EXE "lanremote.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LANRemote"
@@ -104,6 +106,7 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LANRemote"
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
   DeleteRegKey HKLM "Software\LANRemote"
 SectionEnd

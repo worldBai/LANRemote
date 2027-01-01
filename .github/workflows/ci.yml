@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test-linux:
+    name: Linux (Clippy, Unit/E2E & Headless UI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxfixes-dev \
+            libavcodec-dev libavutil-dev libswscale-dev \
+            libxkbcommon-x11-0 libxcursor1 libxi6 \
+            xvfb libgl1-mesa-dri mesa-vulkan-drivers
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --exclude lanremote-android --all-targets
+
+      - name: Run workspace tests
+        run: cargo test --workspace --exclude lanremote-android
+
+      - name: Build release binary & run headless UI screenshot smoke test
+        run: |
+          cargo build --release -p lanremote-app
+          xvfb-run -a -s "-screen 0 1280x800x24" ./target/release/lanremote --capture-ui /tmp/lanremote-ci-ui
+          COUNT=$(ls -1 /tmp/lanremote-ci-ui/*.png | wc -l)
+          echo "Captured $COUNT UI screenshots"
+          test "$COUNT" -ge 8
+
+  test-macos:
+    name: macOS (Apple Silicon & VideoToolbox)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (including VideoToolbox H.264/H.265 roundtrip)
+        run: cargo test --workspace --exclude lanremote-android
+
+      - name: Build release binary
+        run: cargo build --release -p lanremote-app
+
+  test-windows:
+    name: Windows (MSVC & NSIS Installer)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --exclude lanremote-android
+
+      - name: Build release binary & NSIS setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release -p lanremote-app --target x86_64-pc-windows-msvc
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          }
+          $Ver = $env:APP_VERSION
+          if ([string]::IsNullOrWhiteSpace($Ver)) {
+            $InSection = $false
+            foreach ($Line in Get-Content Cargo.toml) {
+              $Trimmed = ($Line -replace '#.*$', '').Trim()
+              if ($Trimmed -match '^\[(.+)\]$') {
+                $InSection = ($Matches[1].Trim() -eq 'workspace.package')
+              } elseif ($InSection -and $Trimmed -match '^version\s*=\s*"([^"]+)"$') {
+                $Ver = $Matches[1]
+                break
+              }
+            }
+          }
+          if ($Ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$') {
+            throw "Invalid or missing APP_VERSION '$Ver'"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          makensis "/DAPP_VERSION=$Ver" scripts\lanremote.nsi
+          $Installers = @(Get-ChildItem dist\*-x64-setup.exe)
+          if ($Installers.Count -eq 0) {
+            throw "NSIS installer was not generated under dist/"
+          }
+          $Installers | ForEach-Object { Write-Host "Built installer: $($_.FullName) ($($_.Length) bytes)" }
+
+  build-android:
+    name: Android (NDK 16KB Alignment & Debug/Release R8 APK)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Update Android cmdline-tools & install SDK 37 / NDK 28
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --update || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.0" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358"
+
+      - name: Run lanremote-android host unit tests
+        run: cargo test -p lanremote-android --lib
+
+      - name: Cross-compile liblanremote_android.so & assert 16KB ELF page alignment
+        run: |
+          ./android/build-rust.sh
+          READELF="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          SO_PATH="android/app/src/main/jniLibs/arm64-v8a/liblanremote_android.so"
+          LOAD_LINES=$("$READELF" -l "$SO_PATH" | grep "LOAD")
+          echo "$LOAD_LINES"
+          if echo "$LOAD_LINES" | grep -qvE '0x0*4000[[:space:]]*$'; then
+            echo "ERROR: Found ELF LOAD segment without 16KB (0x4000) alignment!" >&2
+            exit 1
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Assemble Debug & Release (R8) APKs
+        run: gradle -p android assembleDebug assembleRelease

@@ -1,0 +1,232 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semver string without leading v (e.g. 0.2.0)"
+        required: true
+        default: "0.2.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build & bundle macOS .app
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${INPUT_VERSION}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid release version '$VER'" >&2
+            exit 1
+          fi
+          cargo build --release -p lanremote-app
+          mkdir -p dist "$RUNNER_TEMP/mac-bundle"
+          APP_VERSION="$VER" ./scripts/install_macos.sh --bundle-only "$RUNNER_TEMP/mac-bundle/LANRemote.app"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/mac-bundle/LANRemote.app" "dist/LANRemote-${VER}-macos-arm64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/LANRemote-*-macos-arm64.zip
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows installer & portable zip
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $Ver = "${env:GITHUB_REF_NAME}".TrimStart("v")
+          if ("${env:GITHUB_EVENT_NAME}" -eq "workflow_dispatch") {
+            $Ver = "${env:INPUT_VERSION}"
+          }
+          if ($Ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$') {
+            throw "Invalid release version '$Ver'"
+          }
+          cargo build --release -p lanremote-app --target x86_64-pc-windows-msvc
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          makensis "/DAPP_VERSION=$Ver" scripts\lanremote.nsi
+          if (-not (Test-Path "dist\LANRemote-$Ver-x64-setup.exe")) {
+            throw "Expected NSIS output dist\LANRemote-$Ver-x64-setup.exe not found"
+          }
+          $Stage = Join-Path $env:RUNNER_TEMP "lanremote-win-portable"
+          New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\lanremote.exe, README.md, LICENSE-MIT, LICENSE-APACHE -Destination $Stage
+          Compress-Archive -Path "$Stage\*" -DestinationPath "dist\LANRemote-$Ver-x64-portable.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: |
+            dist/LANRemote-*-x64-setup.exe
+            dist/LANRemote-*-x64-portable.zip
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxfixes-dev \
+            libavcodec-dev libavutil-dev libswscale-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build & package Linux tar.gz
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${INPUT_VERSION}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid release version '$VER'" >&2
+            exit 1
+          fi
+          cargo build --release -p lanremote-app
+          STAGE="/tmp/LANRemote-${VER}-linux-x64"
+          mkdir -p "$STAGE" dist
+          cp target/release/lanremote README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          mkdir -p "$STAGE/assets" "$STAGE/scripts"
+          cp assets/icon.png "$STAGE/assets/"
+          cp scripts/install_linux.sh "$STAGE/scripts/"
+          tar -C /tmp -czf "dist/LANRemote-${VER}-linux-x64.tar.gz" "LANRemote-${VER}-linux-x64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/LANRemote-*-linux-x64.tar.gz
+
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Update Android cmdline-tools & install SDK 37 / NDK 28
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --update || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.0" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Build signed Android Release R8 APK
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          LANREMOTE_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          LANREMOTE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LANREMOTE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${INPUT_VERSION}"
+          fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: Invalid release version '$VER'" >&2
+            exit 1
+          fi
+          KEYSTORE_TMP="$RUNNER_TEMP/release-signing.jks"
+          TEMP_KS="$RUNNER_TEMP/ci-fallback.jks"
+          trap 'rm -f "$KEYSTORE_TMP" "$TEMP_KS"' EXIT
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_TMP"
+            export LANREMOTE_KEYSTORE_PATH="$KEYSTORE_TMP"
+          fi
+          ./android/build-rust.sh
+          APP_VERSION="$VER" gradle -p android assembleRelease
+          mkdir -p dist
+          APK_SIGNED="android/app/build/outputs/apk/release/app-release.apk"
+          APK_UNSIGNED="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [[ -f "$APK_SIGNED" ]]; then
+            cp "$APK_SIGNED" "dist/LANRemote-${VER}-android-arm64.apk"
+          elif [[ -f "$APK_UNSIGNED" ]]; then
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "ERROR: Tagged release requires Android signing secrets; refusing ephemeral CI fallback keystore." >&2
+              exit 1
+            fi
+            # Ensure non-tag builds (e.g. forks without signing secrets) still produce an installable v2-signed R8 APK.
+            keytool -genkeypair -v -keystore "$TEMP_KS" -storepass android -keypass android \
+              -alias ci -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=LANRemote CI" >/dev/null 2>&1
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+              --ks "$TEMP_KS" --ks-pass pass:android --key-pass pass:android \
+              --out "dist/LANRemote-${VER}-android-arm64.apk" "$APK_UNSIGNED"
+            rm -f "$TEMP_KS"
+          else
+            echo "ERROR: Neither signed nor unsigned release APK was produced!" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist/LANRemote-*-android-arm64.apk
+
+  publish-release:
+    needs: [build-macos, build-windows, build-linux, build-android]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt
+        run: |
+          cd release-dist
+          sha256sum LANRemote-* | tee SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-dist/*
+          generate_release_notes: true

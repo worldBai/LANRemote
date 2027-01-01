@@ -1888,7 +1888,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lanremote-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "lanremote-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1928,7 +1928,7 @@ dependencies = [
 
 [[package]]
 name = "lanremote-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "lanremote-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "lanremote-protocol",
@@ -1967,13 +1967,14 @@ dependencies = [
  "png",
  "serde",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "lanremote-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",

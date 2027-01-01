@@ -7,12 +7,47 @@ ICON_SRC="$ROOT/assets/icon.png"
 APP_DIR="/Applications/LANRemote.app"
 LOCAL_BIN="$HOME/.local/bin/lanremote"
 BUNDLE_ID="com.lanremote.app"
-RESET_TCC=false
 
-for arg in "$@"; do
-  case "$arg" in
+extract_workspace_version() {
+  awk '
+    /^\[workspace\.package\][[:space:]]*$/ { in_sec = 1; next }
+    /^\[/ { in_sec = 0 }
+    in_sec && /^[[:space:]]*version[[:space:]]*=/ {
+      sub(/^[^"]*"/, "")
+      sub(/".*$/, "")
+      print
+      exit
+    }
+  ' "$ROOT/Cargo.toml"
+}
+
+if [[ -z "${APP_VERSION+x}" ]]; then
+  APP_VERSION="$(extract_workspace_version)"
+fi
+if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+  echo "Error: invalid APP_VERSION '$APP_VERSION' (expected X.Y.Z or X.Y.Z-prerelease)" >&2
+  exit 1
+fi
+
+RESET_TCC=false
+BUNDLE_ONLY_OUT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --reset-tcc)
       RESET_TCC=true
+      shift
+      ;;
+    --bundle-only)
+      BUNDLE_ONLY_OUT="${2:-}"
+      if [[ -z "$BUNDLE_ONLY_OUT" ]]; then
+        echo "Error: --bundle-only requires an output .app path" >&2
+        exit 1
+      fi
+      shift 2
+      ;;
+    *)
+      shift
       ;;
   esac
 done
@@ -82,7 +117,7 @@ if [[ -f "$ICON_SRC" ]]; then
   iconutil -c icns "$ICONSET" -o "$STAGE_APP/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
+cat > "$STAGE_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -100,9 +135,9 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_VERSION%%-*}</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.3</string>
   <key>NSHighResolutionCapable</key>
@@ -146,6 +181,14 @@ if [[ "$SIGN_IDENTIFIER" != "$BUNDLE_ID" ]]; then
   exit 1
 fi
 NEW_AUTHORITY="$(sed -n 's/^Authority=//p' <<<"$SIGN_INFO" | head -n 1)"
+
+if [[ -n "$BUNDLE_ONLY_OUT" ]]; then
+  mkdir -p "$(dirname "$BUNDLE_ONLY_OUT")"
+  rm -rf "$BUNDLE_ONLY_OUT"
+  mv "$STAGE_APP" "$BUNDLE_ONLY_OUT"
+  echo "==> Staged signed bundle at $BUNDLE_ONLY_OUT"
+  exit 0
+fi
 
 echo "==> Installing $APP_DIR"
 BACKUP_APP=""
