@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod codec_fallback;
 pub mod mock;
 pub mod traits;
@@ -11,6 +12,10 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+pub use autostart::{
+    install_linux_systemd_user_service, uninstall_linux_systemd_user_service, MockAutoStartManager,
+    OsAutoStartManager,
+};
 pub use codec_fallback::{RgbaLz4Decoder, RgbaLz4Encoder};
 pub use mock::{MockPlatformBackend, MockSharedState};
 pub use traits::*;

@@ -562,6 +562,13 @@ pub trait SystemTray: Send + Sync {
     fn activate_main_window(&self) {}
 }
 
+/// Login-item / desktop autostart manager querying OS state directly to prevent config drift.
+pub trait AutoStartManager: Send + Sync {
+    fn is_supported(&self) -> bool;
+    fn is_enabled(&self) -> Result<bool, PlatformError>;
+    fn set_enabled(&self, enabled: bool) -> Result<(), PlatformError>;
+}
+
 /// Top-level factory bundling all platform services.
 pub trait PlatformBackend: Send + Sync {
     fn os_name(&self) -> &'static str;
@@ -629,5 +636,10 @@ pub trait PlatformBackend: Send + Sync {
         _on_event: Box<dyn Fn(TrayEvent) + Send + Sync + 'static>,
     ) -> Option<Box<dyn SystemTray>> {
         None
+    }
+
+    /// Access login-item / autostart controller for this platform.
+    fn autostart(&self) -> &dyn AutoStartManager {
+        &crate::autostart::UNSUPPORTED_AUTOSTART
     }
 }

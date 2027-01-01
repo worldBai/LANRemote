@@ -766,6 +766,9 @@ impl PlatformBackend for WindowsPlatformBackend {
     fn clipboard(&self) -> &dyn ClipboardMonitor {
         self
     }
+    fn autostart(&self) -> &dyn AutoStartManager {
+        &crate::autostart::OS_AUTOSTART
+    }
     fn list_gpus(&self, pref: GpuPreference) -> Vec<GpuAdapterInfo> {
         #[cfg(target_os = "windows")]
         {

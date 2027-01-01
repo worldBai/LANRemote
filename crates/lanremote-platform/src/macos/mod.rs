@@ -1053,6 +1053,10 @@ impl PlatformBackend for MacosPlatformBackend {
         self
     }
 
+    fn autostart(&self) -> &dyn AutoStartManager {
+        &crate::autostart::OS_AUTOSTART
+    }
+
     fn list_gpus(&self, pref: GpuPreference) -> Vec<GpuAdapterInfo> {
         let mut buf = [LRGpuInfo {
             name: [0; 128],

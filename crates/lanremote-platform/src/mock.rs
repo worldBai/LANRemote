@@ -36,6 +36,7 @@ pub struct MockPlatformBackend {
     // Mirror real macOS backend retention so strong sender leaks fail E2E tests.
     emergency_exit_cb: EmergencyExitCallback,
     clipboard_seq: Arc<AtomicU64>,
+    autostart_mgr: crate::autostart::MockAutoStartManager,
     default_width: u32,
     default_height: u32,
 }
@@ -54,6 +55,7 @@ impl MockPlatformBackend {
             privacy_status: Arc::new(Mutex::new(PrivacyStatus::default())),
             emergency_exit_cb: Arc::new(Mutex::new(None)),
             clipboard_seq: Arc::new(AtomicU64::new(0)),
+            autostart_mgr: crate::autostart::MockAutoStartManager::default(),
             default_width: width,
             default_height: height,
         }
@@ -295,6 +297,10 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn clipboard(&self) -> &dyn ClipboardMonitor {
         self
+    }
+
+    fn autostart(&self) -> &dyn AutoStartManager {
+        &self.autostart_mgr
     }
 
     fn list_gpus(&self, pref: GpuPreference) -> Vec<GpuAdapterInfo> {

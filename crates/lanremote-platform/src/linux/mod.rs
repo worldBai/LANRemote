@@ -998,6 +998,9 @@ impl PlatformBackend for LinuxPlatformBackend {
     fn clipboard(&self) -> &dyn ClipboardMonitor {
         self
     }
+    fn autostart(&self) -> &dyn AutoStartManager {
+        &crate::autostart::OS_AUTOSTART
+    }
 
     fn list_gpus(&self, pref: GpuPreference) -> Vec<GpuAdapterInfo> {
         let mut buf = [LRLinuxGpuInfo {
