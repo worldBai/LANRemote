@@ -13,13 +13,14 @@
 | **macOS** | macOS 12.3+ | 控制端 / 被控端 | 原生硬件加速、声音同步、隐私黑屏防窥与系统托盘常驻 |
 | **Windows** | Windows 10/11 (64 位) | 控制端 / 被控端 | 硬件加速（含光标合成与软编兜底）、低延迟声音同步、笔记本/外接屏防窥调光、手柄透传、配置权限保护与安装自动放行防火墙 |
 | **Linux** | Ubuntu 24.04 等 X11 桌面 | 控制端 / 被控端 | 优先调用核显/独显硬件加速，支持高帧率与 4K 超清串流、适合开发机常驻 |
-| **Android** | Android 15–17 | 控制端 / 被控端 | 手机/平板自适应界面，触控板与直触双操作模式，免 Root 远程控屏 |
+| **Android** | Android 12–17 | 控制端 / 被控端 | 手机/平板自适应界面，触控板与直触双操作模式、悬浮组合键工具条，免 Root 远程控屏 |
 
 ### 流畅跟手，高清低延迟
 
 - **局域网直连低延迟**：画面、声音与操作指令走独立通道，避免传大文件或网络轻微抖动时出现操作卡顿、鼠标漂移。
 - **高画质与高帧率**：最高支持 **4K 超清画质**与 **120 FPS** 流畅帧率；支持根据网络和设备性能自由调节帧率与码率。
 - **硬件加速与随时切换**：充分调用各平台硬件加速能力降低 CPU 占用和耗电；会话中可随时在 **H.264 / H.265** 之间无感切换，设备不支持时自动回退保障画面可用。
+- **动态码率自适应与断线无感重连**：默认启用 **ABR 动态码率调节**，遇到 Wi-Fi 波动自动平滑降码率防卡顿，链路恢复后自动回升；无人值守会话遇到网络瞬断支持指数退避**静默自动重连**并恢复原会话状态。
 
 ### 多屏、分辨率与外设全适配
 
@@ -30,7 +31,7 @@
 
 ### 免配置发现，安全可控
 
-- **自动发现与一键重连**：打开软件即可自动发现同一局域网内的在线设备；也支持通过 IP 地址与端口手动直连，常用设备自动保存，下次一键重连。
+- **自动发现、一键重连与局域网唤醒（WoL）**：打开软件即可自动发现同一局域网内的在线设备并同步硬件 MAC；支持通过 IP 地址与端口手动直连，常用设备自动保存，支持对休眠/关机主机一键发送 **Wake-on-LAN** 远程唤醒。
 - **双模式安全验证**：
   - **临时协助**：使用 6 位动态配对码发起连接，需被控端本机弹窗确认后才允许接入，防止误连或偷连。
   - **无人值守**：可设置固定访问密码随时直连，并支持在控制端加密记住密码。
@@ -51,7 +52,7 @@
 
 - **多语言与深浅主题**：内置简体中文、繁體中文与 English 三种界面语言，支持深色 / 浅色外观自由切换。
 - **沉浸式操作界面**：桌面端支持系统托盘后台常驻（关闭窗口自动最小化到托盘）、全屏模式以及可折叠、可停靠的悬浮工具栏，尽量把屏幕空间留给远程画面。
-- **无界面后台模式**：支持在开发机或服务器场景下以纯后台无界面方式运行被控端，开机常驻更省资源。
+- **无界面后台与开机自启**：桌面端设置页支持一键开启**开机自动启动（后台静默驻留托盘）**；同时支持在开发机或服务器场景下以纯后台无界面方式（或 Linux `systemd --user` 服务）运行被控端。
 
 ---
 
@@ -115,7 +116,7 @@ cargo build --release -p lanremote-app
 ```powershell
 cargo build --release -p lanremote-app --target x86_64-pc-windows-msvc
 makensis scripts\lanremote.nsi
-# 产物：dist\LANRemote-0.1.0-x64-setup.exe
+# 产物：dist\LANRemote-0.2.0-x64-setup.exe
 ```
 
 > **提示**：Windows 作为被控端使用虚拟手柄透传功能时，需另行安装 `ViGEmBus` 驱动。
@@ -137,8 +138,8 @@ makensis scripts\lanremote.nsi
 
 执行完成后会在 `dist/` 目录生成以下产物并输出 SHA-256 校验值：
 
-- `dist/LANRemote-0.1.0-x64-setup.exe`（NSIS 安装包）
-- `dist/LANRemote-0.1.0-x64-portable.zip`（便携版压缩包）
+- `dist/LANRemote-0.2.0-x64-setup.exe`（NSIS 安装包）
+- `dist/LANRemote-0.2.0-x64-portable.zip`（便携版压缩包）
 
 ### Linux (X11)
 
@@ -167,12 +168,12 @@ cargo build --release -p lanremote-app
 ./scripts/install_linux.sh
 ```
 
-### Android 15–17 (API 35–37)
+### Android 12–17 (API 31–37)
 
 **环境要求**：
 
 - JDK 17+
-- Android SDK（`compileSdk 37` / `minSdk 35` / `targetSdk 36`）
+- Android SDK（`compileSdk 37` / `minSdk 31` / `targetSdk 36`）
 - Android NDK 28+（`android/build-rust.sh` 优先使用 `28.2.13676358`，未安装时自动选用最高版本）
 - Gradle 与 Rust target `aarch64-linux-android`
 - 请确保已设置 `ANDROID_SDK_ROOT`（或 `ANDROID_HOME`），并确认 `android/local.properties` 中的 `sdk.dir` 指向正确路径
@@ -206,6 +207,9 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 | 参数 | 说明 |
 | --- | --- |
 | `--host-only` | 以无界面被控端模式运行（适合后台常驻或无人值守） |
+| `--minimized` | 启动 GUI 但默认隐藏主窗口直接驻留系统托盘（适合开机自启） |
+| `--install-systemd-user` | （Linux）生成并启用 `~/.config/systemd/user/lanremote-host.service` 无头常驻服务 |
+| `--uninstall-systemd-user` | （Linux）停用并移除 `lanremote-host.service` 用户服务 |
 | `--port <PORT>` | 自定义监听 UDP 端口（默认 `29480`） |
 | `--password <PWD>` | 临时设置无人值守访问密码（`--host-only` 下会持久化保存哈希） |
 | `--auto-privacy` | 有控制端连入时自动开启隐私熄屏 |

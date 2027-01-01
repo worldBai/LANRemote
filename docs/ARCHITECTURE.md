@@ -1,8 +1,8 @@
 # LANRemote 技术架构文档
 
-- **适用版本**：`0.1.0`
+- **适用版本**：`0.2.0`
 - **协议版本**：`PROTOCOL_VERSION = 1`（默认监听 `UDP 29480`，ALPN `lanremote/1`）
-- **覆盖平台**：macOS (`12.3+`) / Windows (`10/11 x64`) / Linux (`X11`) / Android (`15–17`, API `35–37`, `arm64-v8a`)
+- **覆盖平台**：macOS (`12.3+`) / Windows (`10/11 x64`) / Linux (`X11`) / Android (`12–17`, API `31–37`, `arm64-v8a`)
 
 ---
 
@@ -84,10 +84,10 @@ flowchart TB
 | --- | --- | --- | --- |
 | `crates/lanremote-protocol` | lib | 线协议消息、流类型 ID、Datagram 二进制布局、Postcard 长度前缀成帧、视频帧头、无状态 IMA-ADPCM 音频编解码 | `serde`, `postcard`, `thiserror` |
 | `crates/lanremote-platform` | lib | 跨平台 Trait 定义、`RgbaLz4` 纯 Rust 软编兜底、`MockPlatformBackend`，以及 macOS / Windows / Linux 原生 FFI 桥接 | `lanremote-protocol`, `lz4_flex`, `parking_lot`, `sha2`, `cc` |
-| `crates/lanremote-core` | lib | `quinn` QUIC + `rustls` TLS 1.3、mDNS 发现、PIN/Argon2id 认证与限流、`vault.key` 保险箱、剪切板同步、分块文件传输、`LanRemoteHost` / `LanRemoteClient` | `tokio 1.43`, `quinn 0.11`, `rustls 0.23`, `rcgen 0.13`, `mdns-sd 0.13`, `argon2 0.5`, `sha2 0.10`, `walkdir 2.5` |
+| `crates/lanremote-core` | lib | `quinn` QUIC + `rustls` TLS 1.3、mDNS 发现、PIN/Argon2id 认证与限流、`vault.key` 保险箱、ABR 动态码率、自动重连退避、Wake-on-LAN、剪切板同步、分块文件传输、`LanRemoteHost` / `LanRemoteClient` | `tokio 1.43`, `quinn 0.11`, `rustls 0.23`, `rcgen 0.13`, `mdns-sd 0.13`, `argon2 0.5`, `sha2 0.10`, `walkdir 2.5` |
 | `crates/lanremote-app` | bin (`lanremote`) | 桌面端 GPU UI（`eframe` / `egui` / `wgpu`）、`nv12_renderer` 零拷贝着色器、系统托盘、三态 HUD、多语言/深浅主题、CLI 模式（`--host-only` / `--verify-peer` / `--capture-ui`） | `lanremote-*`, `eframe 0.31`, `egui 0.31`, `clap 4.5`, `rfd 0.15`, `metal 0.31` (macOS) |
 | `crates/lanremote-android` | `cdylib` + `rlib` | Android JNI 桥接库（`liblanremote_android.so`）、`AndroidPlatformBackend`、`CoreState` 单例与 4 线程 Tokio Runtime | `lanremote-*`, `jni 0.21`, `android_logger 0.14` |
-| `android/` | Gradle 工程 | Android 15–17（API 35–37）Kotlin + Jetpack Compose 客户端/被控端，含 `build-rust.sh` 16 KB 页对齐构建脚本 | Compose BOM `2025.09.00`, AGP `8.13.2`, Kotlin `2.2.21` |
+| `android/` | Gradle 工程 | Android 12–17（API 31–37）Kotlin + Jetpack Compose 客户端/被控端（启用 R8 压缩与悬浮粘滞快捷键栏），含 `build-rust.sh` 16 KB 页对齐构建脚本 | Compose BOM `2025.09.00`, AGP `8.13.2`, Kotlin `2.2.21` |
 | `scripts/` | Shell / NSIS | `install_macos.sh`（签名与 TCC 处理）、`install_linux.sh`（`.desktop` 与图标）、`build_windows_installer.sh` & `lanremote.nsi`（NSIS 安装包与便携版） | `codesign`, `cargo-xwin`, `makensis`, `zip` |
 | `docs/` | 文档 | `ARCHITECTURE.md`（本文件）、`qa/tri-platform-qualification-test-cases.md`（59 条合格性测试用例规范）、`tasks/lessons.md` | — |
 
@@ -416,6 +416,7 @@ flowchart LR
 | `PermissionChecker` | 录屏与辅助功能权限检测及引导打开系统设置 |
 | `GamepadReader` / `VirtualGamepad` | Client 端物理手柄读取（4 槽）与 Host 端虚拟 Xbox 360 手柄注入 |
 | `SystemTray` | 托盘标签动态更新与主窗口激活 |
+| `AutoStartManager` | 以 OS 真实注册项为单一数据源管理开机自启（macOS LaunchAgent / Windows `HKCU\...\Run` / Linux XDG Autostart 与 `systemd --user`） |
 
 - **`FramePixelData` 四种载荷形态**：
   - `CpuRgba(Vec<u8>)`：通用 RGBA 兜底（如 `RgbaLz4`）。
@@ -430,7 +431,7 @@ flowchart LR
 - **`RgbaLz4` 兜底编解码 (`codec_fallback.rs`)**：`[u32 LE 未压缩长度][LZ4 块]`，每帧独立关键帧，解码严格校验 `width * height * 4 <= 256 MiB` 及声明长度一致性。
 - **`MockPlatformBackend` (`mock.rs`)**：提供确定性渐变视频与 440 Hz 正弦波音频，记录全部调用状态供 E2E 断言；**刻意保持 `emergency_exit_cb` 强引用直至 `disable()`**，用于回归测试捕捉通道泄漏死锁。
 
-### 5.2 macOS 原生后端 (`src/macos/mod.rs`, `macos_bridge.m`)
+### 5.2 macOS 原生后端 (`src/macos/mod.rs`, `macos_*.m`)
 
 - **构建与链接**：`-fobjc-arc -ObjC`，对 `ScreenCaptureKit` 采用**弱链接**（`-Wl,-weak_framework,ScreenCaptureKit`），保证二进制可在 macOS `< 12.3` 启动并安全执行 `@available` 检查；链接 `VideoToolbox`/`CoreMedia`/`CoreVideo`/`CoreGraphics`/`ApplicationServices`/`AppKit`/`IOKit`/`Metal`/`IOSurface`/`AudioToolbox`/`GameController`。
 - **采集与硬编 (`ScreenCaptureKit` + `VideoToolbox`)**：
@@ -469,7 +470,7 @@ flowchart LR
   - CLI 参数启动时自动 `AttachConsole(ATTACH_PARENT_PROCESS)` 输出日志（双击 GUI 启动不弹出控制台），`--host-only` 监听 `ctrl_c`/`ctrl_break`/`ctrl_close`/`ctrl_logoff`/`ctrl_shutdown` 优雅恢复状态。
   - Win32 剪切板（`CF_HDROP` → `"PNG"` → `CF_DIB` → `CF_UNICODETEXT`，上限 64 MiB）；`Shell_NotifyIconW` 托盘（退出时唤醒隐藏窗口发送 `WM_CLOSE`）。
 
-### 5.4 Linux X11 原生后端 (`src/linux/mod.rs`, `linux_bridge.c`)
+### 5.4 Linux X11 原生后端 (`src/linux/mod.rs`, `linux_*.c`)
 
 - **构建与 `dlopen` 策略**：硬链接 `X11`/`Xext`/`Xrandr`/`Xfixes`/`avcodec`/`avutil`/`swscale`/`dl`/`pthread`；其余桌面与加速库（`libXtst`, `libpulse`, `libpulse-simple`, `libGL`, `libcuda`, `libXcomposite`, `libXrender`, `libcairo`, `libpangocairo`, `libgtk-3`, `libayatana-appindicator3`）全部运行时 **`dlopen`** 按需加载，避免强绑定特定桌面发行版。启动时扫描桌面进程 `/proc/<pid>/environ` 自动补齐 `DISPLAY`/`XAUTHORITY`/`DBUS_SESSION_BUS_ADDRESS`/`XDG_RUNTIME_DIR`，扫描 `/dev/dri/renderD128..143` sysfs 识别核显与独显。
 - **双层采集与编码管线**：
@@ -505,7 +506,7 @@ flowchart LR
 ### 6.2 自定义 `wgpu` NV12→RGB 零拷贝渲染管线 (`nv12_renderer.rs`)
 
 - **管线设计**：无顶点缓冲全屏三角形（`draw(0..3, 0..1)`）；绑定组为 `y_tex (R8Unorm)`、`uv_tex (Rg8Unorm)` 与线性 `ClampToEdge` 采样器。
-- **色彩转换 (`sample_nv12_rgb`)**：采用 BT.709 视频范围矩阵。`init_nv12_renderer` 自动检测 `target_format.is_srgb()`：sRGB 表面选用 `fs_main_srgb` 入口并执行精确分段 `srgb_to_linear()` 反伽马（防止硬件线性→sRGB 双重变亮泛白），非 sRGB 表面选用 `fs_main`。
+- **色彩转换与清晰度增强 (`sample_nv12_enhanced`)**：采用 BT.709 视频范围矩阵 + 4:2:0 色度左共位偏移补偿；缩小时自动启用 **4-tap 旋转网格超采样（RGSS）** 防文字锯齿，常规/放大比例启用 **5-tap 轻量对比度自适应锐化（AMD CAS）** 提升代码文本清晰度。`init_nv12_renderer` 自动检测 `target_format.is_srgb()`：sRGB 表面选用 `fs_main_srgb` 入口并执行精确分段 `srgb_to_linear()` 反伽马（防止硬件线性→sRGB 双重变亮泛白），非 sRGB 表面选用 `fs_main`。
 - **三条渲染路径**：
   1. **`MacosNv12`（零拷贝 GPU 直通）**：按 `surface.as_ptr()` 去重；通过 `device.as_hal::<wgpu::hal::api::Metal>` 获取裸 `MTLDevice`，调用 `create_metal_nv12_textures` 生成 `IOSurface` 纹理并经 `texture_from_raw` / `create_texture_from_hal` 导入 `wgpu`，缓存 `_surface_keepalive` 防止 GPU 采样期间释放 `CVPixelBuffer`。
   2. **`CpuNv12`（直传 GPU 平面）**：按 `seq` 去重，复用持久 `R8Unorm`/`Rg8Unorm` 纹理（仅分辨率变化时重建），直接以原生 `bytes_per_row` 调用 `queue.write_texture` 上传两平面，免 CPU 重排与转色。
@@ -547,7 +548,7 @@ flowchart LR
 ### 7.2 16 KB ELF 页大小对齐与 Android 15–17 适配
 
 - `android/build-rust.sh`：自动选取 NDK `28.2.13676358`（或最高版本），注入 **`-C link-arg=-Wl,-z,max-page-size=16384`** 编译 `aarch64-linux-android`，并通过 `llvm-readelf -l` 校验全部 ELF `LOAD` 段对齐为 `0x4000`（16 KB）。
-- `android/app/build.gradle.kts`：`compileSdk = 37` / `minSdk = 35` / `targetSdk = 36`、`abiFilters += "arm64-v8a"`、**`packaging.jniLibs.useLegacyPackaging = false`**（确保 APK 内 `.so` 不压缩且按 16 KB 边界映射），`proguard-rules.pro` 保留 `NativeBridge`。
+- `android/app/build.gradle.kts`：`compileSdk = 37` / `minSdk = 31` / `targetSdk = 36`、`abiFilters += "arm64-v8a"`、Release 开启 R8 代码与资源压缩（`isMinifyEnabled = true`, `isShrinkResources = true`）、**`packaging.jniLibs.useLegacyPackaging = false`**（确保 APK 内 `.so` 不压缩且按 16 KB 边界映射），`proguard-rules.pro` 保留 `NativeBridge` 并在 `nativeInit` 启动校验全部 18 个回调签名。
 
 ### 7.3 Android 被控端管线 (`ScreenCaptureService.kt`, `RemoteControlAccessibilityService.kt`)
 

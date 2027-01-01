@@ -1,10 +1,10 @@
 # LANRemote 三端合格性测试用例规范（macOS / Linux / Android 15–17）
 
-- **文档版本**：v1.0
-- **适用软件版本**：LANRemote `0.1.0`
-- **更新日期**：2026-12-23
-- **覆盖范围**：macOS 桌面端、Linux (X11) 桌面端、Android 15–17（API 35–37，含手机 / 平板 / AAOS 车机）
-- **用例总数**：**59 条**（模块 A–K）
+- **文档版本**：v1.1
+- **适用软件版本**：LANRemote `0.2.0`
+- **更新日期**：2026-12-30
+- **覆盖范围**：macOS 桌面端、Linux (X11) 桌面端、Windows 10/11 桌面端、Android 12–17（API 31–37，含手机 / 平板 / AAOS 车机）
+- **用例总数**：**67 条**（模块 A–L，另附 Windows 专项 8 条）
 
 ---
 
@@ -222,6 +222,21 @@ gradle -p android assembleDebug
 
 ---
 
+### 模块 L：`v0.2.0` 新增韧性、唤醒、自启与快捷键专项（8 条）
+
+| 用例 ID | 优先级 | 覆盖平台 | 前置条件 | 测试步骤 | 预期结果与验收标准 |
+| --- | --- | --- | --- | --- | --- |
+| `TC-V02-01` | P0 | 全端 | 无人值守密码会话正常连接中 | 短暂断开被控端网络（或阻断 UDP 端口）3 秒后恢复 | 客户端保留远程视口并显示重连浮层/胶囊（自动解除本地 FPS 锁鼠）；网络恢复后 `≤ 5 s` 自动重连并恢复原分辨率、编解码器、静音与光标模式 |
+| `TC-V02-02` | P0 | 全端 | 无人值守密码会话正常连接中 | 被控端按下紧急退出热键（`Goodbye`）或修改无人值守密码后断开 | 客户端严格执行 **0 次自动重试**，立即退回首页并弹出明确断开/认证失败提示 |
+| `TC-V02-03` | P1 | 全端 | 开启「自动调节码率」（上限 20 Mbps） | 注入 `8 Mbps` 限速 + `3%` 丢包持续 10s，随后解除限速 | 拥塞期间目标码率自动乘性下调至保底阈值以上，RTT 膨胀 `< 30 ms` 且无连续 IDR 风暴；解除限速后平滑回升至上限；桌面静止时不盲目向上探测 |
+| `TC-V02-04` | P1 | 全端 | 同一局域网 mDNS 扫描或手动录入 MAC | 查看已保存设备 MAC 同步状态，对离线主机点击「唤醒主机」并抓包 UDP 端口 `9` / `7` | mDNS 在线设备自动同步物理单播 MAC；点击唤醒向 `255.255.255.255:9/7` 与子网广播地址三连发 102 字节 Magic Packet；手动编辑 MAC 经重连刷新不被置空 |
+| `TC-V02-05` | P1 | 三桌面端 | 已安装桌面端应用 | 在设置页开启/关闭「开机自动启动」，并命令行测试 `lanremote --minimized` | macOS 生成/移除 `LaunchAgents/com.lanremote.app.plist`，Windows 读写 `HKCU\...\Run`，Linux 读写 `~/.config/autostart/lanremote.desktop`；`--minimized` 启动直接静默驻留托盘 |
+| `TC-V02-06` | P2 | Linux | Linux 主机已安装 `~/.local/bin/lanremote` | 执行 `lanremote --install-systemd-user` 与 `--uninstall-systemd-user` | 成功生成/清理 `~/.config/systemd/user/lanremote-host.service` |
+| `TC-V02-07` | P1 | Android | Android 连接桌面端进入远程会话 | 单击 `Ctrl`（单次粘滞）+ 点软键盘 `f`；双击 `Shift`（常驻锁定）+ 点方向键；直接点 `^C`/`^V`/`Esc`/`F5`；退出会话 | 单次粘滞触发一次组合键后自动弹起；双击锁定持续生效直至再点；退出会话或打开菜单时所有修饰键 100% 自动释放不卡键 |
+| `TC-V02-08` | P0 | Android | 执行 `./android/build-rust.sh` 与 `gradle -p android assembleRelease` | 检查 R8 Release APK 体积、`liblanremote_android.so` `LOAD` 段对齐，并安装启动测试连接/被控 | Release APK 体积较 Debug/未压缩版缩减 `≥ 25%`；全部 ELF `LOAD` 段 `Align = 0x4000`（16 KB）；启动 `nativeInit` 18 项 JNI 回调校验 100% 通过无 `NoSuchMethodError` |
+
+---
+
 ## 4. 合格性签收报告模板
 
 ```markdown
@@ -251,7 +266,8 @@ gradle -p android assembleDebug
 | I. UI/多语言/全屏/适配 | 6 | | | | | |
 | J. Android 15–17 专项合规 | 4 | | | | | |
 | K. 稳定性/压测/弱网恢复 | 4 | | | | | |
-| **合计** | **59** | | | | | |
+| L. v0.2.0 韧性/唤醒/自启/快捷键 | 8 | | | | | |
+| **合计** | **67** | | | | | |
 
 ## 关键量化实测值
 
