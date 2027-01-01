@@ -2,16 +2,33 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     if target_os == "macos" {
-        println!("cargo:rerun-if-changed=src/macos/native/macos_bridge.h");
-        println!("cargo:rerun-if-changed=src/macos/native/macos_bridge.m");
+        let native_dir = "src/macos/native";
+        let headers = ["macos_bridge.h", "macos_internal.h"];
+        let sources = [
+            "macos_display_perm.m",
+            "macos_privacy_hotkey.m",
+            "macos_codec.m",
+            "macos_capture.m",
+            "macos_audio.m",
+            "macos_input_shell.m",
+        ];
+        for h in headers {
+            println!("cargo:rerun-if-changed={native_dir}/{h}");
+        }
+        for s in sources {
+            println!("cargo:rerun-if-changed={native_dir}/{s}");
+        }
 
-        cc::Build::new()
-            .file("src/macos/native/macos_bridge.m")
-            .include("src/macos/native")
+        let mut build = cc::Build::new();
+        build
+            .include(native_dir)
             .flag("-fobjc-arc")
             .flag("-ObjC")
-            .flag("-Wno-deprecated-declarations")
-            .compile("lanremote_macos_bridge");
+            .flag("-Wno-deprecated-declarations");
+        for s in sources {
+            build.file(format!("{native_dir}/{s}"));
+        }
+        build.compile("lanremote_macos_bridge");
 
         // Weak-link ScreenCaptureKit so `@available(macOS 12.3, *)` guards stay effective on older OS versions.
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
@@ -36,15 +53,33 @@ fn main() {
     }
 
     if target_os == "linux" {
-        println!("cargo:rerun-if-changed=src/linux/native/linux_bridge.h");
-        println!("cargo:rerun-if-changed=src/linux/native/linux_bridge.c");
+        let native_dir = "src/linux/native";
+        let headers = ["linux_bridge.h", "linux_internal.h"];
+        let sources = [
+            "linux_common_gpu.c",
+            "linux_display.c",
+            "linux_compositor.c",
+            "linux_privacy.c",
+            "linux_codec.c",
+            "linux_capture.c",
+            "linux_audio.c",
+            "linux_input_shell.c",
+        ];
+        for h in headers {
+            println!("cargo:rerun-if-changed={native_dir}/{h}");
+        }
+        for s in sources {
+            println!("cargo:rerun-if-changed={native_dir}/{s}");
+        }
 
         let mut build = cc::Build::new();
         build
-            .file("src/linux/native/linux_bridge.c")
-            .include("src/linux/native")
+            .include(native_dir)
             .flag("-O2")
             .flag("-Wno-deprecated-declarations");
+        for s in sources {
+            build.file(format!("{native_dir}/{s}"));
+        }
 
         let pkg_out = std::process::Command::new("pkg-config")
             .args([
@@ -79,10 +114,7 @@ fn main() {
 
     if target_os == "windows" {
         let native_dir = "src/windows/native";
-        let headers = [
-            "windows_bridge.h",
-            "win_internal.h",
-        ];
+        let headers = ["windows_bridge.h", "win_internal.h"];
         let sources = [
             "win_display_gpu.cpp",
             "win_input_gamepad.cpp",
