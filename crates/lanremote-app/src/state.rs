@@ -3,15 +3,18 @@ use crate::theme::{self, Palette, ThemeMode};
 use crate::views;
 use crate::widgets;
 use lanremote_core::{
-    AppConfig, AppLanguage, AuthManager, ClientEvent, ClientOptions, DiscoveredDevice, HostEvent,
-    LanDiscovery, LanRemoteClient, LanRemoteHost, PendingApproval, ReceivedFileOffer, TlsIdentity,
-    TransferProgress,
+    is_fatal_connect_error, normalize_mac, send_wol, AppConfig, AppLanguage, AuthManager,
+    ClientEvent, ClientOptions, DiscoveredDevice, HostEvent, LanDiscovery, LanRemoteClient,
+    LanRemoteHost, PendingApproval, ReceivedFileOffer, ReconnectTracker, TlsIdentity,
+    TransferProgress, DEFAULT_RECONNECT_WINDOW,
 };
 use lanremote_platform::{
     GpuAdapterInfo, PermissionStatus, PlatformBackend, PrivacyStatus, SystemTray, TrayEvent,
     TrayLabels,
 };
-use lanremote_protocol::{AuthCredentials, DisplayDescriptor, HostInfo, VideoCodec};
+use lanremote_protocol::{
+    AuthCredentials, DisplayDescriptor, HostInfo, ResolutionMode, VideoCodec,
+};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -113,13 +116,93 @@ pub struct ConnectDialogState {
 pub struct PendingConnectMeta {
     pub target_name: String,
     pub endpoint: String,
+    pub server_addr: SocketAddr,
     pub expected_fp: Option<String>,
+    pub credentials: AuthCredentials,
+    pub is_unattended_password: bool,
     /// `Some(Some(pwd))` saves password, `Some(None)` clears saved password, `None` keeps existing.
     pub password_action: Option<Option<String>>,
 }
 
+pub struct EditMacDialogState {
+    pub peer_name: String,
+    pub endpoint: String,
+    pub fingerprint: Option<String>,
+    pub mac_input: String,
+}
+
+#[derive(Clone)]
+pub struct SessionSnapshot {
+    pub server_addr: SocketAddr,
+    pub expected_fingerprint: Option<String>,
+    pub credentials: AuthCredentials,
+    pub is_unattended_password: bool,
+    pub active_display_id: u32,
+    pub display_explicitly_selected: bool,
+    pub resolution_mode: ResolutionMode,
+    pub video_codec: VideoCodec,
+    pub target_fps: u32,
+    pub target_bitrate_kbps: u32,
+    pub auto_bitrate: bool,
+    pub audio_enabled: bool,
+    pub audio_volume: f32,
+    pub remote_cursor_mode: bool,
+    pub privacy_blackout: Option<(bool, bool)>,
+}
+
+pub enum ReconnectUpdate {
+    Progress {
+        attempt: u32,
+        remaining_secs: u32,
+    },
+    Connected {
+        client: Arc<LanRemoteClient>,
+        event_rx: mpsc::UnboundedReceiver<ClientEvent>,
+        frame_wake_pending: Arc<AtomicBool>,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+pub struct ReconnectUiState {
+    pub started_at: Instant,
+    pub window: Duration,
+    pub attempt: u32,
+    pub remaining_secs: u32,
+    pub last_disconnect_reason: String,
+    pub retry_notify: Arc<tokio::sync::Notify>,
+    pub task: tokio::task::JoinHandle<()>,
+    pub rx: mpsc::UnboundedReceiver<ReconnectUpdate>,
+}
+
+impl ReconnectUiState {
+    pub fn live_remaining_secs(&self) -> u32 {
+        let live = self
+            .window
+            .saturating_sub(self.started_at.elapsed())
+            .as_secs_f32()
+            .ceil()
+            .max(0.0) as u32;
+        live.min(self.remaining_secs)
+    }
+}
+
+impl Drop for ReconnectUiState {
+    fn drop(&mut self) {
+        self.task.abort();
+        while let Ok(msg) = self.rx.try_recv() {
+            if let ReconnectUpdate::Connected { client, .. } = msg {
+                client.disconnect();
+            }
+        }
+    }
+}
+
 pub struct ActiveSessionState {
     pub client: Arc<LanRemoteClient>,
+    pub snapshot: SessionSnapshot,
+    pub reconnecting: Option<ReconnectUiState>,
     pub peer_endpoint: String,
     pub peer_fp: Option<String>,
     pub host_info: Option<HostInfo>,
@@ -140,6 +223,7 @@ pub struct ActiveSessionState {
     pub latest_nv12: Option<(lanremote_platform::macos::MacosNv12Surface, u32, u32)>,
     pub latest_cpu_nv12: Option<(Arc<lanremote_platform::CpuNv12Frame>, u32, u32, u64)>,
     pub last_uploaded_seq: u64,
+    pub upload_seq_offset: u64,
     pub frame_wake_pending: Arc<std::sync::atomic::AtomicBool>,
     pub last_mouse_norm: Option<(f32, f32)>,
     pub last_image_rect: Option<egui::Rect>,
@@ -155,6 +239,7 @@ pub struct ActiveSessionState {
     pub video_codec: VideoCodec,
     pub target_fps: u32,
     pub target_bitrate_kbps: u32,
+    pub auto_bitrate: bool,
     pub fullscreen: bool,
     pub fullscreen_applied: bool,
     pub gamepad_host_supported: bool,
@@ -199,12 +284,16 @@ pub struct LanRemoteApp {
     pub permissions: PermissionStatus,
     pub last_perm_check: Instant,
 
-    // Discovery
+    // Discovery & Wake-on-LAN
     pub _discovery: Option<LanDiscovery>,
     pub discovered_devices: Vec<DiscoveredDevice>,
     pub discovery_rx: Option<tokio::sync::broadcast::Receiver<Vec<DiscoveredDevice>>>,
     pub manual_endpoint: String,
     pub connect_dialog: Option<ConnectDialogState>,
+    pub edit_mac_dialog: Option<EditMacDialogState>,
+    pub pending_wol_wake: Option<(String, Instant)>,
+    pub wol_result_tx: mpsc::UnboundedSender<Result<String, String>>,
+    pub wol_result_rx: mpsc::UnboundedReceiver<Result<String, String>>,
 
     // Client session
     pub session: Option<ActiveSessionState>,
@@ -217,17 +306,22 @@ pub struct LanRemoteApp {
     pub connect_task: Option<tokio::task::JoinHandle<()>>,
     pub pending_connect_meta: Option<PendingConnectMeta>,
     pub pending_frame_wake_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub picked_files_tx: mpsc::UnboundedSender<Vec<PathBuf>>,
+    pub picked_files_rx: mpsc::UnboundedReceiver<Vec<PathBuf>>,
     pub local_ips: Vec<String>,
     pub local_gpus: Vec<GpuAdapterInfo>,
     pub persist_config: bool,
     pub capture_runner: Option<UiCaptureRunner>,
 
-    // System tray & close-button interception
+    // System tray, autostart & close-button interception
     pub tray: Option<Arc<dyn SystemTray>>,
     pub tray_ev_rx: mpsc::UnboundedReceiver<TrayEvent>,
     pub hidden_to_tray: bool,
+    pub startup_hide_frames: u8,
+    pub startup_hide_deadline: Option<Instant>,
     pub window_hidden: Arc<AtomicBool>,
     pub allow_quit: bool,
+    pub autostart_enabled: bool,
 }
 
 impl LanRemoteApp {
@@ -237,8 +331,9 @@ impl LanRemoteApp {
         config: AppConfig,
         identity: TlsIdentity,
         platform: Arc<dyn PlatformBackend>,
+        start_minimized: bool,
     ) -> Self {
-        Self::new_with_options(ctx, rt, config, identity, platform, true)
+        Self::new_with_options(ctx, rt, config, identity, platform, true, start_minimized)
     }
 
     fn new_with_options(
@@ -248,6 +343,7 @@ impl LanRemoteApp {
         identity: TlsIdentity,
         platform: Arc<dyn PlatformBackend>,
         enable_tray: bool,
+        start_minimized: bool,
     ) -> Self {
         let auth = Arc::new(AuthManager::new(
             config.enable_pin_auth,
@@ -259,10 +355,13 @@ impl LanRemoteApp {
         let (host_ev_tx, host_ev_rx) = mpsc::unbounded_channel();
         let (client_ev_tx, client_ev_rx) = mpsc::unbounded_channel();
         let (tray_ev_tx, tray_ev_rx) = mpsc::unbounded_channel();
+        let (wol_result_tx, wol_result_rx) = mpsc::unbounded_channel();
+        let (picked_files_tx, picked_files_rx) = mpsc::unbounded_channel();
 
         let discovery = LanDiscovery::new(config.device_id.clone()).ok();
         let discovery_rx = discovery.as_ref().map(|d| d.subscribe());
         let permissions = platform.permissions().status();
+        let autostart_enabled = platform.autostart().is_enabled().unwrap_or(false);
         let local_ips = lanremote_core::list_local_lan_ips();
         platform.set_nvenc_config(config.nvenc);
         let local_gpus = platform.list_gpus(config.gpu_preference);
@@ -301,13 +400,15 @@ impl LanRemoteApp {
         let host_ev_forward_task = rt.spawn(async move {
             while let Some(ev) = host_raw_rx.recv().await {
                 let is_approval = matches!(ev, HostEvent::ApprovalRequested(_));
+                // Queue the event before activating the OS window so any immediate focus-driven
+                // `update()` sees `pending_approval` already waiting in `host_ev_rx`.
+                if host_ev_tx_fwd.send(ev).is_err() {
+                    break;
+                }
                 if is_approval {
                     if let Some(t) = tray_weak.as_ref().and_then(|w| w.upgrade()) {
                         t.activate_main_window();
                     }
-                }
-                if host_ev_tx_fwd.send(ev).is_err() {
-                    break;
                 }
                 if is_approval || !hidden_flag.load(Ordering::Relaxed) {
                     wake_ctx.request_repaint();
@@ -347,6 +448,10 @@ impl LanRemoteApp {
             discovery_rx,
             manual_endpoint: String::new(),
             connect_dialog: None,
+            edit_mac_dialog: None,
+            pending_wol_wake: None,
+            wol_result_tx,
+            wol_result_rx,
             session: None,
             next_session_id: 1,
             active_session_id: None,
@@ -357,6 +462,8 @@ impl LanRemoteApp {
             connect_task: None,
             pending_connect_meta: None,
             pending_frame_wake_flag: None,
+            picked_files_tx,
+            picked_files_rx,
             local_ips,
             local_gpus,
             persist_config: true,
@@ -364,9 +471,21 @@ impl LanRemoteApp {
             tray,
             tray_ev_rx,
             hidden_to_tray: false,
+            startup_hide_frames: 0,
+            startup_hide_deadline: None,
             window_hidden,
             allow_quit: false,
+            autostart_enabled,
         };
+        if start_minimized && app.tray.is_some() {
+            // Keep visible when no system tray is available so the GUI process is never unreachable.
+            let startup_ctx = app.ctx.clone();
+            app.hidden_to_tray = true;
+            app.window_hidden.store(true, Ordering::Relaxed);
+            app.startup_hide_frames = 3;
+            app.startup_hide_deadline = Some(Instant::now() + Duration::from_millis(500));
+            app.hide_to_tray(&startup_ctx);
+        }
         app.start_host();
         app
     }
@@ -379,7 +498,7 @@ impl LanRemoteApp {
         platform: Arc<dyn PlatformBackend>,
         out_dir: PathBuf,
     ) -> Self {
-        let mut app = Self::new_with_options(ctx, rt, config, identity, platform, false);
+        let mut app = Self::new_with_options(ctx, rt, config, identity, platform, false, false);
         app.persist_config = false;
         app.discovered_devices = vec![DiscoveredDevice {
             id: "demo-mac".into(),
@@ -391,6 +510,7 @@ impl LanRemoteApp {
             fingerprint: "demo-fp-mac".into(),
             auth_modes: "pin,pwd".into(),
             resolution: "2560x1600".into(),
+            mac_addr: Some("02:42:ac:11:00:03".into()),
             last_seen: Instant::now(),
         }];
         app.capture_runner = Some(UiCaptureRunner {
@@ -460,6 +580,8 @@ impl LanRemoteApp {
     }
 
     pub fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.startup_hide_frames = 0;
+        self.startup_hide_deadline = None;
         self.hidden_to_tray = false;
         self.window_hidden.store(false, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -469,6 +591,66 @@ impl LanRemoteApp {
             tray.activate_main_window();
         }
         ctx.request_repaint();
+    }
+
+    pub fn refresh_autostart_state(&mut self) {
+        if self.platform.autostart().is_supported() {
+            self.autostart_enabled = self.platform.autostart().is_enabled().unwrap_or(false);
+        }
+    }
+
+    pub fn trigger_wol(&mut self, mac: String, endpoint: String) {
+        let Some(norm) = normalize_mac(&mac) else {
+            let msg = self.tr().invalid_mac_toast;
+            self.show_toast(msg);
+            return;
+        };
+        self.pending_wol_wake = Some((norm.clone(), Instant::now()));
+        let tx = self.wol_result_tx.clone();
+        let wake_ctx = self.ctx.clone();
+        let _guard = self.rt.enter();
+        tokio::task::spawn_blocking(move || {
+            let res = send_wol(&norm, Some(&endpoint), None)
+                .map(|_| norm)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            wake_ctx.request_repaint();
+        });
+    }
+
+    fn sync_saved_peer_macs_from_discovery(&mut self) -> bool {
+        let mut changed = false;
+        for dev in &self.discovered_devices {
+            if let Some(mac) = dev.mac_addr.as_deref() {
+                let fp = (!dev.fingerprint.is_empty()).then_some(dev.fingerprint.as_str());
+                if self.config.sync_discovered_mac(&dev.endpoint(), fp, mac) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn on_discovered_devices_updated(&mut self) {
+        if self.sync_saved_peer_macs_from_discovery() && self.persist_config {
+            self.save_config();
+        }
+        if let Some((wake_mac, since)) = &self.pending_wol_wake {
+            if since.elapsed() <= Duration::from_secs(45) {
+                if let Some(name) = find_woken_device_name(
+                    &self.discovered_devices,
+                    &self.config,
+                    wake_mac,
+                    *since,
+                ) {
+                    self.pending_wol_wake = None;
+                    let msg = format!("{}: {name}", self.tr().wol_online_toast);
+                    self.show_toast(msg);
+                }
+            } else {
+                self.pending_wol_wake = None;
+            }
+        }
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
@@ -616,7 +798,8 @@ impl LanRemoteApp {
         dlg.error = None;
 
         let fp = dlg.expected_fp.clone();
-        let password_action = if dlg.auth_mode == AuthInputMode::Password {
+        let is_unattended_password = dlg.auth_mode == AuthInputMode::Password;
+        let password_action = if is_unattended_password {
             if dlg.remember_password {
                 Some(Some(dlg.password_input.clone()))
             } else if dlg.has_saved_password {
@@ -630,7 +813,10 @@ impl LanRemoteApp {
         self.pending_connect_meta = Some(PendingConnectMeta {
             target_name: dlg.target_name.clone(),
             endpoint: dlg.endpoint.trim().to_string(),
+            server_addr: addr,
             expected_fp: fp.clone(),
+            credentials: creds.clone(),
+            is_unattended_password,
             password_action,
         });
         let client_id = self.config.device_id.clone();
@@ -645,6 +831,7 @@ impl LanRemoteApp {
             enable_gamepad: self.config.enable_gamepad,
             target_fps: self.config.default_fps,
             target_bitrate_kbps: self.config.default_bitrate_kbps,
+            auto_bitrate: self.config.auto_bitrate,
             show_remote_cursor: self.config.remote_cursor_mode,
             video_codec: self.config.video_codec,
         };
@@ -733,16 +920,188 @@ impl LanRemoteApp {
         if let Some(task) = self.client_ev_forward_task.take() {
             task.abort();
         }
-        if let Some(sess) = self.session.take() {
+        if let Some(mut sess) = self.session.take() {
+            sess.reconnecting = None;
             sess.client.disconnect();
         }
         self.reset_renderer_resources();
+    }
+
+    fn begin_auto_reconnect(&mut self, reason: String) {
+        self.active_session_id = None;
+        if let Some(task) = self.client_ev_forward_task.take() {
+            task.abort();
+        }
+        let interrupted_err = self.tr().reconnecting_title.to_string();
+        let snap = {
+            let Some(sess) = self.session.as_mut() else {
+                return;
+            };
+            if sess.reconnecting.is_some() {
+                return;
+            }
+            // Release the dead QUIC endpoint/tasks immediately while preserving UI texture & snapshot.
+            sess.client.disconnect();
+
+            // Release local FPS mouse grab and held keys immediately so the user's desktop cursor is free.
+            sess.fps_mouse_lock = false;
+            sess.fps_lock_applied = false;
+            sess.show_hud_menu = false;
+            sess.pointer_dragging = false;
+            sess.rel_sent_this_frame = false;
+            sess.pressed_keys.clear();
+
+            // Clear stale file offers and mark unfinished transfers from the dead host session
+            // so the HUD active-transfer badge and drawer progress rows never stay stuck.
+            sess.pending_offers.clear();
+            for t in sess.transfers.values_mut() {
+                if !t.finished {
+                    t.finished = true;
+                    if t.error.is_none() {
+                        t.error = Some(interrupted_err.clone());
+                    }
+                }
+            }
+            sess.snapshot.clone()
+        };
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+
+        let recon = self.spawn_reconnect_loop(snap, reason, DEFAULT_RECONNECT_WINDOW);
+        if let Some(sess) = self.session.as_mut() {
+            sess.reconnecting = Some(recon);
+        }
+    }
+
+    fn spawn_reconnect_loop(
+        &self,
+        snap: SessionSnapshot,
+        reason: String,
+        window: Duration,
+    ) -> ReconnectUiState {
+        let options = ClientOptions {
+            receive_dir: self.config.receive_dir.clone(),
+            clipboard_auto_sync_mb: self.config.clipboard_auto_sync_mb,
+            gpu_pref: self.config.gpu_preference,
+            enable_audio: snap.audio_enabled,
+            enable_gamepad: self.config.enable_gamepad,
+            target_fps: snap.target_fps,
+            target_bitrate_kbps: snap.target_bitrate_kbps,
+            auto_bitrate: snap.auto_bitrate,
+            show_remote_cursor: snap.remote_cursor_mode,
+            video_codec: snap.video_codec,
+        };
+        let retry_notify = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = mpsc::unbounded_channel::<ReconnectUpdate>();
+        let params = ReconnectLoopParams {
+            snap,
+            client_id: self.config.device_id.clone(),
+            client_name: self.config.device_name.clone(),
+            options,
+            platform: Arc::clone(&self.platform),
+            wake_ui: self.ctx.clone(),
+            retry_notify: Arc::clone(&retry_notify),
+            tx,
+            window,
+            initial_reason: reason.clone(),
+        };
+        let task = self.rt.spawn(run_reconnect_loop(params));
+
+        ReconnectUiState {
+            started_at: Instant::now(),
+            window,
+            attempt: 1,
+            remaining_secs: window.as_secs() as u32,
+            last_disconnect_reason: reason,
+            retry_notify,
+            task,
+            rx,
+        }
+    }
+
+    fn finish_auto_reconnect(&mut self, outcome: ReconnectUpdate) {
+        match outcome {
+            ReconnectUpdate::Progress { .. } => {}
+            ReconnectUpdate::Failed { reason } => {
+                let msg = i18n::strings(self.language).session_ended_msg(self.language, &reason);
+                self.host_status_msg = Some(msg.clone());
+                self.show_toast(msg);
+                self.disconnect_session();
+            }
+            ReconnectUpdate::Connected {
+                client,
+                mut event_rx,
+                frame_wake_pending,
+            } => {
+                let new_sid = self.next_session_id;
+                self.next_session_id += 1;
+                self.active_session_id = Some(new_sid);
+                if let Some(old) = self.client_ev_forward_task.take() {
+                    old.abort();
+                }
+                let ev_tx_fwd = self.client_ev_tx.clone();
+                let wake_ev = self.ctx.clone();
+                self.client_ev_forward_task = Some(self.rt.spawn(async move {
+                    while let Some(ev) = event_rx.recv().await {
+                        if ev_tx_fwd.send((new_sid, ev)).is_err() {
+                            break;
+                        }
+                        wake_ev.request_repaint();
+                    }
+                }));
+
+                if let Some(sess) = self.session.as_mut() {
+                    if let Some(fp) = client.peer_fingerprint() {
+                        sess.peer_fp = Some(fp.clone());
+                        sess.snapshot.expected_fingerprint = Some(fp);
+                    }
+                    sess.reconnecting = None;
+                    sess.upload_seq_offset = sess
+                        .upload_seq_offset
+                        .saturating_add(sess.last_uploaded_seq);
+                    sess.last_uploaded_seq = 0;
+                    sess.frame_wake_pending = frame_wake_pending;
+                    sess.pointer_dragging = false;
+                    sess.rel_sent_this_frame = false;
+                    sess.pressed_keys.clear();
+                    sess.client = client;
+                    replay_session_snapshot(&sess.client, &sess.snapshot);
+                }
+                let toast = self.tr().reconnected_toast;
+                self.show_toast(toast);
+            }
+        }
     }
 
     fn drain_events(&mut self) {
         if let Some((_, since)) = &self.toast {
             if since.elapsed() >= Duration::from_secs(3) {
                 self.toast = None;
+            }
+        }
+
+        while let Ok(res) = self.wol_result_rx.try_recv() {
+            match res {
+                Ok(_mac) => {
+                    // Do not overwrite `wol_online_toast` if mDNS already observed the host
+                    // online before the multi-packet WoL burst completed.
+                    if self.pending_wol_wake.is_some() {
+                        let msg = self.tr().wol_sent_toast;
+                        self.show_toast(msg);
+                    }
+                }
+                Err(err) => {
+                    self.pending_wol_wake = None;
+                    self.show_toast(err);
+                }
+            }
+        }
+
+        if let Some((_, since)) = &self.pending_wol_wake {
+            if since.elapsed() > Duration::from_secs(45) {
+                self.pending_wol_wake = None;
             }
         }
 
@@ -754,12 +1113,17 @@ impl LanRemoteApp {
             self.last_perm_check = Instant::now();
         }
 
+        let mut discovery_updated = false;
         if let Some(rx) = self.discovery_rx.as_mut() {
             while let Ok(list) = rx.try_recv() {
                 let mut sorted = list;
                 sorted.sort_by(|a, b| a.name.cmp(&b.name));
                 self.discovered_devices = sorted;
+                discovery_updated = true;
             }
+        }
+        if discovery_updated {
+            self.on_discovered_devices_updated();
         }
 
         while let Ok(ev) = self.host_ev_rx.try_recv() {
@@ -807,29 +1171,65 @@ impl LanRemoteApp {
                         Ok(client) => {
                             let observed_fp = client.peer_fingerprint();
                             let meta = self.pending_connect_meta.take();
-                            let (peer_ep, peer_fp) = match meta {
-                                Some(m) => {
-                                    let resolved_fp = observed_fp.or(m.expected_fp.clone());
-                                    if let Some(pwd_opt) = m.password_action.as_ref() {
-                                        if self.persist_config {
-                                            let _ = self.config.upsert_saved_peer(
-                                                m.target_name,
-                                                m.endpoint.clone(),
-                                                "unknown".into(),
-                                                resolved_fp.clone(),
-                                                Some(pwd_opt.as_deref()),
-                                            );
-                                            self.save_config();
+                            let (peer_ep, peer_fp, server_addr, credentials, is_unattended_pwd) =
+                                match meta {
+                                    Some(m) => {
+                                        let resolved_fp = observed_fp.or(m.expected_fp.clone());
+                                        if let Some(pwd_opt) = m.password_action.as_ref() {
+                                            if self.persist_config {
+                                                let _ = self.config.upsert_saved_peer(
+                                                    m.target_name,
+                                                    m.endpoint.clone(),
+                                                    "unknown".into(),
+                                                    resolved_fp.clone(),
+                                                    Some(pwd_opt.as_deref()),
+                                                );
+                                                let _ = self.sync_saved_peer_macs_from_discovery();
+                                                self.save_config();
+                                            }
                                         }
+                                        (
+                                            m.endpoint,
+                                            resolved_fp,
+                                            m.server_addr,
+                                            m.credentials,
+                                            m.is_unattended_password,
+                                        )
                                     }
-                                    (m.endpoint, resolved_fp)
-                                }
-                                None => (String::new(), observed_fp),
-                            };
+                                    None => (
+                                        String::new(),
+                                        observed_fp,
+                                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                                        AuthCredentials::Pin {
+                                            code: String::new(),
+                                            client_name: self.config.device_name.clone(),
+                                        },
+                                        false,
+                                    ),
+                                };
                             self.connect_dialog = None;
                             let controller_resolution = self.primary_display_resolution();
+                            let snapshot = SessionSnapshot {
+                                server_addr,
+                                expected_fingerprint: peer_fp.clone(),
+                                credentials,
+                                is_unattended_password: is_unattended_pwd,
+                                active_display_id: 0,
+                                display_explicitly_selected: false,
+                                resolution_mode: ResolutionMode::Native,
+                                video_codec: self.config.video_codec,
+                                target_fps: self.config.default_fps,
+                                target_bitrate_kbps: self.config.default_bitrate_kbps,
+                                auto_bitrate: self.config.auto_bitrate,
+                                audio_enabled: self.config.enable_audio,
+                                audio_volume: 1.0,
+                                remote_cursor_mode: self.config.remote_cursor_mode,
+                                privacy_blackout: None,
+                            };
                             self.session = Some(ActiveSessionState {
                                 client: Arc::new(client),
+                                snapshot,
+                                reconnecting: None,
                                 peer_endpoint: peer_ep,
                                 peer_fp,
                                 host_info: None,
@@ -850,10 +1250,13 @@ impl LanRemoteApp {
                                 latest_nv12: None,
                                 latest_cpu_nv12: None,
                                 last_uploaded_seq: 0,
+                                upload_seq_offset: 0,
                                 frame_wake_pending: self
                                     .pending_frame_wake_flag
                                     .take()
-                                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
+                                    .unwrap_or_else(|| {
+                                        Arc::new(std::sync::atomic::AtomicBool::new(false))
+                                    }),
                                 last_mouse_norm: None,
                                 last_image_rect: None,
                                 last_overlay_rects: Vec::new(),
@@ -868,6 +1271,7 @@ impl LanRemoteApp {
                                 video_codec: self.config.video_codec,
                                 target_fps: self.config.default_fps,
                                 target_bitrate_kbps: self.config.default_bitrate_kbps,
+                                auto_bitrate: self.config.auto_bitrate,
                                 fullscreen: false,
                                 fullscreen_applied: false,
                                 gamepad_host_supported: false,
@@ -896,8 +1300,40 @@ impl LanRemoteApp {
             }
         }
 
-        let mut should_close = false;
+        let mut reconnect_outcome: Option<ReconnectUpdate> = None;
+        if let Some(sess) = self.session.as_mut() {
+            if let Some(recon) = sess.reconnecting.as_mut() {
+                while let Ok(upd) = recon.rx.try_recv() {
+                    match upd {
+                        ReconnectUpdate::Progress {
+                            attempt,
+                            remaining_secs,
+                        } => {
+                            recon.attempt = attempt;
+                            recon.remaining_secs = remaining_secs;
+                        }
+                        terminal @ (ReconnectUpdate::Connected { .. }
+                        | ReconnectUpdate::Failed { .. }) => {
+                            reconnect_outcome = Some(terminal);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(outcome) = reconnect_outcome {
+            self.finish_auto_reconnect(outcome);
+        }
+
+        enum DisconnectHandling {
+            None,
+            Close(String),
+            StartReconnect(String),
+        }
+
+        let mut disconnect_action = DisconnectHandling::None;
         let mut peer_to_save: Option<(String, String, String, Option<String>)> = None;
+        let allow_reconnect_mode = self.capture_runner.is_none();
         while let Ok((sid, ev)) = self.client_ev_rx.try_recv() {
             if self.active_session_id != Some(sid) {
                 continue;
@@ -920,9 +1356,28 @@ impl LanRemoteApp {
                             ));
                         }
                         sess.host_info = Some(host_info);
+                        if sess.snapshot.display_explicitly_selected
+                            && sess.snapshot.active_display_id != 0
+                            && displays.iter().any(|d| d.id == sess.snapshot.active_display_id)
+                        {
+                            sess.active_display_id = sess.snapshot.active_display_id;
+                        } else {
+                            sess.active_display_id = active_display_id;
+                            sess.snapshot.active_display_id = active_display_id;
+                            sess.snapshot.display_explicitly_selected = false;
+                        }
                         sess.displays = displays;
-                        sess.active_display_id = active_display_id;
-                        sess.privacy_active = privacy_active;
+                        if let Some((en, _)) = sess.snapshot.privacy_blackout {
+                            // Keep the session's target privacy state across reconnects instead of
+                            // flashing the host's default `SessionReady` flag before `PrivacyStateChanged` arrives.
+                            sess.privacy_active = en;
+                        } else {
+                            sess.privacy_active = privacy_active;
+                            if privacy_active {
+                                sess.snapshot.privacy_blackout =
+                                    Some((true, sess.block_local_input));
+                            }
+                        }
                     }
                     ClientEvent::ResolutionApplied { width, height, .. } => {
                         if sess.resolution_preset == ResolutionPreset::Host && width > 0 && height > 0 {
@@ -939,6 +1394,11 @@ impl LanRemoteApp {
                     }
                     ClientEvent::PrivacyStateChanged { enabled, .. } => {
                         sess.privacy_active = enabled;
+                        if enabled {
+                            sess.snapshot.privacy_blackout = Some((true, sess.block_local_input));
+                        } else if let Some((_, blk)) = sess.snapshot.privacy_blackout {
+                            sess.snapshot.privacy_blackout = Some((false, blk));
+                        }
                     }
                     ClientEvent::ClipboardNotice(_msg) => {}
                     ClientEvent::LargeFileOffer(offer) => {
@@ -952,10 +1412,17 @@ impl LanRemoteApp {
                         sess.gamepad_host_supported = supported;
                     }
                     ClientEvent::Disconnected(reason) => {
-                        self.host_status_msg = Some(
-                            i18n::strings(self.language).session_ended_msg(self.language, &reason),
-                        );
-                        should_close = true;
+                        let can_reconnect = allow_reconnect_mode
+                            && sess
+                                .client
+                                .disconnect_reason()
+                                .allows_auto_reconnect(sess.snapshot.is_unattended_password);
+                        if can_reconnect {
+                            disconnect_action = DisconnectHandling::StartReconnect(reason);
+                        } else {
+                            disconnect_action = DisconnectHandling::Close(reason);
+                        }
+                        break;
                     }
                 }
             }
@@ -965,22 +1432,31 @@ impl LanRemoteApp {
                 let _ = self
                     .config
                     .upsert_saved_peer(name, endpoint, os, fingerprint, None);
+                let _ = self.sync_saved_peer_macs_from_discovery();
                 self.save_config();
             }
         }
-        if should_close {
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
-            self.active_session_id = None;
-            if let Some(task) = self.client_ev_forward_task.take() {
-                task.abort();
+        match disconnect_action {
+            DisconnectHandling::None => {}
+            DisconnectHandling::Close(reason) => {
+                let msg = i18n::strings(self.language).session_ended_msg(self.language, &reason);
+                self.host_status_msg = Some(msg.clone());
+                self.show_toast(msg);
+                self.disconnect_session();
             }
-            self.session = None;
-            self.reset_renderer_resources();
+            DisconnectHandling::StartReconnect(reason) => {
+                self.begin_auto_reconnect(reason);
+            }
+        }
+
+        // Dispatch files picked from the async OS dialog onto the active live client only when
+        // a session is connected and not currently inside an auto-reconnect window.
+        while let Ok(files) = self.picked_files_rx.try_recv() {
+            if let Some(sess) = self.session.as_ref() {
+                if sess.reconnecting.is_none() && !files.is_empty() {
+                    sess.client.send_files(files);
+                }
+            }
         }
     }
 }
@@ -993,6 +1469,9 @@ impl eframe::App for LanRemoteApp {
         let Some(sess) = self.session.as_mut() else {
             return;
         };
+        if sess.reconnecting.is_some() {
+            return;
+        }
         let ppp = ctx.pixels_per_point();
         if sess.fps_mouse_lock {
             let mut rel = egui::Vec2::ZERO;
@@ -1069,13 +1548,31 @@ impl eframe::App for LanRemoteApp {
 
         self.drain_events();
 
-        if self.hidden_to_tray && ctx.input(|i| i.focused) {
-            self.hidden_to_tray = false;
-            self.window_hidden.store(false, Ordering::SeqCst);
-        }
-
         if self.pending_approval.is_some() && self.hidden_to_tray {
             self.restore_from_tray(ctx);
+        }
+
+        // Drain the 3 `--minimized` startup hide frames promptly (~50ms) and enforce a wall-clock
+        // deadline so a hidden viewport that stops repainting never re-hides minutes later.
+        if self
+            .startup_hide_deadline
+            .is_some_and(|d| Instant::now() >= d)
+        {
+            self.startup_hide_frames = 0;
+            self.startup_hide_deadline = None;
+        }
+        if self.startup_hide_frames > 0 {
+            self.startup_hide_frames -= 1;
+            if self.startup_hide_frames == 0 {
+                self.startup_hide_deadline = None;
+            }
+            if self.hidden_to_tray {
+                self.hide_to_tray(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.hidden_to_tray && ctx.input(|i| i.focused) {
+            self.hidden_to_tray = false;
+            self.window_hidden.store(false, Ordering::SeqCst);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -1198,7 +1695,17 @@ impl eframe::App for LanRemoteApp {
         if self.capture_runner.is_some() {
             self.tick_capture_runner(ctx);
         } else if self.session.is_some() && !self.hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let is_reconnecting = self
+                .session
+                .as_ref()
+                .and_then(|s| s.reconnecting.as_ref())
+                .is_some();
+            let interval = if is_reconnecting {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(500)
+            };
+            ctx.request_repaint_after(interval);
         } else if self.session.is_none() && !self.hidden_to_tray {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
@@ -1270,6 +1777,7 @@ impl LanRemoteApp {
                     enable_gamepad: false,
                     target_fps: 60,
                     target_bitrate_kbps: 12_000,
+                    auto_bitrate: self.config.auto_bitrate,
                     show_remote_cursor: false,
                     video_codec: VideoCodec::H264AnnexB,
                 },
@@ -1282,8 +1790,30 @@ impl LanRemoteApp {
             runner.demo_host = Some(host);
         }
         let controller_resolution = self.primary_display_resolution();
+        let demo_snapshot = SessionSnapshot {
+            server_addr: addr,
+            expected_fingerprint: Some(fp.clone()),
+            credentials: AuthCredentials::Pin {
+                code: "123456".into(),
+                client_name: "DemoMac".into(),
+            },
+            is_unattended_password: false,
+            active_display_id: 1,
+            display_explicitly_selected: false,
+            resolution_mode: ResolutionMode::Native,
+            video_codec: VideoCodec::H264AnnexB,
+            target_fps: self.config.default_fps,
+            target_bitrate_kbps: self.config.default_bitrate_kbps,
+            auto_bitrate: self.config.auto_bitrate,
+            audio_enabled: true,
+            audio_volume: 0.85,
+            remote_cursor_mode: false,
+            privacy_blackout: None,
+        };
         self.session = Some(ActiveSessionState {
             client: Arc::new(client),
+            snapshot: demo_snapshot,
+            reconnecting: None,
             peer_endpoint: addr.to_string(),
             peer_fp: Some(fp),
             host_info: Some(HostInfo {
@@ -1318,6 +1848,7 @@ impl LanRemoteApp {
             latest_nv12: None,
             latest_cpu_nv12: None,
             last_uploaded_seq: 0,
+            upload_seq_offset: 0,
             frame_wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_mouse_norm: None,
             last_image_rect: None,
@@ -1333,6 +1864,7 @@ impl LanRemoteApp {
             video_codec: VideoCodec::H264AnnexB,
             target_fps: self.config.default_fps,
             target_bitrate_kbps: self.config.default_bitrate_kbps,
+            auto_bitrate: self.config.auto_bitrate,
             fullscreen: false,
             fullscreen_applied: false,
             gamepad_host_supported: false,
@@ -1407,11 +1939,13 @@ impl LanRemoteApp {
                         self.set_theme_mode(ThemeMode::Dark);
                     }
                     2 => {
+                        self.refresh_autostart_state();
                         self.active_tab = HomeTab::Settings;
                         self.set_language(AppLanguage::ZhHans);
                         self.set_theme_mode(ThemeMode::Dark);
                     }
                     3 => {
+                        self.refresh_autostart_state();
                         self.active_tab = HomeTab::Settings;
                         self.set_language(AppLanguage::En);
                         self.set_theme_mode(ThemeMode::Light);
@@ -1483,6 +2017,203 @@ impl LanRemoteApp {
     }
 }
 
+struct ReconnectLoopParams {
+    snap: SessionSnapshot,
+    client_id: String,
+    client_name: String,
+    options: ClientOptions,
+    platform: Arc<dyn PlatformBackend>,
+    wake_ui: egui::Context,
+    retry_notify: Arc<tokio::sync::Notify>,
+    tx: mpsc::UnboundedSender<ReconnectUpdate>,
+    window: Duration,
+    initial_reason: String,
+}
+
+async fn try_reconnect_once(
+    params: &ReconnectLoopParams,
+    timeout_budget: Duration,
+) -> Result<anyhow::Result<ReconnectUpdate>, tokio::time::error::Elapsed> {
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let frame_wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_flag = Arc::clone(&frame_wake_pending);
+    let wake_frame_ctx = params.wake_ui.clone();
+
+    let connect_fut = LanRemoteClient::connect_for_reconnect(
+        params.snap.server_addr,
+        params.snap.expected_fingerprint.clone(),
+        params.client_id.clone(),
+        params.client_name.clone(),
+        params.snap.credentials.clone(),
+        params.options.clone(),
+        Arc::clone(&params.platform),
+        ev_tx,
+        Some(Arc::new(move || {
+            if !wake_flag.swap(true, Ordering::AcqRel) {
+                wake_frame_ctx.request_repaint();
+            }
+        })),
+    );
+
+    tokio::time::timeout(timeout_budget, connect_fut)
+        .await
+        .map(|res| {
+            res.map(|client| ReconnectUpdate::Connected {
+                client: Arc::new(client),
+                event_rx: ev_rx,
+                frame_wake_pending,
+            })
+        })
+}
+
+fn find_woken_device_name(
+    discovered: &[DiscoveredDevice],
+    config: &AppConfig,
+    wake_mac: &str,
+    since: Instant,
+) -> Option<String> {
+    discovered.iter().find_map(|dev| {
+        // Ignore pre-sleep mDNS cache entries observed before this WoL request started.
+        if dev.last_seen < since {
+            return None;
+        }
+        let fp = (!dev.fingerprint.is_empty()).then_some(dev.fingerprint.as_str());
+        // Check both mDNS-advertised MAC and user-saved WoL MAC override independently so
+        // dual-NIC hosts (woken via motherboard Ethernet MAC_A while advertising Wi-Fi MAC_B) match.
+        let matches_advertised = dev
+            .mac_addr
+            .as_deref()
+            .and_then(normalize_mac)
+            .as_deref()
+            == Some(wake_mac);
+        let matches_saved = config.find_saved_mac(&dev.endpoint(), fp).as_deref() == Some(wake_mac);
+        (matches_advertised || matches_saved).then(|| dev.name.clone())
+    })
+}
+
+async fn drain_retry_notify(notify: &tokio::sync::Notify) {
+    tokio::select! {
+        biased;
+        _ = notify.notified() => {}
+        _ = std::future::ready(()) => {}
+    }
+}
+
+async fn wait_before_reconnect_attempt(
+    rate_limit_wait: Option<Duration>,
+    backoff: Duration,
+    remaining: Duration,
+    retry_notify: &tokio::sync::Notify,
+) {
+    if let Some(rl_wait) = rate_limit_wait {
+        // Never allow manual "Retry Now" clicks or buffered permits to bypass host auth rate-limit cooldowns.
+        let mandatory = rl_wait.max(backoff).min(remaining);
+        if !mandatory.is_zero() {
+            tokio::time::sleep(mandatory).await;
+        }
+        drain_retry_notify(retry_notify).await;
+    } else {
+        let delay = backoff.min(remaining);
+        if delay.is_zero() {
+            drain_retry_notify(retry_notify).await;
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = retry_notify.notified() => {}
+            }
+        }
+    }
+}
+
+async fn run_reconnect_loop(mut params: ReconnectLoopParams) {
+    let mut tracker = ReconnectTracker::new(params.window);
+    let mut last_err = std::mem::take(&mut params.initial_reason);
+    let mut rate_limit_wait: Option<Duration> = None;
+
+    while let Some(backoff) = tracker.next_delay() {
+        let _ = params.tx.send(ReconnectUpdate::Progress {
+            attempt: tracker.attempt(),
+            remaining_secs: tracker.remaining_secs(),
+        });
+        params.wake_ui.request_repaint();
+
+        wait_before_reconnect_attempt(
+            rate_limit_wait.take(),
+            backoff,
+            tracker.remaining(),
+            &params.retry_notify,
+        )
+        .await;
+
+        if tracker.is_expired() {
+            break;
+        }
+
+        let _ = params.tx.send(ReconnectUpdate::Progress {
+            attempt: tracker.attempt(),
+            remaining_secs: tracker.remaining_secs(),
+        });
+        params.wake_ui.request_repaint();
+
+        let rem = tracker.remaining();
+        if rem.is_zero() {
+            break;
+        }
+
+        let attempt_res = try_reconnect_once(&params, rem).await;
+        // Consume any permit buffered while the handshake attempt itself was already in flight.
+        drain_retry_notify(&params.retry_notify).await;
+
+        match attempt_res {
+            Ok(Ok(connected)) => {
+                let _ = params.tx.send(connected);
+                params.wake_ui.request_repaint();
+                return;
+            }
+            Ok(Err(err)) => {
+                // Honor host auth rate-limit cooldown rather than hammering handshakes; fail
+                // fast if the required wait already exceeds the remaining reconnect budget.
+                if let Some(wait) = lanremote_core::rate_limit_retry_after(&err) {
+                    if wait >= tracker.remaining() {
+                        let _ = params.tx.send(ReconnectUpdate::Failed {
+                            reason: format!("{err:#}"),
+                        });
+                        params.wake_ui.request_repaint();
+                        return;
+                    }
+                    rate_limit_wait = Some(wait);
+                } else if is_fatal_connect_error(&err) {
+                    let _ = params.tx.send(ReconnectUpdate::Failed {
+                        reason: format!("{err:#}"),
+                    });
+                    params.wake_ui.request_repaint();
+                    return;
+                }
+                last_err = format!("{err:#}");
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = params.tx.send(ReconnectUpdate::Failed { reason: last_err });
+    params.wake_ui.request_repaint();
+}
+
+/// Replay post-handshake session overrides not already transmitted via `ClientOptions`.
+fn replay_session_snapshot(client: &LanRemoteClient, snap: &SessionSnapshot) {
+    if snap.display_explicitly_selected && snap.active_display_id != 0 {
+        client.select_display(snap.active_display_id);
+    }
+    if !matches!(snap.resolution_mode, ResolutionMode::Native) {
+        client.set_resolution(snap.resolution_mode.clone());
+    }
+    client.set_audio_volume(snap.audio_volume);
+    if let Some((priv_en, block_input)) = snap.privacy_blackout {
+        client.set_privacy_blackout(priv_en, block_input);
+    }
+    client.request_keyframe();
+}
+
 fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1550,6 +2281,117 @@ mod tests {
         assert_eq!(
             decide_close_action(false, false, false),
             CloseAction::AllowExit
+        );
+    }
+
+    #[test]
+    fn wol_online_detection_matches_dual_nic_host_with_saved_mac_override() {
+        use super::find_woken_device_name;
+        use lanremote_core::{AppConfig, DiscoveredDevice};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::{Duration, Instant};
+
+        let mut cfg = AppConfig::default();
+        cfg.upsert_saved_peer(
+            "Studio-Workstation".into(),
+            "192.168.1.50:29480".into(),
+            "windows".into(),
+            Some("fp-dual-nic".into()),
+            None,
+        )
+        .unwrap();
+        // User manually configured motherboard wired WoL MAC_A.
+        cfg.set_saved_peer_mac(
+            "192.168.1.50:29480",
+            Some("fp-dual-nic"),
+            Some("02:11:22:33:44:01"),
+        )
+        .unwrap();
+
+        let wake_started = Instant::now();
+        let post_wake = wake_started + Duration::from_millis(50);
+
+        // Host wakes up and advertises primary active Wi-Fi NIC MAC_B via mDNS.
+        let dual_nic_dev = DiscoveredDevice {
+            id: "dev-1".into(),
+            fullname: "Studio-Workstation._lanremote._udp.local.".into(),
+            name: "Studio-Workstation".into(),
+            os: "windows".into(),
+            addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            port: 29480,
+            fingerprint: "fp-dual-nic".into(),
+            auth_modes: "pin,pwd".into(),
+            resolution: "3840x2160".into(),
+            mac_addr: Some("02:11:22:33:44:02".into()),
+            last_seen: post_wake,
+        };
+
+        assert_eq!(
+            find_woken_device_name(
+                std::slice::from_ref(&dual_nic_dev),
+                &cfg,
+                "02:11:22:33:44:01",
+                wake_started,
+            ),
+            Some("Studio-Workstation".into())
+        );
+
+        // Pre-sleep mDNS cache entries observed before `wake_started` are ignored.
+        let mut stale_dev = dual_nic_dev;
+        stale_dev.last_seen = wake_started - Duration::from_millis(10);
+        assert_eq!(
+            find_woken_device_name(&[stale_dev], &cfg, "02:11:22:33:44:01", wake_started),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_cooldown_cannot_be_bypassed_by_retry_notify() {
+        use super::{drain_retry_notify, wait_before_reconnect_attempt};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        // Pre-buffer a stale permit (as if "Retry Now" was clicked during an in-flight handshake).
+        notify.notify_one();
+        drain_retry_notify(&notify).await;
+
+        // Buffer another permit right before entering mandatory RateLimited wait AND click again mid-wait.
+        notify.notify_one();
+        let notify_bg = Arc::clone(&notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            notify_bg.notify_one();
+        });
+
+        let start = Instant::now();
+        wait_before_reconnect_attempt(
+            Some(Duration::from_millis(80)),
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+            &notify,
+        )
+        .await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(70),
+            "mandatory RateLimited sleep finished early at {:?}",
+            start.elapsed()
+        );
+
+        // Verify the mid-cooldown click permit was also drained so the next normal backoff doesn't skip 0ms.
+        let next_start = Instant::now();
+        wait_before_reconnect_attempt(
+            None,
+            Duration::from_millis(45),
+            Duration::from_secs(5),
+            &notify,
+        )
+        .await;
+        assert!(
+            next_start.elapsed() >= Duration::from_millis(35),
+            "stale permit from cooldown wait leaked into next backoff: {:?}",
+            next_start.elapsed()
         );
     }
 }

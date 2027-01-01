@@ -1,4 +1,4 @@
-use crate::state::{AuthInputMode, HomeTab, LanRemoteApp};
+use crate::state::{AuthInputMode, EditMacDialogState, HomeTab, LanRemoteApp};
 use crate::theme::{Palette, ThemeMode};
 use crate::widgets::{self, IconKind};
 use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, RichText, Sense, Stroke, Vec2};
@@ -56,6 +56,7 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
         });
 
     render_connect_dialog(app, ctx, &p);
+    render_edit_mac_dialog(app, ctx, &p);
 }
 
 fn render_sidebar(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palette, ui: &mut egui::Ui) {
@@ -118,6 +119,9 @@ fn render_sidebar(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palette, ui: 
         None,
         None,
     ) {
+        if app.active_tab != HomeTab::Settings {
+            app.refresh_autostart_state();
+        }
         app.active_tab = HomeTab::Settings;
     }
 
@@ -351,6 +355,8 @@ fn render_devices_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
         });
     } else {
         let mut remove_idx: Option<usize> = None;
+        let mut wake_target: Option<(String, String)> = None;
+        let mut edit_mac_target: Option<EditMacDialogState> = None;
         let peers = app.config.saved_peers.clone();
         ui.columns(cols, |col_uis| {
             for (idx, peer) in peers.iter().enumerate() {
@@ -407,6 +413,37 @@ fn render_devices_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
                                     false,
                                 ));
                             }
+                            if let Some(mac) = peer.mac_addr.as_ref() {
+                                if widgets::icon_button(
+                                    ui,
+                                    p,
+                                    IconKind::Power,
+                                    p.green,
+                                    14.0,
+                                    s.wake_host,
+                                )
+                                .clicked()
+                                {
+                                    wake_target = Some((mac.clone(), peer.endpoint.clone()));
+                                }
+                            }
+                            if widgets::icon_button(
+                                ui,
+                                p,
+                                IconKind::Settings,
+                                p.text_secondary,
+                                14.0,
+                                s.edit_mac,
+                            )
+                            .clicked()
+                            {
+                                edit_mac_target = Some(EditMacDialogState {
+                                    peer_name: peer.name.clone(),
+                                    endpoint: peer.endpoint.clone(),
+                                    fingerprint: peer.fingerprint.clone(),
+                                    mac_input: peer.mac_addr.clone().unwrap_or_default(),
+                                });
+                            }
                             if peer.saved_password_enc.is_some()
                                 && widgets::icon_button(
                                     ui,
@@ -436,6 +473,12 @@ fn render_devices_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
             app.save_config();
             let msg = s.toast_peer_removed;
             app.show_toast(msg);
+        }
+        if let Some(dlg) = edit_mac_target {
+            app.edit_mac_dialog = Some(dlg);
+        }
+        if let Some((mac, ep)) = wake_target {
+            app.trigger_wol(mac, ep);
         }
     }
 
@@ -993,7 +1036,24 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(10.0);
-        widgets::setting_row(ui, p, s.settings_bitrate, None, |ui| {
+        widgets::setting_row(
+            ui,
+            p,
+            s.auto_bitrate_label,
+            Some(s.auto_bitrate_desc),
+            |ui| {
+                if widgets::toggle_switch(ui, p, &mut app.config.auto_bitrate).changed() {
+                    app.save_config();
+                }
+            },
+        );
+        ui.add_space(10.0);
+        let bitrate_title = if app.config.auto_bitrate {
+            s.max_bitrate_label
+        } else {
+            s.settings_bitrate
+        };
+        widgets::setting_row(ui, p, bitrate_title, None, |ui| {
             let mut br = app.config.default_bitrate_kbps;
             if widgets::segmented_control(
                 ui,
@@ -1391,6 +1451,34 @@ fn render_settings_tab(app: &mut LanRemoteApp, p: &Palette, ui: &mut egui::Ui) {
                 app.set_theme_mode(mode);
             }
         });
+        if app.platform.autostart().is_supported() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+            let mut enabled = app.autostart_enabled;
+            widgets::setting_row(
+                ui,
+                p,
+                s.autostart_label,
+                Some(s.autostart_desc),
+                |ui| {
+                    if widgets::toggle_switch(ui, p, &mut enabled).changed() {
+                        let res = app.platform.autostart().set_enabled(enabled);
+                        match res {
+                            Ok(()) => {
+                                app.autostart_enabled = enabled;
+                            }
+                            Err(e) => {
+                                let actual =
+                                    app.platform.autostart().is_enabled().unwrap_or(false);
+                                app.autostart_enabled = actual;
+                                app.show_toast(format!("{}: {e}", s.autostart_label));
+                            }
+                        }
+                    }
+                },
+            );
+        }
     });
 }
 
@@ -1570,5 +1658,121 @@ fn render_connect_dialog(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palett
         app.submit_connect();
     } else if should_close {
         app.cancel_connect();
+    }
+}
+
+fn render_edit_mac_dialog(app: &mut LanRemoteApp, ctx: &egui::Context, p: &Palette) {
+    if app.edit_mac_dialog.is_none() {
+        return;
+    }
+    let s = app.tr();
+
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("edit_mac_scrim"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, CornerRadius::ZERO, p.scrim);
+        });
+
+    let mut should_close = false;
+    let mut submit_mac: Option<(String, Option<String>, Option<String>)> = None;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        should_close = true;
+    }
+
+    if let Some(dlg) = app.edit_mac_dialog.as_mut() {
+        egui::Area::new(egui::Id::new("edit_mac_modal"))
+            .order(egui::Order::Tooltip)
+            .fade_in(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                widgets::card_frame(p).show(ui, |ui| {
+                    ui.set_width(360.0);
+                    widgets::row_center_h(ui, 26.0, |ui| {
+                        widgets::icon_label(
+                            ui,
+                            IconKind::Power,
+                            17.0,
+                            p.green,
+                            s.mac_dialog_title,
+                            16.5,
+                            p.text_primary,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::icon_button(
+                                ui,
+                                p,
+                                IconKind::Close,
+                                p.text_muted,
+                                13.0,
+                                s.tooltip_close,
+                            )
+                            .clicked()
+                            {
+                                should_close = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!("{} ({})", dlg.peer_name, dlg.endpoint))
+                            .size(12.0)
+                            .monospace()
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(12.0);
+                    let resp = ui.add_sized(
+                        [ui.available_width(), 36.0],
+                        egui::TextEdit::singleline(&mut dlg.mac_input)
+                            .vertical_align(egui::Align::Center)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text(s.mac_input_hint),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    ui.add_space(16.0);
+                    widgets::row_center_h(ui, 32.0, |ui| {
+                        if !dlg.mac_input.trim().is_empty()
+                            && widgets::secondary_button(ui, p, s.btn_clear).clicked()
+                        {
+                            dlg.mac_input.clear();
+                            submit_mac =
+                                Some((dlg.endpoint.clone(), dlg.fingerprint.clone(), None));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::primary_button(ui, p, s.btn_apply).clicked() || enter {
+                                submit_mac = Some((
+                                    dlg.endpoint.clone(),
+                                    dlg.fingerprint.clone(),
+                                    Some(dlg.mac_input.clone()),
+                                ));
+                            }
+                            if widgets::secondary_button(ui, p, s.btn_cancel).clicked() {
+                                should_close = true;
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    if let Some((ep, fp, mac_opt)) = submit_mac {
+        let res = app
+            .config
+            .set_saved_peer_mac(&ep, fp.as_deref(), mac_opt.as_deref());
+        match res {
+            Ok(_) => {
+                app.save_config();
+                app.edit_mac_dialog = None;
+                app.show_toast(s.mac_saved_toast);
+            }
+            Err(_) => {
+                app.show_toast(s.invalid_mac_toast);
+            }
+        }
+    } else if should_close {
+        app.edit_mac_dialog = None;
     }
 }

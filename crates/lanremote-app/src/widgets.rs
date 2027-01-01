@@ -31,6 +31,7 @@ pub enum IconKind {
     More,
     EyeOff,
     Disconnect,
+    Power,
     Key,
     Fullscreen,
     FullscreenExit,
@@ -333,6 +334,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             for i in 0..=segs {
                 let a = start + (end - start) * (i as f32 / segs as f32);
                 pts.push(c + Vec2::new(a.cos(), a.sin()) * r);
+            }
+            painter.add(egui::Shape::line(pts, st));
+        }
+        IconKind::Power => {
+            painter.line_segment([pt(0.50, 0.15), pt(0.50, 0.48)], st);
+            let arc_c = Pos2::new(c.x, c.y + s * 0.04);
+            let r = s * 0.29;
+            let segs = 18;
+            let gap_half = 0.62_f32;
+            let start = -std::f32::consts::FRAC_PI_2 + gap_half;
+            let end = std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - gap_half;
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let a = start + (end - start) * (i as f32 / segs as f32);
+                pts.push(arc_c + Vec2::new(a.cos(), a.sin()) * r);
             }
             painter.add(egui::Shape::line(pts, st));
         }

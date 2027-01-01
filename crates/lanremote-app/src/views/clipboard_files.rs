@@ -4,8 +4,10 @@ use crate::theme::Palette;
 use crate::widgets::{self, IconKind};
 use egui::{CornerRadius, Margin, RichText, Stroke};
 use lanremote_core::{AppLanguage, TransferDirection};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::sync::mpsc;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_drawer(
     sess: &mut ActiveSessionState,
     p: &Palette,
@@ -13,8 +15,10 @@ pub fn render_drawer(
     lang: AppLanguage,
     receive_dir: &Path,
     rt: &tokio::runtime::Handle,
+    picked_files_tx: &mpsc::UnboundedSender<Vec<PathBuf>>,
     ui: &mut egui::Ui,
 ) {
+    let is_reconnecting = sess.reconnecting.is_some();
     let left_x = ui.max_rect().left() - 16.0;
     ui.painter().line_segment(
         [
@@ -68,22 +72,26 @@ pub fn render_drawer(
                 ui.add_space(10.0);
                 ui.columns(2, |cols| {
                     let w0 = cols[0].available_width();
-                    if widgets::primary_button_sized(
-                        &mut cols[0],
-                        p,
-                        s.btn_pick_files,
-                        w0,
-                        12.5,
-                    )
-                    .clicked()
-                    {
-                        let client = std::sync::Arc::clone(&sess.client);
+                    // Disable remote file send actions while reconnecting; keep local download
+                    // folder button active so users can still inspect received files.
+                    let pick_clicked = cols[0]
+                        .add_enabled_ui(!is_reconnecting, |ui| {
+                            widgets::primary_button_sized(ui, p, s.btn_pick_files, w0, 12.5)
+                        })
+                        .inner
+                        .clicked();
+                    if pick_clicked && !is_reconnecting {
+                        // Route picked paths back through `LanRemoteApp::drain_events()` rather
+                        // than capturing `Arc<LanRemoteClient>`, which becomes stale if an
+                        // auto-reconnect swaps `sess.client` while the modal OS dialog is open.
+                        let tx = picked_files_tx.clone();
+                        let wake_ctx = cols[0].ctx().clone();
                         rt.spawn(async move {
                             if let Some(handles) = rfd::AsyncFileDialog::new().pick_files().await {
-                                let files: Vec<std::path::PathBuf> =
+                                let files: Vec<PathBuf> =
                                     handles.into_iter().map(|h| h.path().to_path_buf()).collect();
-                                if !files.is_empty() {
-                                    client.send_files(files);
+                                if !files.is_empty() && tx.send(files).is_ok() {
+                                    wake_ctx.request_repaint();
                                 }
                             }
                         });
@@ -128,7 +136,13 @@ pub fn render_drawer(
                             .color(p.text_primary),
                     );
                     ui.add_space(8.0);
-                    if widgets::primary_button(ui, p, s.btn_accept_to_clipboard).clicked() {
+                    let accept_clicked = ui
+                        .add_enabled_ui(!is_reconnecting, |ui| {
+                            widgets::primary_button(ui, p, s.btn_accept_to_clipboard)
+                        })
+                        .inner
+                        .clicked();
+                    if accept_clicked && !is_reconnecting {
                         pull_ids.push(offer.transfer_id.clone());
                     }
                 });

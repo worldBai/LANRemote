@@ -37,6 +37,14 @@ pub struct Strings {
     pub tooltip_remove_peer: &'static str,
     pub peer_pwd_saved_badge: &'static str,
     pub tooltip_peer_auth: &'static str,
+    pub wake_host: &'static str,
+    pub edit_mac: &'static str,
+    pub mac_dialog_title: &'static str,
+    pub mac_input_hint: &'static str,
+    pub wol_sent_toast: &'static str,
+    pub wol_online_toast: &'static str,
+    pub mac_saved_toast: &'static str,
+    pub invalid_mac_toast: &'static str,
     pub mdns_title: &'static str,
     pub mdns_scanning: &'static str,
     pub mdns_empty_title: &'static str,
@@ -77,6 +85,9 @@ pub struct Strings {
     pub settings_subtitle: &'static str,
     pub settings_video_title: &'static str,
     pub settings_fps: &'static str,
+    pub auto_bitrate_label: &'static str,
+    pub auto_bitrate_desc: &'static str,
+    pub max_bitrate_label: &'static str,
     pub settings_bitrate: &'static str,
     pub settings_codec: &'static str,
     pub settings_gpu_strategy: &'static str,
@@ -128,6 +139,8 @@ pub struct Strings {
     pub settings_theme: &'static str,
     pub theme_dark: &'static str,
     pub theme_light: &'static str,
+    pub autostart_label: &'static str,
+    pub autostart_desc: &'static str,
 
     // Connect dialog & approval modal
     pub connect_to: &'static str,
@@ -152,6 +165,9 @@ pub struct Strings {
 
     // Session HUD & Popover
     pub waiting_first_frame: &'static str,
+    pub reconnecting_title: &'static str,
+    pub retry_now: &'static str,
+    pub reconnected_toast: &'static str,
     pub fps_lock_hint: &'static str,
     pub tooltip_expand_hud: &'static str,
     pub tooltip_collapse_hud: &'static str,
@@ -245,18 +261,24 @@ impl Strings {
     }
 
     pub fn client_disconnected_msg(&self, lang: AppLanguage, reason: &str) -> String {
-        match lang {
-            AppLanguage::ZhHans => format!("控制端已断开: {reason}"),
-            AppLanguage::En => format!("Client disconnected: {reason}"),
-            AppLanguage::ZhHant => format!("控制端已斷開: {reason}"),
+        match (lang, localize_disconnect_reason(lang, reason)) {
+            (AppLanguage::ZhHans, Some(r)) => format!("控制端已断开: {r}"),
+            (AppLanguage::ZhHans, None) => "控制端已断开".to_string(),
+            (AppLanguage::En, Some(r)) => format!("Client disconnected: {r}"),
+            (AppLanguage::En, None) => "Client disconnected".to_string(),
+            (AppLanguage::ZhHant, Some(r)) => format!("控制端已斷開: {r}"),
+            (AppLanguage::ZhHant, None) => "控制端已斷開".to_string(),
         }
     }
 
     pub fn session_ended_msg(&self, lang: AppLanguage, reason: &str) -> String {
-        match lang {
-            AppLanguage::ZhHans => format!("远程会话已结束: {reason}"),
-            AppLanguage::En => format!("Session ended: {reason}"),
-            AppLanguage::ZhHant => format!("遠端工作階段已結束: {reason}"),
+        match (lang, localize_disconnect_reason(lang, reason)) {
+            (AppLanguage::ZhHans, Some(r)) => format!("远程会话已结束: {r}"),
+            (AppLanguage::ZhHans, None) => "远程会话已结束".to_string(),
+            (AppLanguage::En, Some(r)) => format!("Session ended: {r}"),
+            (AppLanguage::En, None) => "Session ended".to_string(),
+            (AppLanguage::ZhHant, Some(r)) => format!("遠端工作階段已結束: {r}"),
+            (AppLanguage::ZhHant, None) => "遠端工作階段已結束".to_string(),
         }
     }
 
@@ -323,6 +345,20 @@ impl Strings {
             AppLanguage::ZhHant => format!("隱私熄屏生效中 ({hotkey} 緊急退出)"),
         }
     }
+
+    pub fn reconnecting_status(
+        &self,
+        lang: AppLanguage,
+        attempt: u32,
+        remaining_secs: u32,
+    ) -> String {
+        let att = attempt.max(1);
+        match lang {
+            AppLanguage::ZhHans => format!("第 {att} 次尝试 · 剩余 {remaining_secs} 秒"),
+            AppLanguage::En => format!("Attempt #{att} · {remaining_secs}s remaining"),
+            AppLanguage::ZhHant => format!("第 {att} 次嘗試 · 剩餘 {remaining_secs} 秒"),
+        }
+    }
 }
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {
@@ -331,6 +367,141 @@ pub fn strings(lang: AppLanguage) -> &'static Strings {
         AppLanguage::En => &EN,
         AppLanguage::ZhHant => &ZH_HANT,
     }
+}
+
+/// Translate known `lanremote-core` Simplified Chinese disconnect/auth/reconnect reasons
+/// into the active UI language, omitting unmapped raw Simplified Chinese strings outside `ZhHans`
+/// so status banners and toasts never mix scripts.
+pub fn localize_disconnect_reason(lang: AppLanguage, reason: &str) -> Option<String> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if lang == AppLanguage::ZhHans {
+        return Some(trimmed.to_string());
+    }
+
+    let is_en = lang == AppLanguage::En;
+    let exact = match trimmed {
+        "连接已断开" => Some(if is_en { "Connection closed" } else { "連線已斷開" }),
+        "控制端主动断开" => Some(if is_en { "Disconnected by client" } else { "控制端主動斷開" }),
+        "被控端已退出控制" => Some(if is_en { "Host ended the session" } else { "被控端已退出控制" }),
+        "被控端紧急退出" => Some(if is_en { "Host triggered emergency exit" } else { "被控端緊急退出" }),
+        "被控端已停止服务" => Some(if is_en { "Host service stopped" } else { "被控端已停止服務" }),
+        "已被新的控制端连接接管" => Some(if is_en {
+            "Taken over by another client"
+        } else {
+            "已被新的控制端連線接管"
+        }),
+        "配对码错误" => Some(if is_en { "Invalid pairing PIN" } else { "配對碼錯誤" }),
+        "访问密码错误" => Some(if is_en { "Invalid password" } else { "存取密碼錯誤" }),
+        "被控端拒绝了连接请求" => Some(if is_en {
+            "Connection rejected by host"
+        } else {
+            "被控端拒絕了連線請求"
+        }),
+        "被控端未启用该认证方式" => Some(if is_en {
+            "Authentication method disabled on host"
+        } else {
+            "被控端未啟用該驗證方式"
+        }),
+        "协议版本不匹配" => Some(if is_en {
+            "Protocol version mismatch"
+        } else {
+            "通訊協定版本不符"
+        }),
+        "认证失败" => Some(if is_en { "Authentication failed" } else { "驗證失敗" }),
+        "等待主机认证响应超时" => Some(if is_en {
+            "Timed out waiting for host authentication response"
+        } else {
+            "等待主機驗證回應逾時"
+        }),
+        _ => None,
+    };
+    if let Some(mapped) = exact {
+        return Some(mapped.to_string());
+    }
+
+    if let Some(hk) = trimmed
+        .strip_prefix("被控端通过快捷键 ")
+        .and_then(|s| s.strip_suffix(" 退出控制"))
+    {
+        if hk.is_ascii() {
+            return Some(if is_en {
+                format!("Host exited via shortcut {hk}")
+            } else {
+                format!("被控端透過快捷鍵 {hk} 退出控制")
+            });
+        }
+    }
+    if let Some(secs) = trimmed
+        .strip_prefix("错误次数过多，请 ")
+        .and_then(|s| s.strip_suffix(" 秒后重试"))
+    {
+        if !secs.is_empty() && secs.chars().all(|c| c.is_ascii_digit()) {
+            return Some(if is_en {
+                format!("Too many attempts, retry in {secs}s")
+            } else {
+                format!("錯誤次數過多，請 {secs} 秒後重試")
+            });
+        }
+    }
+    if let Some(addr) = trimmed
+        .strip_prefix("自动重连握手超时 (")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        if addr.is_ascii() {
+            return Some(if is_en {
+                format!("Reconnect handshake timed out ({addr})")
+            } else {
+                format!("自動重連交握逾時 ({addr})")
+            });
+        }
+    }
+    if let Some(addr) = trimmed
+        .strip_prefix("连接超时 (")
+        .and_then(|s| s.strip_suffix(")：请确认远端 LANRemote 已启动且 IP/端口正确"))
+    {
+        if addr.is_ascii() {
+            return Some(if is_en {
+                format!("Connection timed out ({addr})")
+            } else {
+                format!("連線逾時 ({addr})：請確認遠端 LANRemote 已啟動且 IP/埠號正確")
+            });
+        }
+    }
+    if let Some(addr) = trimmed
+        .strip_prefix("认证握手超时 (")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        if addr.is_ascii() {
+            return Some(if is_en {
+                format!("Authentication handshake timed out ({addr})")
+            } else {
+                format!("驗證交握逾時 ({addr})")
+            });
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("被控端内部错误: ") {
+        let sub = localize_disconnect_reason(lang, rest);
+        return Some(match (is_en, sub) {
+            (true, Some(d)) => format!("Host internal error: {d}"),
+            (true, None) => "Host internal error".to_string(),
+            (false, Some(d)) => format!("被控端內部錯誤: {d}"),
+            (false, None) => "被控端內部錯誤".to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("屏幕采集启动失败: ") {
+        let sub = localize_disconnect_reason(lang, rest);
+        return Some(match (is_en, sub) {
+            (true, Some(d)) => format!("Screen capture failed to start: {d}"),
+            (true, None) => "Screen capture failed to start".to_string(),
+            (false, Some(d)) => format!("螢幕擷取啟動失敗: {d}"),
+            (false, None) => "螢幕擷取啟動失敗".to_string(),
+        });
+    }
+
+    trimmed.is_ascii().then(|| trimmed.to_string())
 }
 
 static ZH_HANS: Strings = Strings {
@@ -366,6 +537,14 @@ static ZH_HANS: Strings = Strings {
     tooltip_remove_peer: "移除设备",
     peer_pwd_saved_badge: "已记密码",
     tooltip_peer_auth: "修改密码 / 切换认证方式",
+    wake_host: "远程唤醒 (WoL)",
+    edit_mac: "设置唤醒 MAC 地址",
+    mac_dialog_title: "配置远程唤醒 (WoL)",
+    mac_input_hint: "物理网卡 MAC，如 AA:BB:CC:DD:EE:FF（留空清除）",
+    wol_sent_toast: "已发送远程唤醒魔术包",
+    wol_online_toast: "设备已唤醒并上线",
+    mac_saved_toast: "已保存设备 MAC 地址",
+    invalid_mac_toast: "MAC 地址格式无效（需为单播网卡地址）",
     mdns_title: "附近设备",
     mdns_scanning: "扫描中",
     mdns_empty_title: "暂未发现附近设备",
@@ -404,6 +583,9 @@ static ZH_HANS: Strings = Strings {
     settings_subtitle: "画面、音频、游戏与界面设置",
     settings_video_title: "画面与性能",
     settings_fps: "默认帧率",
+    auto_bitrate_label: "自适应码率",
+    auto_bitrate_desc: "根据局域网延迟与丢包自动调节码率与帧率，避免拥塞卡顿",
+    max_bitrate_label: "码率上限",
     settings_bitrate: "画质码率",
     settings_codec: "视频编码",
     settings_gpu_strategy: "硬件加速",
@@ -455,6 +637,8 @@ static ZH_HANS: Strings = Strings {
     settings_theme: "主题模式",
     theme_dark: "深色",
     theme_light: "浅色",
+    autostart_label: "开机自动启动",
+    autostart_desc: "登录系统后在后台静默启动并驻留托盘，随时接受局域网远控",
 
     connect_to: "连接到",
     tab_pin: "6 位配对码",
@@ -477,6 +661,9 @@ static ZH_HANS: Strings = Strings {
     tooltip_close: "关闭",
 
     waiting_first_frame: "正在等待被控端首帧画面…",
+    reconnecting_title: "连接中断，正在自动重连…",
+    retry_now: "立即重试",
+    reconnected_toast: "已自动恢复远程连接",
     fps_lock_hint: "FPS 相对鼠标已锁定 · Ctrl+Alt+G 解锁",
     tooltip_expand_hud: "展开控制栏",
     tooltip_collapse_hud: "收起悬浮栏",
@@ -558,6 +745,14 @@ static EN: Strings = Strings {
     tooltip_remove_peer: "Remove device",
     peer_pwd_saved_badge: "Saved",
     tooltip_peer_auth: "Edit password / auth mode",
+    wake_host: "Wake Host (WoL)",
+    edit_mac: "Set Wake-on-LAN MAC",
+    mac_dialog_title: "Configure Wake-on-LAN",
+    mac_input_hint: "NIC MAC address, e.g. AA:BB:CC:DD:EE:FF (empty to clear)",
+    wol_sent_toast: "Wake-on-LAN magic packet sent",
+    wol_online_toast: "Host is awake and online",
+    mac_saved_toast: "Saved MAC address",
+    invalid_mac_toast: "Invalid MAC address (must be a unicast hardware address)",
     mdns_title: "Nearby Devices",
     mdns_scanning: "Scanning",
     mdns_empty_title: "No nearby devices found",
@@ -596,6 +791,9 @@ static EN: Strings = Strings {
     settings_subtitle: "Display, audio, gaming, and appearance",
     settings_video_title: "Display & Performance",
     settings_fps: "Default FPS",
+    auto_bitrate_label: "Auto Bitrate",
+    auto_bitrate_desc: "Automatically adjust bitrate and FPS on network jitter or packet loss",
+    max_bitrate_label: "Max Bitrate",
     settings_bitrate: "Bitrate",
     settings_codec: "Video Codec",
     settings_gpu_strategy: "Hardware Acceleration",
@@ -647,6 +845,8 @@ static EN: Strings = Strings {
     settings_theme: "Theme",
     theme_dark: "Dark",
     theme_light: "Light",
+    autostart_label: "Launch at Login",
+    autostart_desc: "Start minimized in the system tray at login for unattended access",
 
     connect_to: "Connect to",
     tab_pin: "Pairing PIN",
@@ -669,6 +869,9 @@ static EN: Strings = Strings {
     tooltip_close: "Close",
 
     waiting_first_frame: "Waiting for first video frame…",
+    reconnecting_title: "Connection lost, reconnecting…",
+    retry_now: "Retry Now",
+    reconnected_toast: "Reconnected to remote host",
     fps_lock_hint: "FPS mouse locked · Press Ctrl+Alt+G to unlock",
     tooltip_expand_hud: "Expand toolbar",
     tooltip_collapse_hud: "Collapse toolbar",
@@ -750,6 +953,14 @@ static ZH_HANT: Strings = Strings {
     tooltip_remove_peer: "移除裝置",
     peer_pwd_saved_badge: "已記密碼",
     tooltip_peer_auth: "修改密碼 / 切換驗證方式",
+    wake_host: "遠端喚醒 (WoL)",
+    edit_mac: "設定喚醒 MAC 位址",
+    mac_dialog_title: "設定遠端喚醒 (WoL)",
+    mac_input_hint: "實體網卡 MAC，如 AA:BB:CC:DD:EE:FF（留空清除）",
+    wol_sent_toast: "已發送遠端喚醒魔術封包",
+    wol_online_toast: "裝置已喚醒並上線",
+    mac_saved_toast: "已儲存裝置 MAC 位址",
+    invalid_mac_toast: "MAC 位址格式無效（需為單播網卡位址）",
     mdns_title: "附近裝置",
     mdns_scanning: "掃描中",
     mdns_empty_title: "暫未發現附近裝置",
@@ -788,6 +999,9 @@ static ZH_HANT: Strings = Strings {
     settings_subtitle: "畫面、音訊、遊戲與介面設定",
     settings_video_title: "畫面與效能",
     settings_fps: "預設幀率",
+    auto_bitrate_label: "自適應碼率",
+    auto_bitrate_desc: "根據區網延遲與掉包自動調節碼率與幀率，避免擁塞卡頓",
+    max_bitrate_label: "碼率上限",
     settings_bitrate: "畫質碼率",
     settings_codec: "視訊編碼",
     settings_gpu_strategy: "硬體加速",
@@ -839,6 +1053,8 @@ static ZH_HANT: Strings = Strings {
     settings_theme: "主題模式",
     theme_dark: "深色",
     theme_light: "淺色",
+    autostart_label: "開機自動啟動",
+    autostart_desc: "登入系統後在背景靜默啟動並駐留系統匣，隨時接受區網遠控",
 
     connect_to: "連線到",
     tab_pin: "6 位配對碼",
@@ -861,6 +1077,9 @@ static ZH_HANT: Strings = Strings {
     tooltip_close: "關閉",
 
     waiting_first_frame: "正在等待被控端首幀畫面…",
+    reconnecting_title: "連線中斷，正在自動重連…",
+    retry_now: "立即重試",
+    reconnected_toast: "已自動恢復遠端連線",
     fps_lock_hint: "FPS 相對滑鼠已鎖定 · Ctrl+Alt+G 解鎖",
     tooltip_expand_hud: "展開控制列",
     tooltip_collapse_hud: "收合懸浮列",
@@ -931,5 +1150,79 @@ mod tests {
         assert_ne!(sc.tray_show_window, tc.tray_show_window);
         assert_ne!(sc.tray_quit, en.tray_quit);
         assert_ne!(sc.tray_quit, tc.tray_quit);
+        assert_ne!(sc.auto_bitrate_label, en.auto_bitrate_label);
+        assert_ne!(sc.auto_bitrate_label, tc.auto_bitrate_label);
+        assert_ne!(sc.reconnecting_title, en.reconnecting_title);
+        assert_ne!(sc.reconnecting_title, tc.reconnecting_title);
+        assert_ne!(sc.wake_host, en.wake_host);
+        assert_ne!(sc.wake_host, tc.wake_host);
+        assert_ne!(sc.autostart_label, en.autostart_label);
+        assert_ne!(sc.autostart_label, tc.autostart_label);
+        assert!(sc
+            .reconnecting_status(AppLanguage::ZhHans, 2, 24)
+            .contains("24"));
+        assert!(en
+            .reconnecting_status(AppLanguage::En, 2, 24)
+            .contains("#2"));
+        assert!(tc
+            .reconnecting_status(AppLanguage::ZhHant, 2, 24)
+            .contains("24"));
+    }
+
+    #[test]
+    fn disconnect_reason_localization_translates_known_strings_and_strips_unmapped_scripts() {
+        let en = strings(AppLanguage::En);
+        let tc = strings(AppLanguage::ZhHant);
+        let sc = strings(AppLanguage::ZhHans);
+
+        assert_eq!(
+            en.session_ended_msg(AppLanguage::En, "访问密码错误"),
+            "Session ended: Invalid password"
+        );
+        assert_eq!(
+            tc.session_ended_msg(AppLanguage::ZhHant, "访问密码错误"),
+            "遠端工作階段已結束: 存取密碼錯誤"
+        );
+        assert_eq!(
+            en.session_ended_msg(AppLanguage::En, "错误次数过多，请 12 秒后重试"),
+            "Session ended: Too many attempts, retry in 12s"
+        );
+        assert_eq!(
+            tc.session_ended_msg(
+                AppLanguage::ZhHant,
+                "自动重连握手超时 (192.168.1.20:29480)"
+            ),
+            "遠端工作階段已結束: 自動重連交握逾時 (192.168.1.20:29480)"
+        );
+        assert_eq!(
+            en.client_disconnected_msg(AppLanguage::En, "控制端主动断开"),
+            "Client disconnected: Disconnected by client"
+        );
+        assert_eq!(
+            localize_disconnect_reason(AppLanguage::En, "连接已断开").as_deref(),
+            Some("Connection closed")
+        );
+        assert_eq!(
+            localize_disconnect_reason(AppLanguage::ZhHant, "等待主机认证响应超时").as_deref(),
+            Some("等待主機驗證回應逾時")
+        );
+        // Pure ASCII transport diagnostics pass through unchanged.
+        assert_eq!(
+            en.session_ended_msg(AppLanguage::En, "QUIC handshake failed: connection lost"),
+            "Session ended: QUIC handshake failed: connection lost"
+        );
+        // Unmapped non-ASCII Simplified Chinese substrings are omitted outside ZhHans.
+        assert_eq!(
+            en.session_ended_msg(AppLanguage::En, "未知底层异常：自定义简中文案"),
+            "Session ended"
+        );
+        assert_eq!(
+            tc.session_ended_msg(AppLanguage::ZhHant, "未知底层异常：自定义简中文案"),
+            "遠端工作階段已結束"
+        );
+        assert_eq!(
+            sc.session_ended_msg(AppLanguage::ZhHans, "未知底层异常：自定义简中文案"),
+            "远程会话已结束: 未知底层异常：自定义简中文案"
+        );
     }
 }

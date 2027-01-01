@@ -30,12 +30,27 @@ fn main() {
         .unwrap_or(&icon_raw)
         .replace('\\', "/");
 
+    let ver_str = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".into());
+    let ver_major: u16 = std::env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let ver_minor: u16 = std::env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let ver_patch: u16 = std::env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let ver_csv = format!("{ver_major},{ver_minor},{ver_patch},0");
+
     let rc_content = format!(
         r#"IDI_ICON1 ICON "{icon_rc}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {ver_csv}
+PRODUCTVERSION {ver_csv}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -48,11 +63,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "LANRemote"
             VALUE "FileDescription", "LANRemote - Low-latency LAN Remote Desktop"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "{ver_str}"
             VALUE "InternalName", "lanremote.exe"
             VALUE "OriginalFilename", "lanremote.exe"
             VALUE "ProductName", "LANRemote"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "{ver_str}"
         END
     END
     BLOCK "VarFileInfo"

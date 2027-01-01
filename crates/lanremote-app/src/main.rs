@@ -60,6 +60,20 @@ struct Cli {
     /// 指定视频编码器 (h264 或 h265)
     #[arg(long)]
     codec: Option<String>,
+
+    /// 启动后静默隐藏至系统托盘（当系统托盘可用时）
+    #[arg(long)]
+    minimized: bool,
+
+    /// 安装并启用 Linux 用户级 systemd 后台被控服务 (~/.config/systemd/user/lanremote-host.service)
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    install_systemd_user: bool,
+
+    /// 卸载并禁用 Linux 用户级 systemd 后台被控服务
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    uninstall_systemd_user: bool,
 }
 
 #[cfg(windows)]
@@ -169,6 +183,11 @@ fn build_wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(any(windows, test))]
 fn should_enforce_single_instance(cli: &Cli) -> bool {
+    // Systemd unit installation/uninstallation exits immediately without launching the GUI.
+    #[cfg(target_os = "linux")]
+    if cli.install_systemd_user || cli.uninstall_systemd_user {
+        return false;
+    }
     cli.verify_peer.is_none() && !cli.host_only && cli.capture_ui.is_none()
 }
 
@@ -185,6 +204,19 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    {
+        if cli.install_systemd_user {
+            let unit_path = lanremote_platform::install_linux_systemd_user_service(cli.port)?;
+            println!("Installed systemd user service: {}", unit_path.display());
+            return Ok(());
+        }
+        if cli.uninstall_systemd_user {
+            lanremote_platform::uninstall_linux_systemd_user_service()?;
+            println!("Uninstalled systemd user service (lanremote-host.service)");
+            return Ok(());
+        }
+    }
     #[cfg(windows)]
     let _single_instance_guard = if should_enforce_single_instance(&cli) {
         match lanremote_platform::windows::acquire_gui_single_instance() {
@@ -213,6 +245,7 @@ fn main() -> Result<()> {
                     os: "linux".into(),
                     fingerprint: Some("0123456789abcdef".into()),
                     saved_password_enc: Some("v1:demo".into()),
+                    mac_addr: Some("02:42:ac:11:00:02".into()),
                 },
                 lanremote_core::config::SavedPeer {
                     name: "Workstation-Win".into(),
@@ -220,6 +253,7 @@ fn main() -> Result<()> {
                     os: "windows".into(),
                     fingerprint: Some("9f8e7d6c5b4a3210".into()),
                     saved_password_enc: None,
+                    mac_addr: None,
                 },
             ],
             ..Default::default()
@@ -295,6 +329,7 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
+    let start_minimized = cli.minimized && capture_ui.is_none();
     let initial_theme = theme::ThemeMode::from_bool(config.dark_mode.unwrap_or(true));
     let rt_handle = rt.handle().clone();
     let run_res = eframe::run_native(
@@ -330,6 +365,7 @@ fn main() -> Result<()> {
                     config,
                     identity,
                     platform,
+                    start_minimized,
                 ),
             };
             app.wgpu_render_state = wgpu_rs;
@@ -479,6 +515,7 @@ async fn run_verify_peer(
             enable_gamepad: config.enable_gamepad,
             target_fps: config.default_fps,
             target_bitrate_kbps: config.default_bitrate_kbps,
+            auto_bitrate: config.auto_bitrate,
             show_remote_cursor: config.remote_cursor_mode,
             video_codec: config.video_codec,
         },
@@ -821,5 +858,23 @@ mod tests {
 
         let capture = Cli::parse_from(["lanremote", "--capture-ui", "/tmp/ui"]);
         assert!(!should_enforce_single_instance(&capture));
+
+        let minimized = Cli::parse_from(["lanremote", "--minimized"]);
+        assert!(should_enforce_single_instance(&minimized));
+
+        #[cfg(target_os = "linux")]
+        {
+            let install_systemd = Cli::parse_from(["lanremote", "--install-systemd-user"]);
+            assert!(!should_enforce_single_instance(&install_systemd));
+
+            let uninstall_systemd = Cli::parse_from(["lanremote", "--uninstall-systemd-user"]);
+            assert!(!should_enforce_single_instance(&uninstall_systemd));
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(Cli::try_parse_from(["lanremote", "--install-systemd-user"]).is_err());
+            assert!(Cli::try_parse_from(["lanremote", "--uninstall-systemd-user"]).is_err());
+        }
     }
 }
