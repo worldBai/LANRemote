@@ -214,7 +214,10 @@ impl LanRemoteHost {
             }
             let _ = plat_clone.privacy().disable();
             let _ = plat_clone.displays().restore_all_modes();
-            ep_clone.close(0u32.into(), b"host shutdown");
+            ep_clone.close(
+                crate::reconnect::APP_CLOSE_HOST_GOODBYE.into(),
+                b"host shutdown",
+            );
         });
 
         Ok(Self {
@@ -301,7 +304,6 @@ impl LanRemoteHost {
     }
 
     pub fn stop(&self) {
-        let _ = self.shutdown_tx.send(true);
         if let Some(d) = &self.discovery {
             d.unadvertise();
         }
@@ -309,11 +311,15 @@ impl LanRemoteHost {
             let _ = ctrl.exit_tx.send(Some("被控端已停止服务".into()));
             drop(ctrl.hotkey_guard);
         }
+        // Close QUIC endpoint with `APP_CLOSE_HOST_GOODBYE` before waking the accept loop via
+        // `shutdown_tx` so first-close-wins never races against another worker thread.
+        self.endpoint
+            .close(crate::reconnect::APP_CLOSE_HOST_GOODBYE.into(), b"stopped");
+        let _ = self.shutdown_tx.send(true);
         self.platform.input().release_all();
         self.platform.virtual_gamepad().release_all();
         let _ = self.platform.privacy().disable();
         let _ = self.platform.displays().restore_all_modes();
-        self.endpoint.close(0u32.into(), b"stopped");
     }
 }
 
@@ -673,7 +679,12 @@ struct SessionCleanupGuard {
 
 impl Drop for SessionCleanupGuard {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"session ended");
+        let close_code = if self.session_exit_tx.borrow().is_some() {
+            crate::reconnect::APP_CLOSE_HOST_GOODBYE
+        } else {
+            0u32
+        };
+        self.conn.close(close_code.into(), b"session ended");
         {
             let mut slot = self.active_session.lock();
             if slot
@@ -1599,7 +1610,12 @@ async fn handle_connection(
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     pkt_queue.close();
-    conn.close(0u32.into(), b"session ended");
+    let close_code = if host_initiated_exit {
+        crate::reconnect::APP_CLOSE_HOST_GOODBYE
+    } else {
+        0u32
+    };
+    conn.close(close_code.into(), b"session ended");
     if let Some(mut acap) = audio_capture.take() {
         acap.stop();
     }

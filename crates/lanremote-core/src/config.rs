@@ -42,6 +42,9 @@ pub struct SavedPeer {
     /// Authenticated-encrypted unattended password (bound to local `vault.key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_password_enc: Option<String>,
+    /// Optional unicast hardware MAC address (`"aa:bb:cc:dd:ee:ff"`) for Wake-on-LAN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_addr: Option<String>,
 }
 
 fn non_empty_fp(fp: Option<&str>) -> Option<&str> {
@@ -465,6 +468,8 @@ pub struct AppConfig {
     pub receive_dir: PathBuf,
     pub default_fps: u32,
     pub default_bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub auto_bitrate: bool,
     #[serde(default)]
     pub dark_mode: Option<bool>,
     #[serde(default)]
@@ -514,6 +519,7 @@ impl Default for AppConfig {
             receive_dir,
             default_fps: 60,
             default_bitrate_kbps: 20_000,
+            auto_bitrate: true,
             dark_mode: Some(true),
             language: AppLanguage::ZhHans,
             gpu_preference: GpuPreference::PreferIntegrated,
@@ -667,6 +673,7 @@ impl AppConfig {
                 os,
                 fingerprint,
                 saved_password_enc: encrypted_update.flatten(),
+                mac_addr: None,
             });
         }
         Ok(())
@@ -709,6 +716,59 @@ impl AppConfig {
         self.saved_peers
             .retain(|p| p.endpoint.trim().to_ascii_lowercase() != target);
         self.saved_peers.len() != before
+    }
+
+    pub fn find_saved_mac(&self, endpoint: &str, fingerprint: Option<&str>) -> Option<String> {
+        self.saved_peers
+            .iter()
+            .find(|p| peer_matches(p, endpoint, fingerprint))
+            .and_then(|p| p.mac_addr.as_deref())
+            .and_then(crate::wol::normalize_mac)
+    }
+
+    /// Update or clear a saved peer's Wake-on-LAN MAC address.
+    /// Passing `Some("")` or `None` clears any stored MAC; invalid non-empty MAC strings return `Err`.
+    pub fn set_saved_peer_mac(
+        &mut self,
+        endpoint: &str,
+        fingerprint: Option<&str>,
+        mac_input: Option<&str>,
+    ) -> Result<bool> {
+        let normalized = match mac_input.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let mac = crate::wol::parse_mac(raw)?;
+                Some(crate::wol::format_mac(&mac))
+            }
+            None => None,
+        };
+        if let Some(existing) = self
+            .saved_peers
+            .iter_mut()
+            .find(|p| peer_matches(p, endpoint, fingerprint))
+        {
+            existing.mac_addr = normalized;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Opportunistically populate an mDNS-advertised MAC address when the saved peer has none yet.
+    /// Never overwrites an existing MAC address so manual wired-NIC WoL overrides on dual-NIC hosts survive.
+    pub fn sync_discovered_mac(&mut self, endpoint: &str, fingerprint: Option<&str>, mac: &str) -> bool {
+        let Some(norm) = crate::wol::normalize_mac(mac) else {
+            return false;
+        };
+        if let Some(existing) = self
+            .saved_peers
+            .iter_mut()
+            .find(|p| peer_matches(p, endpoint, fingerprint))
+        {
+            if existing.mac_addr.is_none() {
+                existing.mac_addr = Some(norm);
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -774,6 +834,7 @@ mod tests {
             os: "linux".into(),
             fingerprint: Some("aaaa1111bbbb2222".into()),
             saved_password_enc: None,
+            mac_addr: None,
         };
         assert!(!peer_matches(&peer, "192.168.1.100:29480", Some("cccc3333dddd4444")));
         assert!(peer_matches(&peer, "192.168.1.200:29480", Some("AAAA1111BBBB2222")));
@@ -894,6 +955,7 @@ mod tests {
             os: "macos".into(),
             fingerprint: None,
             saved_password_enc: None,
+            mac_addr: None,
         });
         cfg.saved_peers.push(SavedPeer {
             name: "mac-b".into(),
@@ -901,12 +963,57 @@ mod tests {
             os: "macos".into(),
             fingerprint: Some("fp-b".into()),
             saved_password_enc: None,
+            mac_addr: None,
         });
 
         assert!(cfg.remove_saved_peer(" 10.0.2.2:29489 "));
         assert_eq!(cfg.saved_peers.len(), 1);
         assert_eq!(cfg.saved_peers[0].endpoint, "192.168.1.102:29480");
         assert!(!cfg.remove_saved_peer("10.0.2.2:29489"));
+
+        assert!(cfg
+            .set_saved_peer_mac("192.168.1.102:29480", Some("fp-b"), Some("AA-BB-CC-11-22-33"))
+            .unwrap());
+        assert_eq!(
+            cfg.find_saved_mac("192.168.1.102:29480", None).as_deref(),
+            Some("aa:bb:cc:11:22:33")
+        );
+        // Metadata upsert preserves manually configured MAC address.
+        let tmp_mac = tempfile::tempdir().unwrap();
+        cfg.upsert_saved_peer_in_dir(
+            tmp_mac.path(),
+            "mac-b-renamed".into(),
+            "192.168.1.102:29480".into(),
+            "macos".into(),
+            Some("fp-b".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.find_saved_mac("192.168.1.102:29480", Some("fp-b")).as_deref(),
+            Some("aa:bb:cc:11:22:33")
+        );
+        // Automatic mDNS sync must NOT clobber a manually configured MAC address unless cleared first.
+        assert!(!cfg.sync_discovered_mac(
+            "192.168.1.102:29480",
+            Some("fp-b"),
+            "00:11:22:33:44:55"
+        ));
+        assert_eq!(
+            cfg.find_saved_mac("192.168.1.102:29480", Some("fp-b")).as_deref(),
+            Some("aa:bb:cc:11:22:33")
+        );
+        cfg.set_saved_peer_mac("192.168.1.102:29480", Some("fp-b"), None)
+            .unwrap();
+        assert!(cfg.sync_discovered_mac(
+            "192.168.1.102:29480",
+            Some("fp-b"),
+            "00:11:22:33:44:55"
+        ));
+        assert_eq!(
+            cfg.find_saved_mac("192.168.1.102:29480", Some("fp-b")).as_deref(),
+            Some("00:11:22:33:44:55")
+        );
     }
 
     #[test]

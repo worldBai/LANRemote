@@ -20,6 +20,7 @@ pub struct DiscoveredDevice {
     pub fingerprint: String,
     pub auth_modes: String,
     pub resolution: String,
+    pub mac_addr: Option<String>,
     pub last_seen: Instant,
 }
 
@@ -103,6 +104,9 @@ impl LanDiscovery {
                                     .get_property_val_str("res")
                                     .unwrap_or("")
                                     .to_string(),
+                                mac_addr: props
+                                    .get_property_val_str("mac")
+                                    .and_then(crate::wol::normalize_mac),
                                 last_seen: Instant::now(),
                             };
                             let snapshot = {
@@ -175,7 +179,8 @@ impl LanDiscovery {
             (false, true) => "pwd",
             (false, false) => "none",
         };
-        let props = [
+        let local_mac = crate::wol::detect_primary_mac().unwrap_or_default();
+        let mut props = vec![
             ("id", self.self_id.as_str()),
             ("name", device_name),
             ("os", os),
@@ -184,6 +189,9 @@ impl LanDiscovery {
             ("auth", auth),
             ("res", resolution),
         ];
+        if !local_mac.is_empty() {
+            props.push(("mac", local_mac.as_str()));
+        }
 
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
@@ -191,7 +199,7 @@ impl LanDiscovery {
             &host_label,
             "",
             port,
-            &props[..],
+            props.as_slice(),
         )?
         .enable_addr_auto();
 

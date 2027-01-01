@@ -73,6 +73,7 @@ async fn full_loopback_session_covers_all_five_requirements() {
             enable_gamepad: true,
             target_fps: 60,
             target_bitrate_kbps: 12_000,
+            auto_bitrate: true,
             show_remote_cursor: false,
             video_codec: VideoCodec::H264AnnexB,
         },
@@ -108,6 +109,7 @@ async fn full_loopback_session_covers_all_five_requirements() {
             enable_gamepad: true,
             target_fps: 60,
             target_bitrate_kbps: 12_000,
+            auto_bitrate: true,
             show_remote_cursor: false,
             video_codec: VideoCodec::H264AnnexB,
         },
@@ -415,6 +417,7 @@ async fn wrong_pin_returns_clear_auth_error_not_connection_lost() {
             enable_gamepad: true,
             target_fps: 60,
             target_bitrate_kbps: 12_000,
+            auto_bitrate: true,
             show_remote_cursor: false,
             video_codec: VideoCodec::H264AnnexB,
         },
@@ -493,6 +496,7 @@ async fn disconnect_restores_host_state_completely() {
             enable_gamepad: true,
             target_fps: 60,
             target_bitrate_kbps: 12_000,
+            auto_bitrate: true,
             show_remote_cursor: false,
             video_codec: VideoCodec::H264AnnexB,
         },
@@ -674,6 +678,7 @@ async fn disconnect_restores_host_state_completely() {
             enable_gamepad: true,
             target_fps: 60,
             target_bitrate_kbps: 12_000,
+            auto_bitrate: true,
             show_remote_cursor: false,
             video_codec: VideoCodec::H264AnnexB,
         },
@@ -739,4 +744,331 @@ async fn disconnect_restores_host_state_completely() {
     }
 
     host.stop();
+}
+
+#[tokio::test]
+async fn unattended_session_auto_reconnects_after_transport_drop() {
+    lanremote_core::init_crypto();
+    let tmp = tempfile::tempdir().unwrap();
+    let host_platform = Arc::new(MockPlatformBackend::new(640, 360));
+    let client_platform = Arc::new(MockPlatformBackend::new(640, 360));
+
+    let pwd_hash = hash_password("reconnect-pass").unwrap();
+    let host_cfg = AppConfig {
+        device_id: "host-reconn-test".into(),
+        device_name: "ReconnHost".into(),
+        listen_port: 0,
+        receive_dir: tmp.path().join("host_recv"),
+        unattended_password_hash: Some(pwd_hash.clone()),
+        ..Default::default()
+    };
+    let auth = Arc::new(AuthManager::new(false, Some(pwd_hash), true));
+    let identity = TlsIdentity::generate_ephemeral("ReconnHost").unwrap();
+    let fp = identity.fingerprint.clone();
+
+    let (host_ev_tx, _host_ev_rx) = mpsc::unbounded_channel::<HostEvent>();
+    let host = LanRemoteHost::start(
+        host_cfg,
+        identity,
+        host_platform.clone(),
+        auth,
+        false,
+        host_ev_tx,
+    )
+    .await
+    .unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.local_port());
+
+    let opts = ClientOptions {
+        receive_dir: tmp.path().join("client_recv"),
+        clipboard_auto_sync_mb: 50,
+        gpu_pref: GpuPreference::PreferIntegrated,
+        enable_audio: false,
+        enable_gamepad: false,
+        target_fps: 60,
+        target_bitrate_kbps: 10_000,
+        auto_bitrate: true,
+        show_remote_cursor: false,
+        video_codec: VideoCodec::H264AnnexB,
+    };
+
+    let (cli_tx1, mut cli_rx1) = mpsc::unbounded_channel::<ClientEvent>();
+    let client1 = LanRemoteClient::connect(
+        addr,
+        Some(fp.clone()),
+        "client-reconn-1".into(),
+        "ReconnClient".into(),
+        AuthCredentials::Password {
+            password: "reconnect-pass".into(),
+            client_name: "ReconnClient".into(),
+        },
+        opts.clone(),
+        client_platform.clone(),
+        cli_tx1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Simulate an abrupt transport drop (no Goodbye frame).
+    client1.simulate_transport_drop_for_test();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = cli_rx1.recv().await {
+            if matches!(ev, ClientEvent::Disconnected(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client1 did not detect transport drop");
+
+    assert_eq!(
+        client1.disconnect_reason(),
+        lanremote_core::DisconnectReason::TransportLost
+    );
+    assert!(client1.disconnect_reason().allows_auto_reconnect(true));
+
+    // Backoff & reconnect onto the same running host, then replay resolution state.
+    let mut tracker = lanremote_core::ReconnectTracker::default();
+    let delay = tracker.next_delay().expect("first backoff delay");
+    tokio::time::sleep(delay).await;
+
+    let (cli_tx2, mut cli_rx2) = mpsc::unbounded_channel::<ClientEvent>();
+    let client2 = LanRemoteClient::connect_for_reconnect(
+        addr,
+        Some(fp),
+        "client-reconn-1".into(),
+        "ReconnClient".into(),
+        AuthCredentials::Password {
+            password: "reconnect-pass".into(),
+            client_name: "ReconnClient".into(),
+        },
+        opts,
+        client_platform,
+        cli_tx2,
+        None,
+    )
+    .await
+    .expect("silent auto-reconnect failed");
+
+    client2.set_resolution(ResolutionMode::Custom {
+        width: 800,
+        height: 450,
+        apply_host_mode: true,
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match cli_rx2.recv().await {
+                Some(ClientEvent::ResolutionApplied {
+                    width: 800,
+                    height: 450,
+                    ..
+                }) => break,
+                Some(_) => continue,
+                None => panic!("reconnected event channel closed early"),
+            }
+        }
+    })
+    .await
+    .expect("reconnected session did not apply replayed resolution");
+
+    assert!(
+        !client2.is_video_decoder_stopped(),
+        "expected lanremote-video-dec OS thread to be active during live session"
+    );
+    client2.disconnect();
+    assert_eq!(
+        client2.disconnect_reason(),
+        lanremote_core::DisconnectReason::LocalUserInitiated
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !client2.is_video_decoder_stopped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lanremote-video-dec OS thread leaked after client2.disconnect()");
+    host.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_goodbye_and_auth_or_tls_mismatch_never_trigger_auto_reconnect() {
+    lanremote_core::init_crypto();
+    let tmp = tempfile::tempdir().unwrap();
+    let host_platform = Arc::new(MockPlatformBackend::new(640, 360));
+    let client_platform = Arc::new(MockPlatformBackend::new(640, 360));
+
+    let pwd_hash = hash_password("initial-pass").unwrap();
+    let host_cfg = AppConfig {
+        device_id: "host-redline-test".into(),
+        device_name: "RedlineHost".into(),
+        listen_port: 0,
+        receive_dir: tmp.path().join("host_recv"),
+        unattended_password_hash: Some(pwd_hash.clone()),
+        ..Default::default()
+    };
+    let auth = Arc::new(AuthManager::new(false, Some(pwd_hash), true));
+    let identity = TlsIdentity::generate_ephemeral("RedlineHost").unwrap();
+    let fp = identity.fingerprint.clone();
+
+    let (host_ev_tx, _host_ev_rx) = mpsc::unbounded_channel::<HostEvent>();
+    let host = LanRemoteHost::start(
+        host_cfg,
+        identity,
+        host_platform,
+        Arc::clone(&auth),
+        false,
+        host_ev_tx,
+    )
+    .await
+    .unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.local_port());
+
+    let opts = ClientOptions {
+        receive_dir: tmp.path().join("client_recv"),
+        clipboard_auto_sync_mb: 50,
+        gpu_pref: GpuPreference::PreferIntegrated,
+        enable_audio: false,
+        enable_gamepad: false,
+        target_fps: 60,
+        target_bitrate_kbps: 10_000,
+        auto_bitrate: true,
+        show_remote_cursor: false,
+        video_codec: VideoCodec::H264AnnexB,
+    };
+
+    let (cli_tx, mut cli_rx) = mpsc::unbounded_channel::<ClientEvent>();
+    let client = LanRemoteClient::connect(
+        addr,
+        Some(fp.clone()),
+        "client-redline".into(),
+        "RedlineClient".into(),
+        AuthCredentials::Password {
+            password: "initial-pass".into(),
+            client_name: "RedlineClient".into(),
+        },
+        opts.clone(),
+        client_platform.clone(),
+        cli_tx,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1. Host emergency exit sends ControlMessage::Goodbye -> classified as RemoteGoodbye (0 retries).
+    assert!(host.disconnect_client("被控端紧急退出"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = cli_rx.recv().await {
+            if matches!(ev, ClientEvent::Disconnected(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client did not receive Goodbye disconnect");
+    assert_eq!(
+        client.disconnect_reason(),
+        lanremote_core::DisconnectReason::RemoteGoodbye
+    );
+    assert!(!client.disconnect_reason().allows_auto_reconnect(true));
+
+    // 2. Password revocation / mismatch during reconnect is classified as fatal (0 retries).
+    auth.set_password(Some("rotated-pass")).unwrap();
+    let (bad_pwd_tx, _) = mpsc::unbounded_channel();
+    let bad_pwd_err = match LanRemoteClient::connect_for_reconnect(
+        addr,
+        Some(fp),
+        "client-redline".into(),
+        "RedlineClient".into(),
+        AuthCredentials::Password {
+            password: "initial-pass".into(),
+            client_name: "RedlineClient".into(),
+        },
+        opts.clone(),
+        client_platform.clone(),
+        bad_pwd_tx,
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("expected rotated password to reject reconnect"),
+        Err(e) => e,
+    };
+    assert!(
+        lanremote_core::is_fatal_connect_error(&bad_pwd_err),
+        "expected fatal auth error, got: {bad_pwd_err:#}"
+    );
+
+    // 3. TLS fingerprint mismatch during reconnect is classified as fatal (0 retries).
+    let (bad_fp_tx, _) = mpsc::unbounded_channel();
+    let bad_fp_err = match LanRemoteClient::connect_for_reconnect(
+        addr,
+        Some("deadbeefdeadbeefdeadbeefdeadbeef".into()),
+        "client-redline".into(),
+        "RedlineClient".into(),
+        AuthCredentials::Password {
+            password: "rotated-pass".into(),
+            client_name: "RedlineClient".into(),
+        },
+        opts,
+        client_platform,
+        bad_fp_tx,
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("expected wrong TLS fingerprint to reject reconnect"),
+        Err(e) => e,
+    };
+    assert!(
+        lanremote_core::is_fatal_connect_error(&bad_fp_err),
+        "expected fatal TLS crypto error, got: {bad_fp_err:#}"
+    );
+
+    // 4. Abrupt `host.stop()` (without waiting 60ms for control-stream `Goodbye` flush) still signals
+    // `APP_CLOSE_HOST_GOODBYE` over QUIC ApplicationClose so client classifies it as `RemoteGoodbye`.
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<ClientEvent>();
+    let client_before_stop = LanRemoteClient::connect(
+        addr,
+        None,
+        "client-stop-redline".into(),
+        "StopClient".into(),
+        AuthCredentials::Password {
+            password: "rotated-pass".into(),
+            client_name: "StopClient".into(),
+        },
+        ClientOptions {
+            receive_dir: tmp.path().join("client_recv_stop"),
+            clipboard_auto_sync_mb: 50,
+            gpu_pref: GpuPreference::PreferIntegrated,
+            enable_audio: false,
+            enable_gamepad: false,
+            target_fps: 60,
+            target_bitrate_kbps: 10_000,
+            auto_bitrate: true,
+            show_remote_cursor: false,
+            video_codec: VideoCodec::H264AnnexB,
+        },
+        Arc::new(MockPlatformBackend::new(640, 360)),
+        stop_tx,
+        None,
+    )
+    .await
+    .unwrap();
+
+    host.stop();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = stop_rx.recv().await {
+            if matches!(ev, ClientEvent::Disconnected(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client did not observe disconnect on host.stop()");
+    assert_eq!(
+        client_before_stop.disconnect_reason(),
+        lanremote_core::DisconnectReason::RemoteGoodbye,
+        "host.stop() must classify as RemoteGoodbye via APP_CLOSE_HOST_GOODBYE"
+    );
 }

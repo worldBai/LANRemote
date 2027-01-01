@@ -1,7 +1,12 @@
+use crate::abr::{AbrController, AbrSample, AbrState};
 use crate::clipboard_sync::ClipboardSyncState;
 use crate::file_transfer::{
     receive_files_from_stream, send_files_over_quic, ReceiveLimits, TransferProgress,
     DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_MAX_TRANSFER_ENTRIES,
+};
+use crate::reconnect::{
+    DisconnectReason, FatalConnectError, RateLimitedConnectError, APP_CLOSE_HOST_GOODBYE,
+    RECONNECT_HANDSHAKE_TIMEOUT,
 };
 use crate::tls::{build_client_config_with_verifier, FingerprintVerifier};
 use anyhow::{anyhow, Context, Result};
@@ -43,6 +48,7 @@ pub struct ClientOptions {
     pub enable_gamepad: bool,
     pub target_fps: u32,
     pub target_bitrate_kbps: u32,
+    pub auto_bitrate: bool,
     pub show_remote_cursor: bool,
     pub video_codec: VideoCodec,
 }
@@ -54,6 +60,9 @@ pub struct ClientTelemetry {
     pub min_rtt_ms: f32,
     pub fps: f32,
     pub bitrate_kbps: u32,
+    pub target_bitrate_kbps: u32,
+    pub auto_bitrate: bool,
+    pub abr_state: AbrState,
     pub decode_ms: f32,
     pub avg_decode_ms: f32,
     pub min_decode_ms: f32,
@@ -134,6 +143,71 @@ impl TransferAllowlist {
     }
 }
 
+struct LiveAbrConfig {
+    enabled: bool,
+    ceiling_kbps: u32,
+    target_fps: u32,
+    controller: AbrController,
+}
+
+impl LiveAbrConfig {
+    fn apply_auto_bitrate(
+        &mut self,
+        enabled: bool,
+        telemetry: &RwLock<ClientTelemetry>,
+        ctrl_out_tx: &mpsc::UnboundedSender<ControlMessage>,
+    ) {
+        self.enabled = enabled;
+        let ceiling = self.ceiling_kbps;
+        let fps = self.target_fps;
+        let prev_fps = self.controller.current_fps();
+        self.controller.reset_to_ceiling(ceiling, fps);
+        {
+            let mut t = telemetry.write();
+            t.auto_bitrate = enabled;
+            t.target_bitrate_kbps = ceiling;
+            t.abr_state = AbrState::Healthy;
+        }
+        let _ = ctrl_out_tx.send(ControlMessage::SetBitrate {
+            bitrate_kbps: ceiling,
+        });
+        if !enabled || prev_fps != fps {
+            let _ = ctrl_out_tx.send(ControlMessage::SetFps { fps });
+        }
+    }
+
+    fn apply_bitrate(
+        &mut self,
+        bitrate_kbps: u32,
+        telemetry: &RwLock<ClientTelemetry>,
+        ctrl_out_tx: &mpsc::UnboundedSender<ControlMessage>,
+    ) {
+        let clamped = bitrate_kbps.clamp(500, 100_000);
+        self.ceiling_kbps = clamped;
+        let fps = self.target_fps;
+        let prev_fps = self.controller.current_fps();
+        self.controller.reset_to_ceiling(clamped, fps);
+        {
+            let mut t = telemetry.write();
+            t.target_bitrate_kbps = clamped;
+            t.abr_state = AbrState::Healthy;
+        }
+        let _ = ctrl_out_tx.send(ControlMessage::SetBitrate {
+            bitrate_kbps: clamped,
+        });
+        if prev_fps != fps {
+            let _ = ctrl_out_tx.send(ControlMessage::SetFps { fps });
+        }
+    }
+
+    fn apply_fps(&mut self, fps: u32, ctrl_out_tx: &mpsc::UnboundedSender<ControlMessage>) {
+        let clamped = fps.clamp(15, 240);
+        self.target_fps = clamped;
+        self.controller.set_target_fps(clamped);
+        let _ = ctrl_out_tx.send(ControlMessage::SetFps { fps: clamped });
+    }
+}
+
 /// Active client connection to a remote LANRemote host.
 pub struct LanRemoteClient {
     rt: tokio::runtime::Handle,
@@ -146,6 +220,8 @@ pub struct LanRemoteClient {
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     frame_seq: Arc<AtomicU64>,
     telemetry: Arc<RwLock<ClientTelemetry>>,
+    abr_cfg: Arc<Mutex<LiveAbrConfig>>,
+    disconnect_reason: Arc<Mutex<DisconnectReason>>,
     audio_pkts_acc: Arc<AtomicU64>,
     connected: Arc<AtomicBool>,
     cleaned_up: AtomicBool,
@@ -157,7 +233,54 @@ pub struct LanRemoteClient {
     approved_order: Arc<Mutex<VecDeque<String>>>,
     pending_offer_sizes: Arc<Mutex<TransferAllowlist>>,
     max_receive_bytes: u64,
+    dec_close_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    dec_thread_alive: Arc<AtomicBool>,
     tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+#[derive(Clone, Copy)]
+struct ConnectTimeouts {
+    quic: Duration,
+    auth_io: Duration,
+    auth_result: Duration,
+    total_cap: Option<Duration>,
+}
+
+/// RAII guard ensuring QUIC connection & client endpoint are closed if `connect_with_timeout`
+/// returns an error or its future is cancelled mid-flight by an outer timeout.
+struct ConnectCleanupGuard {
+    endpoint: Option<Endpoint>,
+    conn: Option<Connection>,
+}
+
+impl ConnectCleanupGuard {
+    fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            conn: None,
+        }
+    }
+
+    fn set_conn(&mut self, conn: Connection) {
+        self.conn = Some(conn);
+    }
+
+    fn disarm(&mut self) -> (Endpoint, Connection) {
+        let ep = self.endpoint.take().expect("endpoint already taken");
+        let c = self.conn.take().expect("connection already taken");
+        (ep, c)
+    }
+}
+
+impl Drop for ConnectCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            c.close(1u32.into(), b"connect aborted");
+        }
+        if let Some(ep) = self.endpoint.take() {
+            ep.close(1u32.into(), b"connect aborted");
+        }
+    }
 }
 
 impl LanRemoteClient {
@@ -173,13 +296,99 @@ impl LanRemoteClient {
         event_tx: mpsc::UnboundedSender<ClientEvent>,
         on_frame_wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) -> Result<Self> {
+        Self::connect_with_timeout(
+            server_addr,
+            expected_fingerprint,
+            client_id,
+            client_name,
+            credentials,
+            options,
+            platform,
+            event_tx,
+            on_frame_wake,
+            ConnectTimeouts {
+                quic: Duration::from_secs(8),
+                auth_io: Duration::from_secs(10),
+                // Allow 60s interactive PIN approval prompt on initial user-initiated connections.
+                auth_result: Duration::from_secs(70),
+                total_cap: None,
+            },
+        )
+        .await
+    }
+
+    /// Fast-timeout connection helper tailored for unattended silent auto-reconnect attempts (4s total cap).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_for_reconnect(
+        server_addr: SocketAddr,
+        expected_fingerprint: Option<String>,
+        client_id: String,
+        client_name: String,
+        credentials: AuthCredentials,
+        options: ClientOptions,
+        platform: Arc<dyn PlatformBackend>,
+        event_tx: mpsc::UnboundedSender<ClientEvent>,
+        on_frame_wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+    ) -> Result<Self> {
+        Self::connect_with_timeout(
+            server_addr,
+            expected_fingerprint,
+            client_id,
+            client_name,
+            credentials,
+            options,
+            platform,
+            event_tx,
+            on_frame_wake,
+            ConnectTimeouts {
+                quic: RECONNECT_HANDSHAKE_TIMEOUT,
+                auth_io: RECONNECT_HANDSHAKE_TIMEOUT,
+                auth_result: RECONNECT_HANDSHAKE_TIMEOUT,
+                total_cap: Some(RECONNECT_HANDSHAKE_TIMEOUT),
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_with_timeout(
+        server_addr: SocketAddr,
+        expected_fingerprint: Option<String>,
+        client_id: String,
+        client_name: String,
+        credentials: AuthCredentials,
+        options: ClientOptions,
+        platform: Arc<dyn PlatformBackend>,
+        event_tx: mpsc::UnboundedSender<ClientEvent>,
+        on_frame_wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+        timeouts: ConnectTimeouts,
+    ) -> Result<Self> {
+        let attempt_started = Instant::now();
+        let cap_remaining = |stage_limit: Duration| -> Result<Duration> {
+            match timeouts.total_cap {
+                Some(cap) => {
+                    let rem = cap.saturating_sub(attempt_started.elapsed());
+                    if rem.is_zero() {
+                        Err(anyhow!("自动重连握手超时 ({server_addr})"))
+                    } else {
+                        Ok(stage_limit.min(rem))
+                    }
+                }
+                None => Ok(stage_limit),
+            }
+        };
+
         let rt = tokio::runtime::Handle::current();
         let receive_dir = options.receive_dir;
         let clipboard_auto_sync_mb = options.clipboard_auto_sync_mb;
         let gpu_pref = options.gpu_pref;
         let enable_audio = options.enable_audio;
         let enable_gamepad = options.enable_gamepad;
-        let (client_cfg, verifier) = build_client_config_with_verifier(expected_fingerprint)?;
+        let init_bitrate = options.target_bitrate_kbps.clamp(500, 100_000);
+        let init_fps = options.target_fps.clamp(15, 240);
+        let init_auto_bitrate = options.auto_bitrate;
+        let (client_cfg, verifier) = build_client_config_with_verifier(expected_fingerprint)
+            .map_err(|e| anyhow::Error::new(FatalConnectError::SecurityMismatch(e.to_string())))?;
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let mut endpoint = Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_cfg);
@@ -191,21 +400,21 @@ impl LanRemoteClient {
                 return Err(e).context("QUIC connect failed");
             }
         };
-        let conn = match tokio::time::timeout(Duration::from_secs(8), connecting).await {
+        let mut cleanup_guard = ConnectCleanupGuard::new(endpoint);
+        let conn = match tokio::time::timeout(cap_remaining(timeouts.quic)?, connecting).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                endpoint.close(0u32.into(), b"handshake failed");
                 return Err(e).context("QUIC handshake failed");
             }
             Err(_) => {
-                endpoint.close(0u32.into(), b"connect timeout");
                 return Err(anyhow!(
                     "连接超时 ({server_addr})：请确认远端 LANRemote 已启动且 IP/端口正确"
                 ));
             }
         };
+        cleanup_guard.set_conn(conn.clone());
 
-        let auth_res = tokio::time::timeout(Duration::from_secs(10), async {
+        let auth_res = tokio::time::timeout(cap_remaining(timeouts.auth_io)?, async {
             let (mut s, mut r) = conn.open_bi().await.context("failed to open control stream")?;
             s.write_u8(StreamKind::Control as u8).await?;
             write_frame(
@@ -228,50 +437,56 @@ impl LanRemoteClient {
         .await;
         let (mut ctrl_send, mut ctrl_recv) = match auth_res {
             Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                conn.close(1u32.into(), b"auth handshake failed");
-                endpoint.close(1u32.into(), b"auth handshake failed");
-                return Err(e);
-            }
-            Err(_) => {
-                conn.close(1u32.into(), b"auth handshake timeout");
-                endpoint.close(1u32.into(), b"auth handshake timeout");
-                return Err(anyhow!("认证握手超时 ({server_addr})"));
-            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(anyhow!("认证握手超时 ({server_addr})")),
         };
 
         let result: ControlMessage = match tokio::time::timeout(
-            Duration::from_secs(70),
+            cap_remaining(timeouts.auth_result)?,
             lanremote_protocol::read_frame_with_limit(&mut ctrl_recv, 4096),
         )
         .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                conn.close(1u32.into(), b"auth result read failed");
-                endpoint.close(1u32.into(), b"auth result read failed");
-                return Err(e.into());
-            }
-            Err(_) => {
-                conn.close(1u32.into(), b"auth result timeout");
-                endpoint.close(1u32.into(), b"auth result timeout");
-                return Err(anyhow!("等待主机认证响应超时"));
-            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Err(anyhow!("等待主机认证响应超时")),
         };
         match result {
             ControlMessage::AuthResult { ok: true, .. } => {}
             ControlMessage::AuthResult { ok: false, reason } => {
+                let rate_limited_secs = match &reason {
+                    Some(AuthFailureReason::RateLimited { retry_after_secs }) => {
+                        Some(*retry_after_secs)
+                    }
+                    _ => None,
+                };
+                let is_fatal = matches!(
+                    reason,
+                    Some(
+                        AuthFailureReason::InvalidPin
+                            | AuthFailureReason::InvalidPassword
+                            | AuthFailureReason::UserRejected
+                            | AuthFailureReason::MethodDisabled
+                            | AuthFailureReason::ProtocolMismatch
+                    )
+                );
                 let msg = format_auth_error(reason);
-                conn.close(1u32.into(), b"auth failed");
-                endpoint.close(1u32.into(), b"auth failed");
+                if let Some(secs) = rate_limited_secs {
+                    return Err(anyhow::Error::new(RateLimitedConnectError {
+                        retry_after_secs: secs,
+                        message: msg,
+                    }));
+                }
+                if is_fatal {
+                    return Err(anyhow::Error::new(FatalConnectError::AuthRejected(msg)));
+                }
                 return Err(anyhow!(msg));
             }
             _ => {
-                conn.close(1u32.into(), b"invalid auth result");
-                endpoint.close(1u32.into(), b"invalid auth result");
                 return Err(anyhow!("invalid AuthResult from host"));
             }
         }
+        let (endpoint, conn) = cleanup_guard.disarm();
 
         let tasks = Arc::new(Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
         let approved_transfers = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
@@ -336,8 +551,18 @@ impl LanRemoteClient {
         let frame_seq = Arc::new(AtomicU64::new(0));
         let telemetry = Arc::new(RwLock::new(ClientTelemetry {
             audio_enabled: enable_audio,
+            target_bitrate_kbps: init_bitrate,
+            auto_bitrate: init_auto_bitrate,
+            abr_state: AbrState::Healthy,
             ..Default::default()
         }));
+        let abr_cfg = Arc::new(Mutex::new(LiveAbrConfig {
+            enabled: init_auto_bitrate,
+            ceiling_kbps: init_bitrate,
+            target_fps: init_fps,
+            controller: AbrController::new(init_bitrate, init_fps),
+        }));
+        let disconnect_reason = Arc::new(Mutex::new(DisconnectReason::TransportLost));
         let connected = Arc::new(AtomicBool::new(true));
         let audio_enabled = Arc::new(AtomicBool::new(enable_audio));
         let audio_bytes_acc = Arc::new(AtomicU64::new(0));
@@ -543,16 +768,26 @@ impl LanRemoteClient {
         let vid_tasks = Arc::clone(&tasks);
         let vid_kf_tx = ctrl_out_tx.clone();
         let vid_audio_pkts = Arc::clone(&audio_pkts_acc);
+        let dec_close_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(Mutex::new(None));
+        let dec_thread_alive = Arc::new(AtomicBool::new(false));
+        let vid_dec_close = Arc::clone(&dec_close_hook);
+        let vid_dec_alive = Arc::clone(&dec_thread_alive);
+        let vid_abr_cfg = Arc::clone(&abr_cfg);
         push_client_task(
             &tasks,
             tokio::spawn(async move {
                 let latest_gop = Arc::new(AtomicU64::new(0));
                 let mut gop_id = 0u64;
                 let bytes_acc = Arc::new(AtomicU64::new(0));
+                let abr_bytes_acc = Arc::new(AtomicU64::new(0));
                 let frames_acc = Arc::new(AtomicU64::new(0));
                 let gops_acc = Arc::new(AtomicU64::new(0));
                 let dec_drops_acc = Arc::new(AtomicU64::new(0));
+                let abr_drops_acc = Arc::new(AtomicU64::new(0));
                 let kf_reqs_acc = Arc::new(AtomicU64::new(0));
+                let abr_kf_reqs_acc = Arc::new(AtomicU64::new(0));
+                let abr_downlink_stalls_acc = Arc::new(AtomicU64::new(0));
 
                 // FPS & bitrate reporter (video + audio)
                 let tel_rep = Arc::clone(&vid_tel);
@@ -596,7 +831,7 @@ impl LanRemoteClient {
                                     t.codec_name.clone(),
                                 )
                             };
-                            if tick_count % 2 == 0 && snap.0 > 0 {
+                            if (tick_count & 1) == 0 && snap.0 > 0 {
                                 let g = gops_rep.swap(0, Ordering::Relaxed);
                                 let d = drops_rep.swap(0, Ordering::Relaxed);
                                 let k = kfreq_rep.swap(0, Ordering::Relaxed);
@@ -702,9 +937,119 @@ impl LanRemoteClient {
                         self.closed.store(true, Ordering::Release);
                         self.cv.notify_all();
                     }
+                    fn len(&self) -> usize {
+                        match self.inner.lock() {
+                            Ok(g) => g.q.len(),
+                            Err(e) => e.into_inner().q.len(),
+                        }
+                    }
+                }
+                // Held exclusively on the Tokio video receiver task stack (never cloned into the
+                // worker OS thread, which holds its own `Arc<DecodeQueue>` while blocked in
+                // `Condvar::wait`), so task completion or `JoinHandle::abort()` always drops this
+                // guard and wakes `lanremote-video-dec`.
+                struct DecodeQueueCloseGuard(Arc<DecodeQueue>);
+                impl Drop for DecodeQueueCloseGuard {
+                    fn drop(&mut self) {
+                        self.0.close();
+                    }
                 }
                 let dec_queue = Arc::new(DecodeQueue::new());
+                {
+                    let q_for_hook = Arc::clone(&dec_queue);
+                    *vid_dec_close.lock() = Some(Arc::new(move || q_for_hook.close()));
+                }
+                let _dec_close_guard = DecodeQueueCloseGuard(Arc::clone(&dec_queue));
                 let last_kf_req_ms = Arc::new(AtomicU64::new(0));
+
+                // 500 ms AIMD Adaptive Bitrate (ABR v1) control loop
+                let abr_conn = vid_conn.clone();
+                let abr_tel = Arc::clone(&vid_tel);
+                let abr_state_ref = Arc::clone(&vid_abr_cfg);
+                let abr_q_ref = Arc::clone(&dec_queue);
+                let abr_b_ref = Arc::clone(&abr_bytes_acc);
+                let abr_d_ref = Arc::clone(&abr_drops_acc);
+                let abr_k_ref = Arc::clone(&abr_kf_reqs_acc);
+                let abr_stalls_ref = Arc::clone(&abr_downlink_stalls_acc);
+                let abr_ctrl_tx = vid_kf_tx.clone();
+                let abr_flag = Arc::clone(&vid_conn_flag);
+                push_client_task(
+                    &vid_tasks,
+                    tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                        ticker.tick().await; // skip immediate zero-elapsed tick
+                        let init_stats = abr_conn.stats().path;
+                        let mut prev_sent = init_stats.sent_packets;
+                        let mut prev_lost = init_stats.lost_packets;
+                        let mut prev_cong = init_stats.congestion_events;
+                        while abr_flag.load(Ordering::Relaxed) {
+                            ticker.tick().await;
+                            let ps = abr_conn.stats().path;
+                            let sent_delta = ps.sent_packets.saturating_sub(prev_sent);
+                            let lost_delta = ps.lost_packets.saturating_sub(prev_lost);
+                            let cong_delta = ps.congestion_events.saturating_sub(prev_cong);
+                            prev_sent = ps.sent_packets;
+                            prev_lost = ps.lost_packets;
+                            prev_cong = ps.congestion_events;
+
+                            let rx_bytes_500ms = abr_b_ref.swap(0, Ordering::Relaxed);
+                            let drops_delta = abr_d_ref.swap(0, Ordering::Relaxed);
+                            let kf_delta = abr_k_ref.swap(0, Ordering::Relaxed);
+                            let stalls_delta = abr_stalls_ref.swap(0, Ordering::Relaxed);
+                            let rx_kbps = ((rx_bytes_500ms * 16) / 1000) as u32;
+                            let q_depth = abr_q_ref.len();
+                            let (rtt_ms, min_rtt_ms, width, height) = {
+                                let t = abr_tel.read();
+                                (t.rtt_ms, t.min_rtt_ms, t.width, t.height)
+                            };
+
+                            // Keep control sends and telemetry updates inside `abr_state_ref.lock()` so
+                            // concurrent UI calls to `set_auto_bitrate(false)` / `set_bitrate()` never race.
+                            let mut live = abr_state_ref.lock();
+                            if !live.enabled || width == 0 || height == 0 {
+                                let ceil = live.ceiling_kbps;
+                                let en = live.enabled;
+                                let mut t = abr_tel.write();
+                                t.target_bitrate_kbps = ceil;
+                                t.auto_bitrate = en;
+                                t.abr_state = AbrState::Healthy;
+                                continue;
+                            }
+                            let sample = AbrSample {
+                                rtt_ms,
+                                min_rtt_ms,
+                                lost_pkts_delta: lost_delta,
+                                sent_pkts_delta: sent_delta,
+                                congestion_events_delta: cong_delta,
+                                dec_queue_depth: q_depth,
+                                dec_drops_delta: drops_delta,
+                                kf_reqs_delta: kf_delta,
+                                downlink_stalls_delta: stalls_delta,
+                                rx_video_kbps: rx_kbps,
+                                width,
+                                height,
+                                ceiling_kbps: live.ceiling_kbps,
+                                target_fps: live.target_fps,
+                            };
+                            let decision = live.controller.evaluate(&sample);
+                            if let Some(kbps) = decision.send_bitrate_kbps {
+                                let _ = abr_ctrl_tx.send(ControlMessage::SetBitrate {
+                                    bitrate_kbps: kbps,
+                                });
+                            }
+                            if let Some(fps) = decision.send_fps {
+                                let _ = abr_ctrl_tx.send(ControlMessage::SetFps { fps });
+                            }
+                            {
+                                let mut t = abr_tel.write();
+                                t.target_bitrate_kbps = decision.current_bitrate_kbps;
+                                t.auto_bitrate = true;
+                                t.abr_state = decision.state;
+                            }
+                        }
+                    }),
+                );
+
             let dec_latest_gop = Arc::clone(&latest_gop);
             let dec_plat = Arc::clone(&vid_plat);
             let dec_slot = Arc::clone(&vid_slot);
@@ -712,18 +1057,30 @@ impl LanRemoteClient {
             let dec_tel = Arc::clone(&vid_tel);
             let dec_frames = Arc::clone(&frames_acc);
             let dec_drops = Arc::clone(&dec_drops_acc);
+            let dec_abr_drops = Arc::clone(&abr_drops_acc);
             let dec_wake = on_frame_wake.clone();
             let dec_q_worker = Arc::clone(&dec_queue);
             let dec_kf_tx = vid_kf_tx.clone();
             let dec_last_kf_ms = Arc::clone(&last_kf_req_ms);
             let dec_kf_reqs = Arc::clone(&kf_reqs_acc);
-            let _ = std::thread::Builder::new()
+            let dec_abr_kf_reqs = Arc::clone(&abr_kf_reqs_acc);
+            let dec_alive_worker = Arc::clone(&vid_dec_alive);
+            vid_dec_alive.store(true, Ordering::SeqCst);
+            if std::thread::Builder::new()
                 .name("lanremote-video-dec".into())
                 .spawn(move || {
+                    struct ThreadExitGuard(Arc<AtomicBool>);
+                    impl Drop for ThreadExitGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _exit_guard = ThreadExitGuard(dec_alive_worker);
                     let mut decoder_slot: Option<(VideoCodec, Box<dyn VideoDecoder>)> = None;
                     while let Some((job, dropped)) = dec_q_worker.pop(&dec_latest_gop) {
                         if dropped > 0 {
                             dec_drops.fetch_add(dropped, Ordering::Relaxed);
+                            dec_abr_drops.fetch_add(dropped, Ordering::Relaxed);
                         }
                         let t0 = Instant::now();
                         let need_new = decoder_slot
@@ -823,13 +1180,18 @@ impl LanRemoteClient {
                                             .is_ok()
                                     {
                                         dec_kf_reqs.fetch_add(1, Ordering::Relaxed);
+                                        dec_abr_kf_reqs.fetch_add(1, Ordering::Relaxed);
                                         let _ = dec_kf_tx.send(ControlMessage::RequestKeyFrame);
                                     }
                                 }
                             }
                         }
                     }
-                });
+                })
+                .is_err()
+            {
+                vid_dec_alive.store(false, Ordering::SeqCst);
+            }
 
             let (gop_tx, gop_rx) = watch::channel(0u64);
             while vid_conn_flag.load(Ordering::Relaxed) {
@@ -840,9 +1202,14 @@ impl LanRemoteClient {
                 let gop_tx_ref = gop_tx.clone();
                 let mut rx_watch = gop_rx.clone();
                 let b_acc = Arc::clone(&bytes_acc);
+                let abr_b_acc = Arc::clone(&abr_bytes_acc);
                 let g_acc = Arc::clone(&gops_acc);
                 let d_acc = Arc::clone(&dec_drops_acc);
+                let abr_d_acc = Arc::clone(&abr_drops_acc);
                 let k_acc = Arc::clone(&kf_reqs_acc);
+                let abr_k_acc = Arc::clone(&abr_kf_reqs_acc);
+                let abr_stalls = Arc::clone(&abr_downlink_stalls_acc);
+                let gop_conn_flag = Arc::clone(&vid_conn_flag);
                 let gop_last_kf_ms = Arc::clone(&last_kf_req_ms);
                 let q_job = Arc::clone(&dec_queue);
                 let kf_tx = vid_kf_tx.clone();
@@ -879,6 +1246,16 @@ impl LanRemoteClient {
                         let (hdr, payload) = match read_res {
                             Ok(v) => v,
                             Err(e) => {
+                                // Clean `old.finish()` at frame boundary yields `UnexpectedEof` with `uni_frames > 0`.
+                                // Host `old.reset(0)` under `MAX_FRAME_AGE` downlink congestion yields `Io` reset or `uni_frames == 0`.
+                                let is_clean_gop_end = uni_frames > 0
+                                    && matches!(
+                                        e,
+                                        lanremote_protocol::ProtocolError::UnexpectedEof
+                                    );
+                                if !is_clean_gop_end && gop_conn_flag.load(Ordering::Relaxed) {
+                                    abr_stalls.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if uni_frames == 0 {
                                     tracing::warn!("video gop#{my_gop} read failed before first frame: {e}");
                                 }
@@ -905,6 +1282,7 @@ impl LanRemoteClient {
                             );
                         }
                         b_acc.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        abr_b_acc.fetch_add(payload.len() as u64, Ordering::Relaxed);
                         let (dropped, need_kf) = q_job.push(DecodeJob {
                             gop: my_gop,
                             uni_frame: uni_frames,
@@ -913,6 +1291,7 @@ impl LanRemoteClient {
                         });
                         if dropped > 0 {
                             d_acc.fetch_add(dropped, Ordering::Relaxed);
+                            abr_d_acc.fetch_add(dropped, Ordering::Relaxed);
                         }
                         if need_kf {
                             let now_ms = session_start.elapsed().as_millis() as u64;
@@ -930,6 +1309,7 @@ impl LanRemoteClient {
                                         .is_ok()
                                 {
                                     k_acc.fetch_add(1, Ordering::Relaxed);
+                                    abr_k_acc.fetch_add(1, Ordering::Relaxed);
                                     let _ = kf_tx.send(ControlMessage::RequestKeyFrame);
                                 }
                             }
@@ -1024,10 +1404,11 @@ impl LanRemoteClient {
         let ctrl_order = Arc::clone(&approved_order);
         let ctrl_pending_offers = Arc::clone(&pending_offer_sizes);
         let ctrl_tasks = Arc::clone(&tasks);
+        let ctrl_disc_kind = Arc::clone(&disconnect_reason);
         push_client_task(
             &tasks,
             tokio::spawn(async move {
-                let mut disconnect_reason = "连接已断开".to_string();
+                let mut disconnect_msg = "连接已断开".to_string();
                 while ctrl_flag.load(Ordering::Relaxed) {
                     let msg: ControlMessage = match read_frame(&mut ctrl_recv).await {
                         Ok(m) => m,
@@ -1042,7 +1423,14 @@ impl LanRemoteClient {
                             active_width,
                             active_height,
                         } => {
-                            ctrl_tel.write().host_encoder_name = host_info.encoder_name.clone();
+                            {
+                                let mut t = ctrl_tel.write();
+                                t.host_encoder_name = host_info.encoder_name.clone();
+                                if t.width == 0 && active_width > 0 && active_height > 0 {
+                                    t.width = active_width;
+                                    t.height = active_height;
+                                }
+                            }
                             let _ = ctrl_ev.send(ClientEvent::SessionReady {
                                 host_info,
                                 displays,
@@ -1066,7 +1454,11 @@ impl LanRemoteClient {
                                 .unwrap_or(0);
                             if now_us >= ts_us {
                                 let rtt = (now_us - ts_us) as f32 / 1000.0;
-                                ctrl_tel.write().rtt_ms = rtt;
+                                let mut t = ctrl_tel.write();
+                                t.rtt_ms = rtt;
+                                if t.min_rtt_ms <= 0.0 || rtt < t.min_rtt_ms {
+                                    t.min_rtt_ms = rtt;
+                                }
                             }
                         }
                         ControlMessage::ResolutionApplied {
@@ -1074,6 +1466,11 @@ impl LanRemoteClient {
                             height,
                             host_mode_changed,
                         } => {
+                            if width > 0 && height > 0 {
+                                let mut t = ctrl_tel.write();
+                                t.width = width;
+                                t.height = height;
+                            }
                             let _ = ctrl_ev.send(ClientEvent::ResolutionApplied {
                                 width,
                                 height,
@@ -1181,14 +1578,27 @@ impl LanRemoteClient {
                             _ => {}
                         },
                         ControlMessage::Goodbye { reason } => {
-                            disconnect_reason = reason;
+                            *ctrl_disc_kind.lock() = DisconnectReason::RemoteGoodbye;
+                            disconnect_msg = reason;
                             break;
                         }
                         _ => {}
                     }
                 }
                 ctrl_flag.store(false, Ordering::SeqCst);
-                let _ = ctrl_ev.send(ClientEvent::Disconnected(disconnect_reason));
+                // If the host closed QUIC explicitly with `APP_CLOSE_HOST_GOODBYE` (e.g. `host.stop()` or
+                // emergency exit where `Goodbye` control frame lost a flush race), enforce `RemoteGoodbye`.
+                if let Some(quinn::ConnectionError::ApplicationClosed(ac)) =
+                    conn_for_ctrl.close_reason()
+                {
+                    if ac.error_code == APP_CLOSE_HOST_GOODBYE.into() {
+                        let mut kind = ctrl_disc_kind.lock();
+                        if matches!(*kind, DisconnectReason::TransportLost) {
+                            *kind = DisconnectReason::RemoteGoodbye;
+                        }
+                    }
+                }
+                let _ = ctrl_ev.send(ClientEvent::Disconnected(disconnect_msg));
             }),
         );
 
@@ -1203,6 +1613,8 @@ impl LanRemoteClient {
             latest_frame,
             frame_seq,
             telemetry,
+            abr_cfg,
+            disconnect_reason,
             audio_pkts_acc,
             connected,
             cleaned_up: AtomicBool::new(false),
@@ -1214,8 +1626,14 @@ impl LanRemoteClient {
             approved_order,
             pending_offer_sizes,
             max_receive_bytes,
+            dec_close_hook,
+            dec_thread_alive,
             tasks,
         })
+    }
+
+    pub fn is_video_decoder_stopped(&self) -> bool {
+        !self.dec_thread_alive.load(Ordering::SeqCst)
     }
 
     pub fn peer_fingerprint(&self) -> Option<String> {
@@ -1340,14 +1758,32 @@ impl LanRemoteClient {
         });
     }
 
+    pub fn disconnect_reason(&self) -> DisconnectReason {
+        *self.disconnect_reason.lock()
+    }
+
+    /// Abruptly close the underlying QUIC transport without sending `Goodbye` (simulating a Wi-Fi/NAT drop).
+    #[doc(hidden)]
+    pub fn simulate_transport_drop_for_test(&self) {
+        self.conn.close(99u32.into(), b"simulated transport drop");
+    }
+
+    pub fn set_auto_bitrate(&self, enabled: bool) {
+        // Hold `abr_cfg` across controller update, `telemetry.write()`, and `ctrl_out_tx.send`
+        // (matching `abr_cfg -> telemetry` order in the 500 ms ABR loop) so an intervening tick
+        // cannot enqueue a stale reduced bitrate/FPS frame ahead of the user's change.
+        let mut live = self.abr_cfg.lock();
+        live.apply_auto_bitrate(enabled, &self.telemetry, &self.ctrl_out_tx);
+    }
+
     pub fn set_bitrate(&self, bitrate_kbps: u32) {
-        let _ = self
-            .ctrl_out_tx
-            .send(ControlMessage::SetBitrate { bitrate_kbps });
+        let mut live = self.abr_cfg.lock();
+        live.apply_bitrate(bitrate_kbps, &self.telemetry, &self.ctrl_out_tx);
     }
 
     pub fn set_fps(&self, fps: u32) {
-        let _ = self.ctrl_out_tx.send(ControlMessage::SetFps { fps });
+        let mut live = self.abr_cfg.lock();
+        live.apply_fps(fps, &self.ctrl_out_tx);
     }
 
     pub fn request_keyframe(&self) {
@@ -1396,6 +1832,12 @@ impl LanRemoteClient {
     }
 
     pub fn disconnect(&self) {
+        {
+            let mut kind = self.disconnect_reason.lock();
+            if matches!(*kind, DisconnectReason::TransportLost) {
+                *kind = DisconnectReason::LocalUserInitiated;
+            }
+        }
         let was_connected = self.connected.swap(false, Ordering::SeqCst);
         if self.cleaned_up.swap(true, Ordering::SeqCst) {
             return;
@@ -1404,6 +1846,11 @@ impl LanRemoteClient {
             let _ = self.ctrl_out_tx.send(ControlMessage::Goodbye {
                 reason: "控制端主动断开".into(),
             });
+        }
+        // Wake `lanremote-video-dec` synchronously before aborting Tokio tasks so the OS thread
+        // and hardware video decoder release immediately without waiting for task drop scheduling.
+        if let Some(close_fn) = self.dec_close_hook.lock().take() {
+            close_fn();
         }
         // Always abort background tasks and close QUIC resources even after server-initiated disconnect.
         for h in self.tasks.lock().drain(..) {
@@ -1432,5 +1879,107 @@ fn format_auth_error(reason: Option<AuthFailureReason>) -> String {
         Some(AuthFailureReason::ProtocolMismatch) => "协议版本不匹配".into(),
         Some(AuthFailureReason::InternalError(e)) => format!("被控端内部错误: {e}"),
         None => "认证失败".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step_down_to_floor_fps(live: &mut LiveAbrConfig) {
+        let sample = AbrSample {
+            rtt_ms: 48.0,
+            min_rtt_ms: 4.0,
+            lost_pkts_delta: 0,
+            sent_pkts_delta: 200,
+            congestion_events_delta: 0,
+            dec_queue_depth: 0,
+            dec_drops_delta: 0,
+            kf_reqs_delta: 0,
+            downlink_stalls_delta: 0,
+            rx_video_kbps: 2_500,
+            width: 1920,
+            height: 1080,
+            ceiling_kbps: live.ceiling_kbps,
+            target_fps: live.target_fps,
+        };
+        let _ = live.controller.evaluate(&sample);
+        let _ = live.controller.evaluate(&sample);
+        let d3 = live.controller.evaluate(&sample);
+        assert_eq!(d3.send_fps, Some(60));
+        assert_eq!(live.controller.current_fps(), 60);
+    }
+
+    #[test]
+    fn set_bitrate_and_auto_bitrate_restore_host_fps_after_floor_congestion_step_down() {
+        let telemetry = RwLock::new(ClientTelemetry::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut live = LiveAbrConfig {
+            enabled: true,
+            ceiling_kbps: 4_000,
+            target_fps: 120,
+            controller: AbrController::new(4_000, 120),
+        };
+
+        // 1. Floor congestion steps ABR FPS from 120 -> 60; user raising bitrate ceiling must
+        // transmit both `SetBitrate` AND `SetFps { fps: 120 }` so host FPS does not stay stranded at 60.
+        step_down_to_floor_fps(&mut live);
+        live.apply_bitrate(20_000, &telemetry, &tx);
+        assert_eq!(live.controller.current_fps(), 120);
+        assert_eq!(telemetry.read().target_bitrate_kbps, 20_000);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetBitrate {
+                bitrate_kbps: 20_000
+            })
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetFps { fps: 120 })
+        );
+        assert!(rx.try_recv().is_err());
+
+        // When FPS was not stepped down, `apply_bitrate` only sends `SetBitrate`.
+        live.apply_bitrate(4_000, &telemetry, &tx);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetBitrate {
+                bitrate_kbps: 4_000
+            })
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 2. Floor congestion steps ABR FPS down again; `apply_auto_bitrate(true)` resets ceiling
+        // and must also emit `SetFps { fps: 120 }` because `prev_fps (60) != target_fps (120)`.
+        step_down_to_floor_fps(&mut live);
+        live.apply_auto_bitrate(true, &telemetry, &tx);
+        assert_eq!(live.controller.current_fps(), 120);
+        assert!(telemetry.read().auto_bitrate);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetBitrate {
+                bitrate_kbps: 4_000
+            })
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetFps { fps: 120 })
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 3. Disabling auto bitrate always sends both `SetBitrate` and `SetFps`.
+        live.apply_auto_bitrate(false, &telemetry, &tx);
+        assert!(!telemetry.read().auto_bitrate);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetBitrate {
+                bitrate_kbps: 4_000
+            })
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ControlMessage::SetFps { fps: 120 })
+        );
+        assert!(rx.try_recv().is_err());
     }
 }
