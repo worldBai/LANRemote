@@ -93,8 +93,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
 
-            LaunchedEffect(state.session == null) {
-                if (state.session == null) {
+            val gamepadActive = state.session != null &&
+                state.session?.inputPaused == false &&
+                state.session?.reconnectingAttempt == null
+            LaunchedEffect(gamepadActive) {
+                if (!gamepadActive) {
                     gamepadMapper.reset()
                 }
             }
@@ -177,7 +180,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (vm.state.value.session != null && gamepadMapper.handleMotionEvent(ev)) {
+        val sess = vm.state.value.session
+        if (sess != null && !sess.inputPaused && sess.reconnectingAttempt == null &&
+            gamepadMapper.handleMotionEvent(ev)
+        ) {
             return true
         }
         return super.dispatchGenericMotionEvent(ev)
@@ -185,17 +191,19 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val sess = vm.state.value.session
-        if (sess != null && !sess.inputPaused) {
+        if (sess != null && !sess.inputPaused && sess.reconnectingAttempt == null) {
             if (gamepadMapper.handleKeyEvent(event)) {
                 return true
             }
             if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
                 val logical = mapAndroidKeyToLogical(event)
                 if (logical != null) {
-                    val mods = (if (event.isShiftPressed) 1 else 0) or
+                    val isModifierKey = isPhysicalModifierKey(event.keyCode)
+                    val physicalMods = (if (event.isShiftPressed) 1 else 0) or
                         (if (event.isCtrlPressed) 2 else 0) or
                         (if (event.isAltPressed) 4 else 0) or
                         (if (event.isMetaPressed) 8 else 0)
+                    val mods = physicalMods or vm.stickyModifiers.currentModsMask()
                     val vk = mapAndroidKeyToVk(event)
                     NativeBridge.nativeSendKey(
                         logical,
@@ -203,11 +211,27 @@ class MainActivity : ComponentActivity() {
                         event.action == KeyEvent.ACTION_DOWN,
                         mods,
                     )
+                    if (!isModifierKey && event.action == KeyEvent.ACTION_UP) {
+                        vm.stickyModifiers.consumeOneShotModifiers()
+                    }
                     return true
                 }
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun isPhysicalModifierKey(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_SHIFT_LEFT,
+        KeyEvent.KEYCODE_SHIFT_RIGHT,
+        KeyEvent.KEYCODE_CTRL_LEFT,
+        KeyEvent.KEYCODE_CTRL_RIGHT,
+        KeyEvent.KEYCODE_ALT_LEFT,
+        KeyEvent.KEYCODE_ALT_RIGHT,
+        KeyEvent.KEYCODE_META_LEFT,
+        KeyEvent.KEYCODE_META_RIGHT,
+        -> true
+        else -> false
     }
 
     private fun mapAndroidKeyToVk(ev: KeyEvent): Int = when (ev.keyCode) {

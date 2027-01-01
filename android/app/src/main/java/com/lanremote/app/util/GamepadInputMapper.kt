@@ -98,6 +98,7 @@ class GamepadInputMapper {
         ly = 0
         rx = 0
         ry = 0
+        NativeBridge.nativeClearGamepads()
     }
 
     private fun push() {

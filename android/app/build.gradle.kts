@@ -1,11 +1,50 @@
 import java.io.File
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+fun resolveWorkspaceVersion(cargoToml: File): String {
+    if (!cargoToml.isFile) {
+        throw GradleException("Workspace Cargo.toml not found at ${cargoToml.absolutePath}")
+    }
+    var inWorkspacePackage = false
+    val sectionRegex = Regex("""^\[(.+)]$""")
+    val versionRegex = Regex("""^version\s*=\s*"([^"]+)"\s*$""")
+    for (rawLine in cargoToml.readLines()) {
+        val line = rawLine.substringBefore('#').trim()
+        if (line.isEmpty()) continue
+        val sectionMatch = sectionRegex.matchEntire(line)
+        if (sectionMatch != null) {
+            inWorkspacePackage = sectionMatch.groupValues[1].trim() == "workspace.package"
+            continue
+        }
+        if (inWorkspacePackage) {
+            val verMatch = versionRegex.matchEntire(line)
+            if (verMatch != null) {
+                return verMatch.groupValues[1]
+            }
+        }
+    }
+    throw GradleException("Failed to extract [workspace.package] version from ${cargoToml.absolutePath}")
+}
+
+val semverRegex = Regex("""^(\d+)\.(\d+)\.(\d+)(-[A-Za-z0-9.]+)?$""")
+val resolvedVersionName = System.getenv("APP_VERSION")
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: resolveWorkspaceVersion(rootProject.file("../Cargo.toml"))
+val semverMatch = semverRegex.matchEntire(resolvedVersionName)
+    ?: throw GradleException("Invalid APP_VERSION / Cargo.toml semver: '$resolvedVersionName'")
+val resolvedVersionCode = (
+    semverMatch.groupValues[1].toInt() * 10_000 +
+        semverMatch.groupValues[2].toInt() * 100 +
+        semverMatch.groupValues[3].toInt()
+    ).coerceAtLeast(2)
 
 android {
     namespace = "com.lanremote.app"
@@ -15,8 +54,8 @@ android {
         applicationId = "com.lanremote.app"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -60,7 +99,8 @@ android {
     buildTypes {
         release {
             signingConfigs.findByName("release")?.let { signingConfig = it }
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

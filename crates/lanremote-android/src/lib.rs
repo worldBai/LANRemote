@@ -76,8 +76,17 @@ mod tests {
             right_stick_y: 0,
         };
         backend.update_gamepad(gp);
+        let mut gp2 = gp;
+        gp2.index = 2;
+        backend.update_gamepad(gp2);
         assert_eq!(backend.gamepad_reader().poll(0), Some(gp));
         assert_eq!(backend.gamepad_reader().poll(1), None);
+        assert_eq!(backend.gamepad_reader().poll(2), Some(gp2));
+        assert!(backend.clear_all_gamepads());
+        for slot in 0..4 {
+            assert_eq!(backend.gamepad_reader().poll(slot), None);
+        }
+        assert!(!backend.clear_all_gamepads());
 
         // Verify codec enum serialization round-trip used by JSON config/events.
         let cfg = lanremote_core::AppConfig::default();

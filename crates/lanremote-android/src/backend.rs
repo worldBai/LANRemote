@@ -36,6 +36,29 @@ fn jni_slot() -> &'static Mutex<Option<Arc<JniBridgeTarget>>> {
     JNI_TARGET.get_or_init(|| Mutex::new(None))
 }
 
+const REQUIRED_BRIDGE_CALLBACKS: &[(&str, &str)] = &[
+    ("onEventJson", "(Ljava/lang/String;)V"),
+    ("onVideoPacket", "([BIIJZ)Z"),
+    ("onVideoPacketDirect", "(Ljava/nio/ByteBuffer;IIJZ)Z"),
+    ("onAudioPcm", "([S)V"),
+    ("onAudioPcmDirect", "(Ljava/nio/ByteBuffer;)V"),
+    ("onAudioVolume", "(F)V"),
+    ("onAudioMuted", "(Z)V"),
+    ("onStartHostCapture", "(IIIIZ)V"),
+    ("onReconfigureHostCapture", "(IIIIZ)V"),
+    ("onRequestHostKeyframe", "()V"),
+    ("onSetHostCodec", "(Z)V"),
+    ("onStopHostCapture", "()V"),
+    ("onStartHostAudio", "()V"),
+    ("onStopHostAudio", "()V"),
+    ("onRemoteInput", "(IFFIZFFLjava/lang/String;II)V"),
+    ("onSetPrivacyCurtain", "(ZZ)Z"),
+    ("onReleaseRemoteInput", "()V"),
+    ("onOpenAccessibilitySettings", "()V"),
+    ("onReadClipboard", "()Ljava/lang/String;"),
+    ("onWriteClipboard", "(Ljava/lang/String;)V"),
+];
+
 fn lookup_method_id(
     env: &mut JNIEnv,
     class: &jni::objects::JClass,
@@ -48,13 +71,15 @@ fn lookup_method_id(
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
-            tracing::warn!("JNI method lookup failed for {name}{sig}: {err}");
+            tracing::error!("JNI callback verification failed for NativeBridge.{name}{sig}: {err}");
             None
         }
     }
 }
 
 /// Register the Kotlin `NativeBridge` singleton object so Rust worker threads can invoke callbacks.
+/// Verifies every Rust -> Kotlin callback method signature upfront so R8/ProGuard mismatches fail
+/// deterministically during startup rather than crashing mid-session.
 pub fn register_jni_bridge(env: &mut JNIEnv, bridge_obj: JObject) -> bool {
     let Ok(vm) = env.get_java_vm() else {
         return false;
@@ -62,31 +87,33 @@ pub fn register_jni_bridge(env: &mut JNIEnv, bridge_obj: JObject) -> bool {
     let Ok(global_ref) = env.new_global_ref(&bridge_obj) else {
         return false;
     };
-    let (on_video_direct, on_audio_direct, on_remote_input) = match env.get_object_class(&bridge_obj)
-    {
-        Ok(cls) => (
-            lookup_method_id(
-                env,
-                &cls,
-                "onVideoPacketDirect",
-                "(Ljava/nio/ByteBuffer;IIJZ)Z",
-            ),
-            lookup_method_id(env, &cls, "onAudioPcmDirect", "(Ljava/nio/ByteBuffer;)V"),
-            lookup_method_id(
-                env,
-                &cls,
-                "onRemoteInput",
-                "(IFFIZFFLjava/lang/String;II)V",
-            ),
-        ),
+    let cls = match env.get_object_class(&bridge_obj) {
+        Ok(cls) => cls,
         Err(err) => {
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
-            tracing::warn!("JNI get_object_class failed for NativeBridge: {err}");
-            (None, None, None)
+            tracing::error!("JNI get_object_class failed for NativeBridge: {err}");
+            return false;
         }
     };
+
+    let mut on_video_direct = None;
+    let mut on_audio_direct = None;
+    let mut on_remote_input = None;
+
+    for &(name, sig) in REQUIRED_BRIDGE_CALLBACKS {
+        let Some(mid) = lookup_method_id(env, &cls, name, sig) else {
+            return false;
+        };
+        match name {
+            "onVideoPacketDirect" => on_video_direct = Some(mid),
+            "onAudioPcmDirect" => on_audio_direct = Some(mid),
+            "onRemoteInput" => on_remote_input = Some(mid),
+            _ => {}
+        }
+    }
+
     *jni_slot().lock() = Some(Arc::new(JniBridgeTarget {
         vm,
         bridge_obj: global_ref,
@@ -214,6 +241,14 @@ impl AndroidPlatformBackend {
         if (index as usize) < 4 {
             self.gamepad.lock()[index as usize] = None;
         }
+    }
+
+    /// Clear all 4 gamepad slots, returning `true` if any slot previously held active state.
+    pub fn clear_all_gamepads(&self) -> bool {
+        let mut slots = self.gamepad.lock();
+        let had_active = slots.iter().any(Option::is_some);
+        *slots = [None; 4];
+        had_active
     }
 
     pub fn push_encoded_video_packet(

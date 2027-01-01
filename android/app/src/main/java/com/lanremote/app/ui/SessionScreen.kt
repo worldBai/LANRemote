@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -105,10 +106,13 @@ fun SessionScreen(
     val targetFpsState = rememberUpdatedState(state.settings.fps.toFloat().coerceIn(30f, 120f))
     val scope = rememberCoroutineScope()
 
+    val inputPaused = showMenu || sess.pendingFileOffer != null || sess.reconnectingAttempt != null
+    val inputPausedState = rememberUpdatedState(inputPaused)
+
     BackHandler { showMenu = true }
 
-    LaunchedEffect(showMenu, sess.pendingFileOffer != null) {
-        vm.setSessionInputPaused(showMenu || sess.pendingFileOffer != null)
+    LaunchedEffect(inputPaused) {
+        vm.setSessionInputPaused(inputPaused)
     }
 
     val frameW = (sess.telemetry.width.takeIf { it > 0 } ?: sess.width.takeIf { it > 0 } ?: 16).toFloat()
@@ -138,6 +142,7 @@ fun SessionScreen(
                 .pointerInput(sess.trackpadMode, drawW, drawH) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        if (inputPausedState.value) return@awaitEachGesture
                         val downTime = System.currentTimeMillis()
                         var totalMoved = 0f
                         var maxPointers = 1
@@ -156,6 +161,7 @@ fun SessionScreen(
                         try {
                             while (true) {
                                 val ev = awaitPointerEvent()
+                                if (inputPausedState.value) break
                                 val pressed = ev.changes.filter { it.pressed }
                                 maxPointers = maxOf(maxPointers, pressed.size)
                                 if (pressed.isEmpty()) break
@@ -190,7 +196,7 @@ fun SessionScreen(
 
                         val elapsed = System.currentTimeMillis() - downTime
                         val tapSlopPx = maxOf(viewConfiguration.touchSlop, 12.dp.toPx())
-                        if (!isDirect && totalMoved < tapSlopPx && elapsed < 450L) {
+                        if (!inputPausedState.value && !isDirect && totalMoved < tapSlopPx && elapsed < 450L) {
                             val btn = if (maxPointers >= 2) 1 else 0
                             val tapX = cursorNormX
                             val tapY = cursorNormY
@@ -269,7 +275,7 @@ fun SessionScreen(
             }
         }
 
-        if (sess.telemetry.width == 0) {
+        if (sess.telemetry.width == 0 && sess.reconnectingAttempt == null) {
             Text(
                 s.waitingFrame,
                 color = Color.White.copy(alpha = 0.72f),
@@ -279,66 +285,113 @@ fun SessionScreen(
 
         // Translucent floating capsule HUD (fixed metric width, zero layout jitter)
         val dotColor = when {
+            sess.reconnectingAttempt != null -> StatusAmber
             sess.telemetry.rttMs <= 0f -> Color.Gray
             sess.telemetry.rttMs < 15f -> StatusGreen
             sess.telemetry.rttMs < 40f -> StatusAmber
             else -> StatusRed
         }
-        Surface(
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(top = 8.dp),
-            shape = RoundedCornerShape(999.dp),
-            color = Color(0xCC0D1117),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xCC0D1117),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(dotColor, CircleShape),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "%3d FPS · %3d ms".format(
-                        sess.telemetry.fps.toInt().coerceIn(0, 999),
-                        sess.telemetry.rttMs.toInt().coerceIn(0, 999),
-                    ),
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                IconButton(onClick = { vm.toggleTrackpadMode() }, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        if (sess.trackpadMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                        contentDescription = if (sess.trackpadMode) s.touchTrackpad else s.touchDirect,
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                IconButton(
-                    onClick = { vm.setAudioEnabled(!sess.audioEnabled) },
-                    modifier = Modifier.size(34.dp),
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        if (sess.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                        contentDescription = s.audio,
-                        tint = if (sess.audioEnabled) StatusGreen else Color.LightGray,
-                        modifier = Modifier.size(18.dp),
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(dotColor, CircleShape),
                     )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "%3d FPS · %3d ms".format(
+                            sess.telemetry.fps.toInt().coerceIn(0, 999),
+                            sess.telemetry.rttMs.toInt().coerceIn(0, 999),
+                        ),
+                        color = Color.White,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    IconButton(onClick = { vm.toggleTrackpadMode() }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            if (sess.trackpadMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                            contentDescription = if (sess.trackpadMode) s.touchTrackpad else s.touchDirect,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = { vm.setAudioEnabled(!sess.audioEnabled) },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            if (sess.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                            contentDescription = s.audio,
+                            tint = if (sess.audioEnabled) StatusGreen else Color.LightGray,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = { showMenu = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { vm.disconnectSession() }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Rounded.CallEnd, contentDescription = s.disconnect, tint = StatusRed, modifier = Modifier.size(18.dp))
+                    }
                 }
-                IconButton(onClick = { showMenu = true }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.MoreVert, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = { vm.disconnectSession() }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Rounded.CallEnd, contentDescription = s.disconnect, tint = StatusRed, modifier = Modifier.size(18.dp))
+            }
+
+            if (sess.reconnectingAttempt != null) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xD91F1605),
+                    modifier = Modifier.border(
+                        1.dp,
+                        StatusAmber.copy(alpha = 0.72f),
+                        RoundedCornerShape(999.dp),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(StatusAmber, CircleShape),
+                        )
+                        Text(
+                            text = "${s.reconnectingStatus} (#${sess.reconnectingAttempt} · ${sess.reconnectRemainingSecs}s)",
+                            color = StatusAmber,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
                 }
             }
         }
+
+        FloatingShortcutBar(
+            inputPaused = inputPaused,
+            stickyModifiers = vm.stickyModifiers,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .imePadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        )
     }
 
     if (showMenu) {
@@ -360,7 +413,14 @@ fun SessionScreen(
                         Text(sess.hostName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         val codecTag = if (sess.isHevc) "H.265" else "H.264"
                         val resTag = if (sess.telemetry.width > 0) "${sess.telemetry.width}×${sess.telemetry.height}" else "—"
-                        val mbpsTag = "%.1f Mbps".format(sess.telemetry.bitrateKbps / 1000f)
+                        val mbpsTag = if (state.settings.autoBitrate && sess.telemetry.targetBitrateKbps > 0) {
+                            "%.1f/%.1f Mbps".format(
+                                sess.telemetry.bitrateKbps / 1000f,
+                                sess.telemetry.targetBitrateKbps / 1000f,
+                            )
+                        } else {
+                            "%.1f Mbps".format(sess.telemetry.bitrateKbps / 1000f)
+                        }
                         val decTag = if (sess.telemetry.decodeMs > 0f) " · %.1f ms".format(sess.telemetry.decodeMs) else ""
                         Text(
                             "$resTag · $codecTag · ${sess.telemetry.fps.toInt()} FPS · $mbpsTag$decTag",
@@ -497,9 +557,21 @@ fun SessionScreen(
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(s.autoBitrate)
+                    Switch(
+                        checked = state.settings.autoBitrate,
+                        onCheckedChange = { vm.setAutoBitrate(it) },
+                    )
+                }
                 Column {
+                    val sessionBitrateTitle = if (state.settings.autoBitrate) s.maxBitrateLabel else s.bitrateLabel
                     Text(
-                        "${s.bitrateLabel}: ${draftSessionBitrateMbps.toInt()} Mbps",
+                        "$sessionBitrateTitle: ${draftSessionBitrateMbps.toInt()} Mbps",
                         style = MaterialTheme.typography.labelLarge,
                     )
                     Slider(

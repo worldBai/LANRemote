@@ -23,9 +23,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
@@ -50,6 +52,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -251,6 +257,8 @@ private fun SavedPeersCard(
     vm: AppViewModel,
     s: com.lanremote.app.ui.i18n.UiStrings,
 ) {
+    var editingPeer by remember { mutableStateOf<SavedPeerItem?>(null) }
+
     CardShell {
         Text(
             s.savedPeers,
@@ -260,17 +268,111 @@ private fun SavedPeersCard(
         Spacer(Modifier.height(8.dp))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             peers.forEach { p ->
+                val macSuffix = if (!p.macAddr.isNullOrBlank()) " · ${p.macAddr}" else ""
                 DeviceRow(
                     name = p.name,
-                    subtitle = "${p.endpoint} · ${p.os.uppercase()}",
+                    subtitle = "${p.endpoint} · ${p.os.uppercase()}$macSuffix",
                     os = p.os,
                     badge = if (p.hasSavedPassword) s.savedPwdBadge else null,
                     onClick = { vm.openConnectDialog(p.name, p.endpoint, p.fingerprint) },
+                    onWake = if (!p.macAddr.isNullOrBlank()) {
+                        { vm.wakeSavedPeer(p) }
+                    } else {
+                        null
+                    },
+                    wakeLabel = s.wakeHost,
+                    onEditMac = { editingPeer = p },
+                    editMacLabel = s.setMac,
                     onRemove = { vm.removeSavedPeer(p.endpoint) },
                 )
             }
         }
     }
+
+    editingPeer?.let { peer ->
+        MacAddressDialog(
+            peer = peer,
+            s = s,
+            onDismiss = { editingPeer = null },
+            onSave = { mac, onResult -> vm.setSavedPeerMac(peer.endpoint, mac, onResult) },
+        )
+    }
+}
+
+@Composable
+private fun MacAddressDialog(
+    peer: SavedPeerItem,
+    s: com.lanremote.app.ui.i18n.UiStrings,
+    onDismiss: () -> Unit,
+    onSave: (String, (Boolean) -> Unit) -> Unit,
+) {
+    var macInput by remember(peer.endpoint, peer.macAddr) {
+        mutableStateOf(peer.macAddr.orEmpty())
+    }
+    var showError by remember(peer.endpoint) { mutableStateOf(false) }
+    var saving by remember(peer.endpoint) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                "${s.macDialogTitle} · ${peer.name}",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    peer.endpoint,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = macInput,
+                    onValueChange = {
+                        macInput = it
+                        showError = false
+                    },
+                    placeholder = { Text(s.macHint) },
+                    singleLine = true,
+                    isError = showError,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (showError) {
+                    Text(
+                        s.invalidMac,
+                        color = StatusRed,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving,
+                onClick = {
+                    saving = true
+                    onSave(macInput) { ok ->
+                        saving = false
+                        if (ok) {
+                            onDismiss()
+                        } else {
+                            showError = true
+                        }
+                    }
+                },
+            ) {
+                Text(s.save)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(s.cancel)
+            }
+        },
+    )
 }
 
 @Composable
@@ -280,6 +382,10 @@ private fun DeviceRow(
     os: String,
     badge: String?,
     onClick: () -> Unit,
+    onWake: (() -> Unit)? = null,
+    wakeLabel: String? = null,
+    onEditMac: (() -> Unit)? = null,
+    editMacLabel: String? = null,
     onRemove: (() -> Unit)? = null,
 ) {
     Surface(
@@ -292,7 +398,7 @@ private fun DeviceRow(
         Row(
             modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
                 imageVector = when {
@@ -327,6 +433,32 @@ private fun DeviceRow(
                         Spacer(Modifier.width(4.dp))
                         Text(badge, style = MaterialTheme.typography.labelSmall, color = StatusGreen)
                     }
+                }
+            }
+            if (onWake != null) {
+                IconButton(
+                    onClick = onWake,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = wakeLabel,
+                        tint = StatusAmber,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (onEditMac != null) {
+                IconButton(
+                    onClick = onEditMac,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = editMacLabel,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp),
+                    )
                 }
             }
             if (onRemove != null) {

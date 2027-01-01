@@ -184,6 +184,8 @@ object NativeBridge {
 
     external fun nativeStartDiscovery(): Boolean
     external fun nativeGetDiscoveredJson(): String
+    external fun nativeWakePeer(macAddr: String, endpoint: String): Boolean
+    external fun nativeSetSavedPeerMac(endpoint: String, macAddr: String): Boolean
 
     external fun nativeUpdateDisplayMetrics(width: Int, height: Int, refreshHz: Int, densityDpi: Int)
     external fun nativeSetPermissions(screenCapture: Boolean, accessibility: Boolean)
@@ -242,6 +244,7 @@ object NativeBridge {
     external fun nativeSetCodec(isHevc: Boolean)
     external fun nativeSetFps(fps: Int)
     external fun nativeSetBitrate(bitrateKbps: Int)
+    external fun nativeSetAutoBitrate(enabled: Boolean)
     external fun nativeSetShowCursor(show: Boolean)
     external fun nativeSetAudioEnabled(enabled: Boolean)
     external fun nativeSetAudioVolume(volume: Float)
@@ -258,6 +261,7 @@ object NativeBridge {
         rx: Int,
         ry: Int,
     )
+    external fun nativeClearGamepads()
 
     external fun nativeGetTelemetryJson(): String
 }

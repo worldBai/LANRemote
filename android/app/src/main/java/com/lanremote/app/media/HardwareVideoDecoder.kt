@@ -105,6 +105,26 @@ class HardwareVideoDecoder {
         droppedFrames = droppedOutputFrames.get(),
     )
 
+    /**
+     * Resets the underlying MediaCodec instance for a silent session reconnect while keeping
+     * the attached Surface alive so the last rendered frame remains visible without flicker.
+     */
+    fun prepareForReconnect() {
+        lock.withLock {
+            releaseCodecLocked()
+            cachedSps = null
+            cachedPps = null
+            cachedVps = null
+            pendingKeyframe = null
+            configuredMaxInputSize = 0
+            synchronized(timingLock) {
+                ptsRing.fill(Long.MIN_VALUE)
+                enqueueNsRing.fill(0L)
+                ptsRingCursor = 0
+            }
+        }
+    }
+
     fun release() {
         lock.withLock {
             releaseCodecLocked()
@@ -475,10 +495,13 @@ class HardwareVideoDecoder {
     private fun configureLocked(width: Int, height: Int, isHevc: Boolean, minInputSize: Int = 0): Boolean {
         val targetSurface = surface ?: return false
         if (!targetSurface.isValid) return false
+        if (width != currentWidth || height != currentHeight || isHevc != currentIsHevc) {
+            configuredMaxInputSize = 0
+        }
         releaseCodecLocked()
 
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val maxInput = maxOf(width * height, 1_048_576, minInputSize)
+        val maxInput = maxOf(width * height, 1_048_576, minInputSize, configuredMaxInputSize)
         val tierNames = listOf("max-oprate+vendor-ll", "max-fps+ll", "low-latency", "standard fallback")
         val candidates = selectDecoderCandidates(mime, width, height)
         for (candidateName in candidates) {

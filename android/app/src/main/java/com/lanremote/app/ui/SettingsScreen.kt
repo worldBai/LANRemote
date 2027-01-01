@@ -114,8 +114,11 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text("${s.bitrateLabel}: ${draftBitrateMbps.toInt()} Mbps", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(8.dp))
+                    ToggleRow(s.autoBitrate, st.autoBitrate) { vm.setAutoBitrate(it) }
+                    Spacer(Modifier.height(4.dp))
+                    val bitrateTitle = if (st.autoBitrate) s.maxBitrateLabel else s.bitrateLabel
+                    Text("$bitrateTitle: ${draftBitrateMbps.toInt()} Mbps", style = MaterialTheme.typography.titleSmall)
                     Slider(
                         value = draftBitrateMbps,
                         onValueChange = { draftBitrateMbps = it },

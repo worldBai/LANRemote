@@ -64,6 +64,15 @@ data class UiStrings(
     val apply: String,
     val incomingFileTitle: String,
     val accept: String,
+    val autoBitrate: String,
+    val maxBitrateLabel: String,
+    val reconnectingStatus: String,
+    val wakeHost: String,
+    val setMac: String,
+    val macDialogTitle: String,
+    val macHint: String,
+    val wolSent: String,
+    val invalidMac: String,
 )
 
 fun stringsFor(lang: UiLang): UiStrings = when (lang) {
@@ -121,6 +130,15 @@ fun stringsFor(lang: UiLang): UiStrings = when (lang) {
         apply = "应用",
         incomingFileTitle = "收到文件传输请求",
         accept = "接收",
+        autoBitrate = "自适应码率",
+        maxBitrateLabel = "最大码率",
+        reconnectingStatus = "连接中断，正在重连",
+        wakeHost = "远程唤醒",
+        setMac = "设置 MAC",
+        macDialogTitle = "配置唤醒 MAC 地址",
+        macHint = "AA:BB:CC:DD:EE:FF",
+        wolSent = "已发送唤醒魔术包",
+        invalidMac = "MAC 地址格式无效",
     )
     UiLang.EN -> UiStrings(
         appTitle = "LANRemote",
@@ -176,6 +194,15 @@ fun stringsFor(lang: UiLang): UiStrings = when (lang) {
         apply = "Apply",
         incomingFileTitle = "Incoming File Offer",
         accept = "Accept",
+        autoBitrate = "Adaptive Bitrate",
+        maxBitrateLabel = "Max Bitrate",
+        reconnectingStatus = "Reconnecting",
+        wakeHost = "Wake Host",
+        setMac = "Set MAC",
+        macDialogTitle = "Wake-on-LAN MAC Address",
+        macHint = "AA:BB:CC:DD:EE:FF",
+        wolSent = "Wake-on-LAN packet sent",
+        invalidMac = "Invalid MAC address",
     )
     UiLang.ZH_HANT -> UiStrings(
         appTitle = "LANRemote",
@@ -231,5 +258,14 @@ fun stringsFor(lang: UiLang): UiStrings = when (lang) {
         apply = "套用",
         incomingFileTitle = "收到檔案傳輸請求",
         accept = "接收",
+        autoBitrate = "自適應位元率",
+        maxBitrateLabel = "最大位元率",
+        reconnectingStatus = "連線中斷，正在重連",
+        wakeHost = "遠端喚醒",
+        setMac = "設定 MAC",
+        macDialogTitle = "設定喚醒 MAC 位址",
+        macHint = "AA:BB:CC:DD:EE:FF",
+        wolSent = "已傳送喚醒魔術封包",
+        invalidMac = "MAC 位址格式無效",
     )
 }

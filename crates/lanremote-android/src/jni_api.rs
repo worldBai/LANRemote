@@ -4,8 +4,9 @@ use jni::objects::{JByteArray, JByteBuffer, JClass, JObject, JObjectArray, JShor
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use lanremote_core::{
-    AppConfig, AuthManager, ClientEvent, ClientOptions, DiscoveredDevice, HostEvent,
-    LanDiscovery, LanRemoteClient, LanRemoteHost, PendingApproval, TlsIdentity,
+    is_fatal_connect_error, send_wol, AppConfig, AuthManager, ClientEvent, ClientOptions,
+    DiscoveredDevice, HostEvent, LanDiscovery, LanRemoteClient, LanRemoteHost, PendingApproval,
+    ReconnectTracker, TlsIdentity,
 };
 use lanremote_protocol::{
     AuthCredentials, GamepadState, InputEvent, KeyEvent, Modifiers, MouseButton, ResolutionMode,
@@ -21,15 +22,81 @@ use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
+struct AndroidSessionSnapshot {
+    server_addr: std::net::SocketAddr,
+    expected_fp: Option<String>,
+    device_id: String,
+    device_name: String,
+    is_password_auth: bool,
+    credentials: AuthCredentials,
+    options: ClientOptions,
+    resolution_req: Option<ResolutionMode>,
+    is_hevc: bool,
+    fps: u32,
+    bitrate_kbps: u32,
+    auto_bitrate: bool,
+    show_cursor: bool,
+    audio_enabled: bool,
+    audio_volume: f32,
+    privacy: Option<(bool, bool)>,
+}
+
+impl AndroidSessionSnapshot {
+    fn current_client_options(&self) -> ClientOptions {
+        ClientOptions {
+            receive_dir: self.options.receive_dir.clone(),
+            clipboard_auto_sync_mb: self.options.clipboard_auto_sync_mb,
+            gpu_pref: self.options.gpu_pref,
+            enable_audio: self.audio_enabled,
+            enable_gamepad: self.options.enable_gamepad,
+            target_fps: self.fps,
+            target_bitrate_kbps: self.bitrate_kbps,
+            auto_bitrate: self.auto_bitrate,
+            show_remote_cursor: self.show_cursor,
+            video_codec: if self.is_hevc {
+                VideoCodec::H265AnnexB
+            } else {
+                VideoCodec::H264AnnexB
+            },
+        }
+    }
+}
+
+impl Clone for AndroidSessionSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            server_addr: self.server_addr,
+            expected_fp: self.expected_fp.clone(),
+            device_id: self.device_id.clone(),
+            device_name: self.device_name.clone(),
+            is_password_auth: self.is_password_auth,
+            credentials: self.credentials.clone(),
+            options: self.current_client_options(),
+            resolution_req: self.resolution_req.clone(),
+            is_hevc: self.is_hevc,
+            fps: self.fps,
+            bitrate_kbps: self.bitrate_kbps,
+            auto_bitrate: self.auto_bitrate,
+            show_cursor: self.show_cursor,
+            audio_enabled: self.audio_enabled,
+            audio_volume: self.audio_volume,
+            privacy: self.privacy,
+        }
+    }
+}
+
 struct CoreState {
     rt: Runtime,
     platform: Arc<AndroidPlatformBackend>,
     config: Mutex<AppConfig>,
+    config_seq: AtomicU64,
+    config_disk_lock: Mutex<u64>,
     identity: TlsIdentity,
     auth: Arc<AuthManager>,
     discovery: Mutex<Option<Arc<LanDiscovery>>>,
     client: Mutex<Option<Arc<LanRemoteClient>>>,
     client_peer: Mutex<Option<(String, Option<String>)>>,
+    session_snapshot: Mutex<Option<AndroidSessionSnapshot>>,
     connect_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     event_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     connect_gen: AtomicU64,
@@ -39,7 +106,200 @@ struct CoreState {
     receive_dir: Mutex<PathBuf>,
 }
 
+fn flush_config_snapshot_serialized(
+    disk_lock: &Mutex<u64>,
+    seq: u64,
+    save_fn: impl FnOnce() -> anyhow::Result<()>,
+) -> bool {
+    let mut disk_seq = disk_lock.lock();
+    if seq <= *disk_seq {
+        // A strictly newer config revision was already persisted while we waited for `disk_lock`.
+        return true;
+    }
+    if save_fn().is_ok() {
+        *disk_seq = seq;
+        true
+    } else {
+        false
+    }
+}
+
+impl CoreState {
+    /// Mutate `AppConfig` inside a brief `self.config.lock()` critical section, release
+    /// `self.config.lock()`, and serialize `AppConfig::save()` (`fsync`) under `config_disk_lock`
+    /// (never nested with `self.config.lock()`).
+    fn update_and_save_config<R>(
+        &self,
+        mutate: impl FnOnce(&mut AppConfig) -> (R, bool),
+    ) -> (R, bool) {
+        let (ret, pending) = {
+            let mut guard = self.config.lock();
+            let (ret, should_save) = mutate(&mut guard);
+            let snap = if should_save {
+                let seq = self.config_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                Some((seq, guard.clone()))
+            } else {
+                None
+            };
+            (ret, snap)
+        };
+        let Some((seq, snapshot)) = pending else {
+            return (ret, false);
+        };
+        let saved =
+            flush_config_snapshot_serialized(&self.config_disk_lock, seq, || snapshot.save());
+        (ret, saved)
+    }
+}
+
 static STATE: OnceLock<CoreState> = OnceLock::new();
+
+fn active_client(st: &CoreState) -> Option<Arc<LanRemoteClient>> {
+    st.client.lock().clone()
+}
+
+fn is_active_session_client(
+    st: &CoreState,
+    expected_gen: u64,
+    client: &Arc<LanRemoteClient>,
+) -> bool {
+    let slot = st.client.lock();
+    st.connect_gen.load(Ordering::SeqCst) == expected_gen
+        && slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, client))
+}
+
+/// Atomically install `new_client` into `st.client` iff `st.connect_gen == expected_gen`.
+fn try_install_active_client(
+    st: &CoreState,
+    expected_gen: u64,
+    new_client: &Arc<LanRemoteClient>,
+) -> Result<Option<Arc<LanRemoteClient>>, ()> {
+    let mut slot = st.client.lock();
+    if st.connect_gen.load(Ordering::SeqCst) != expected_gen {
+        return Err(());
+    }
+    Ok(slot.replace(Arc::clone(new_client)))
+}
+
+/// Atomically bump `st.connect_gen` and remove any active client under `st.client.lock()`.
+fn invalidate_active_client(st: &CoreState) -> (u64, Option<Arc<LanRemoteClient>>) {
+    let mut slot = st.client.lock();
+    let next_gen = st.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    (next_gen, slot.take())
+}
+
+/// Take a slot value iff `connect_gen` still matches `expected_gen`.
+fn take_slot_if_gen<T>(
+    slot: &Mutex<Option<T>>,
+    connect_gen: &AtomicU64,
+    expected_gen: u64,
+) -> Option<T> {
+    let mut guard = slot.lock();
+    if connect_gen.load(Ordering::SeqCst) != expected_gen {
+        return None;
+    }
+    guard.take()
+}
+
+/// Install a task handle iff `connect_gen` still matches `expected_gen`,
+/// aborting any replaced handle (or the incoming handle if superseded).
+fn install_task_if_gen(
+    slot: &Mutex<Option<tokio::task::JoinHandle<()>>>,
+    connect_gen: &AtomicU64,
+    expected_gen: u64,
+    task: tokio::task::JoinHandle<()>,
+) -> bool {
+    let mut guard = slot.lock();
+    if connect_gen.load(Ordering::SeqCst) == expected_gen {
+        if let Some(prev) = guard.replace(task) {
+            prev.abort();
+        }
+        true
+    } else {
+        task.abort();
+        false
+    }
+}
+
+/// Release tasks, peer/snapshot metadata, and gamepads for an invalidated generation,
+/// skipping any slot or side effect superseded by a newer connection generation.
+/// `old_client` is always disconnected because `invalidate_active_client` already popped it.
+fn cleanup_invalidated_session(
+    st: &CoreState,
+    my_gen: u64,
+    old_client: Option<Arc<LanRemoteClient>>,
+) {
+    if let Some(task) = take_slot_if_gen(&st.connect_task, &st.connect_gen, my_gen) {
+        task.abort();
+    }
+    if let Some(ev_task) = take_slot_if_gen(&st.event_task, &st.connect_gen, my_gen) {
+        ev_task.abort();
+    }
+    if let Some(client) = old_client {
+        client.disconnect();
+    }
+    let _ = take_slot_if_gen(&st.client_peer, &st.connect_gen, my_gen);
+    let _ = take_slot_if_gen(&st.session_snapshot, &st.connect_gen, my_gen);
+    // Avoid clearing gamepads registered by a superseding connection generation.
+    if st.connect_gen.load(Ordering::SeqCst) == my_gen {
+        let _ = st.platform.clear_all_gamepads();
+    }
+}
+
+/// Copy only user-editable settings from `new_cfg` into `guard`, preserving
+/// Rust-owned `saved_peers`, `unattended_password_hash`, and immutable `device_id`.
+fn apply_settings_patch(guard: &mut AppConfig, new_cfg: AppConfig) {
+    guard.device_name = new_cfg.device_name;
+    guard.listen_port = if new_cfg.listen_port == 0 {
+        lanremote_protocol::DEFAULT_PORT
+    } else {
+        new_cfg.listen_port
+    };
+    guard.enable_pin_auth = new_cfg.enable_pin_auth;
+    guard.auto_privacy_on_connect = new_cfg.auto_privacy_on_connect;
+    guard.clipboard_auto_sync_mb = new_cfg.clipboard_auto_sync_mb;
+    guard.receive_dir = new_cfg.receive_dir;
+    guard.default_fps = new_cfg.default_fps;
+    guard.default_bitrate_kbps = new_cfg.default_bitrate_kbps;
+    guard.auto_bitrate = new_cfg.auto_bitrate;
+    guard.dark_mode = new_cfg.dark_mode;
+    guard.language = new_cfg.language;
+    guard.gpu_preference = new_cfg.gpu_preference;
+    guard.nvenc = new_cfg.nvenc;
+    guard.video_codec = new_cfg.video_codec;
+    guard.enable_audio = new_cfg.enable_audio;
+    guard.enable_gamepad = new_cfg.enable_gamepad;
+    guard.fps_mouse_sensitivity = new_cfg.fps_mouse_sensitivity;
+    guard.remote_cursor_mode = new_cfg.remote_cursor_mode;
+    guard.sync_host_resolution = new_cfg.sync_host_resolution;
+    guard.disconnect_hotkey = new_cfg.disconnect_hotkey;
+    guard.privacy_display_mode = new_cfg.privacy_display_mode;
+}
+
+/// Clear active session state iff `st.connect_gen == expected_gen`.
+fn clear_session_if_gen(st: &CoreState, expected_gen: u64) -> bool {
+    {
+        let mut slot = st.client.lock();
+        if st.connect_gen.load(Ordering::SeqCst) != expected_gen {
+            return false;
+        }
+        *slot = None;
+    }
+    {
+        let mut peer_slot = st.client_peer.lock();
+        if st.connect_gen.load(Ordering::SeqCst) == expected_gen {
+            *peer_slot = None;
+        }
+    }
+    {
+        let mut snap_slot = st.session_snapshot.lock();
+        if st.connect_gen.load(Ordering::SeqCst) == expected_gen {
+            *snap_slot = None;
+        }
+    }
+    let _ = st.platform.clear_all_gamepads();
+    true
+}
 
 #[derive(Serialize)]
 struct DiscoveredDto {
@@ -52,6 +312,7 @@ struct DiscoveredDto {
     fingerprint: String,
     auth_modes: String,
     resolution: String,
+    mac_addr: Option<String>,
 }
 
 impl From<DiscoveredDevice> for DiscoveredDto {
@@ -67,6 +328,7 @@ impl From<DiscoveredDevice> for DiscoveredDto {
             fingerprint: d.fingerprint,
             auth_modes: d.auth_modes,
             resolution: d.resolution,
+            mac_addr: d.mac_addr,
         }
     }
 }
@@ -190,11 +452,14 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeInit(
         rt,
         platform: Arc::new(AndroidPlatformBackend::new()),
         config: Mutex::new(cfg),
+        config_seq: AtomicU64::new(0),
+        config_disk_lock: Mutex::new(0),
         identity,
         auth,
         discovery: Mutex::new(None),
         client: Mutex::new(None),
         client_peer: Mutex::new(None),
+        session_snapshot: Mutex::new(None),
         connect_task: Mutex::new(None),
         event_task: Mutex::new(None),
         connect_gen: AtomicU64::new(0),
@@ -227,24 +492,16 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSaveConf
 ) -> jboolean {
     let Some(st) = STATE.get() else { return 0 };
     let raw = jstr_to_string(&mut env, &config_json);
-    let Ok(mut new_cfg) = serde_json::from_str::<AppConfig>(&raw) else {
+    let Ok(new_cfg) = serde_json::from_str::<AppConfig>(&raw) else {
         return 0;
     };
-    // Preserve server-owned password hash and saved_peers if omitted/unchanged unexpectedly.
-    {
-        let mut guard = st.config.lock();
-        if new_cfg.listen_port == 0 {
-            new_cfg.listen_port = lanremote_protocol::DEFAULT_PORT;
-        }
-        if new_cfg.unattended_password_hash.is_none() {
-            new_cfg.unattended_password_hash = guard.unattended_password_hash.clone();
-        }
-        if new_cfg.saved_peers.is_empty() && !guard.saved_peers.is_empty() {
-            new_cfg.saved_peers = guard.saved_peers.clone();
-        }
-        *guard = new_cfg.clone();
-    }
-    u8::from(new_cfg.save().is_ok())
+    // Patch only user-editable settings so concurrent Rust updates to `saved_peers`
+    // or `unattended_password_hash` are never overwritten by a stale Kotlin snapshot.
+    let (_, saved) = st.update_and_save_config(|guard| {
+        apply_settings_patch(guard, new_cfg);
+        ((), true)
+    });
+    u8::from(saved)
 }
 
 #[no_mangle]
@@ -261,9 +518,11 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetUnatt
     let Ok(hash) = st.auth.set_password(Some(&pwd)) else {
         return 0;
     };
-    let mut cfg = st.config.lock();
-    cfg.unattended_password_hash = hash;
-    u8::from(cfg.save().is_ok())
+    let (_, saved) = st.update_and_save_config(|cfg| {
+        cfg.unattended_password_hash = hash;
+        ((), true)
+    });
+    u8::from(saved)
 }
 
 #[no_mangle]
@@ -273,9 +532,11 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeClearUna
 ) -> jboolean {
     let Some(st) = STATE.get() else { return 0 };
     let _ = st.auth.set_password(None);
-    let mut cfg = st.config.lock();
-    cfg.unattended_password_hash = None;
-    u8::from(cfg.save().is_ok())
+    let (_, saved) = st.update_and_save_config(|cfg| {
+        cfg.unattended_password_hash = None;
+        ((), true)
+    });
+    u8::from(saved)
 }
 
 #[no_mangle]
@@ -302,14 +563,28 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetSaved
     to_jstring(&mut env, &pwd)
 }
 
+fn sync_discovered_macs(st: &CoreState, list: &[DiscoveredDto]) {
+    let _ = st.update_and_save_config(|cfg| {
+        let mut updated = false;
+        for d in list {
+            if let Some(mac) = d.mac_addr.as_deref() {
+                let fp = normalize_fingerprint(&d.fingerprint);
+                if cfg.sync_discovered_mac(&d.endpoint, fp.as_deref(), mac) {
+                    updated = true;
+                }
+            }
+        }
+        ((), updated)
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStartDiscovery(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
     let Some(st) = STATE.get() else { return 0 };
-    let mut guard = st.discovery.lock();
-    if guard.is_some() {
+    if st.discovery.lock().is_some() {
         return JNI_TRUE;
     }
     let dev_id = st.config.lock().device_id.clone();
@@ -317,13 +592,22 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStartDis
         return 0;
     };
     let disc = Arc::new(disc);
-    let mut rx = disc.subscribe();
-    *guard = Some(Arc::clone(&disc));
-    drop(guard);
+    let mut rx = {
+        let mut guard = st.discovery.lock();
+        if guard.is_some() {
+            return JNI_TRUE;
+        }
+        let rx = disc.subscribe();
+        *guard = Some(Arc::clone(&disc));
+        rx
+    };
 
     st.rt.spawn(async move {
         while let Ok(devices) = rx.recv().await {
             let list: Vec<DiscoveredDto> = devices.into_iter().map(Into::into).collect();
+            if let Some(st_ref) = STATE.get() {
+                sync_discovered_macs(st_ref, &list);
+            }
             let ev = json!({
                 "type": "discovered",
                 "devices": list,
@@ -342,6 +626,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetDisco
     let Some(st) = STATE.get() else {
         return to_jstring(&mut env, "[]");
     };
+    // Keep getter read-only; background discovery task in `nativeStartDiscovery` syncs MACs off UI thread.
     let list: Vec<DiscoveredDto> = st
         .discovery
         .lock()
@@ -350,6 +635,43 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetDisco
         .unwrap_or_default();
     let s = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
     to_jstring(&mut env, &s)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeWakePeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    mac_addr: JString,
+    endpoint: JString,
+) -> jboolean {
+    let mac = jstr_to_string(&mut env, &mac_addr);
+    let ep = jstr_to_string(&mut env, &endpoint);
+    let ep_trimmed = ep.trim();
+    u8::from(
+        send_wol(
+            &mac,
+            (!ep_trimmed.is_empty()).then_some(ep_trimmed),
+            None,
+        )
+        .is_ok(),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetSavedPeerMac(
+    mut env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    mac_addr: JString,
+) -> jboolean {
+    let Some(st) = STATE.get() else { return 0 };
+    let ep = jstr_to_string(&mut env, &endpoint);
+    let mac = jstr_to_string(&mut env, &mac_addr);
+    let (changed, saved) = st.update_and_save_config(|cfg| {
+        let ok = matches!(cfg.set_saved_peer_mac(&ep, None, Some(&mac)), Ok(true));
+        (ok, ok)
+    });
+    u8::from(changed && saved)
 }
 
 #[no_mangle]
@@ -510,7 +832,8 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeStopHost
     _class: JClass,
 ) {
     if let Some(st) = STATE.get() {
-        if let Some(host) = st.host.lock().take() {
+        let host_opt = st.host.lock().take();
+        if let Some(host) = host_opt {
             host.stop();
         }
         *st.host_connected_client.lock() = None;
@@ -527,14 +850,16 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetHostS
     let Some(st) = STATE.get() else {
         return to_jstring(&mut env, "{}");
     };
-    let payload = if let Some(host) = st.host.lock().as_ref() {
+    let host_opt = st.host.lock().clone();
+    let payload = if let Some(host) = host_opt.as_ref() {
+        let connected_client = st.host_connected_client.lock().clone();
         json!({
             "running": true,
             "port": host.local_port(),
             "ips": lanremote_core::list_local_lan_ips(),
             "fingerprint": lanremote_core::tls::short_fingerprint(host.fingerprint()),
             "pin": st.auth.current_pin(),
-            "connected_client": st.host_connected_client.lock().clone(),
+            "connected_client": connected_client,
         })
     } else {
         json!({
@@ -551,7 +876,8 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeDisconne
     _class: JClass,
 ) {
     if let Some(st) = STATE.get() {
-        if let Some(host) = st.host.lock().as_ref() {
+        let host_opt = st.host.lock().clone();
+        if let Some(host) = host_opt {
             let _ = host.disconnect_client("被控端已退出控制");
         }
     }
@@ -578,7 +904,8 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeRespondA
 ) {
     let Some(st) = STATE.get() else { return };
     let key = jstr_to_string(&mut env, &id);
-    if let Some(req) = st.pending_approvals.lock().remove(&key) {
+    let req_opt = st.pending_approvals.lock().remove(&key);
+    if let Some(req) = req_opt {
         let _ = req.respond.send(approve != 0);
     }
 }
@@ -724,8 +1051,9 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
     let canonical_ep = addr.to_string();
     let fp_opt = normalize_fingerprint(&fp_str);
 
+    let is_password_auth = mode == "password";
     let cfg = st.config.lock().clone();
-    let creds = if mode == "password" {
+    let creds = if is_password_auth {
         AuthCredentials::Password {
             password: sec.clone(),
             client_name: cfg.device_name.clone(),
@@ -737,28 +1065,54 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
         }
     };
 
+    let receive_dir = st.receive_dir.lock().clone();
     let options = ClientOptions {
-        receive_dir: st.receive_dir.lock().clone(),
+        receive_dir: receive_dir.clone(),
         clipboard_auto_sync_mb: cfg.clipboard_auto_sync_mb,
         gpu_pref: cfg.gpu_preference,
         enable_audio: cfg.enable_audio,
         enable_gamepad: cfg.enable_gamepad,
         target_fps: cfg.default_fps,
         target_bitrate_kbps: cfg.default_bitrate_kbps,
+        auto_bitrate: cfg.auto_bitrate,
+        show_remote_cursor: cfg.remote_cursor_mode,
+        video_codec: cfg.video_codec,
+    };
+    let snapshot_options = ClientOptions {
+        receive_dir,
+        clipboard_auto_sync_mb: cfg.clipboard_auto_sync_mb,
+        gpu_pref: cfg.gpu_preference,
+        enable_audio: cfg.enable_audio,
+        enable_gamepad: cfg.enable_gamepad,
+        target_fps: cfg.default_fps,
+        target_bitrate_kbps: cfg.default_bitrate_kbps,
+        auto_bitrate: cfg.auto_bitrate,
         show_remote_cursor: cfg.remote_cursor_mode,
         video_codec: cfg.video_codec,
     };
     let plat = Arc::clone(&st.platform);
     let dev_id = cfg.device_id.clone();
     let dev_name = cfg.device_name.clone();
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ClientEvent>();
+    let snapshot_dev_id = dev_id.clone();
+    let snapshot_dev_name = dev_name.clone();
+    let snapshot_creds = creds.clone();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<ClientEvent>();
     let ep_for_save = canonical_ep.clone();
     let fp_for_save = fp_opt.clone();
 
-    let my_gen = st.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some(prev) = st.connect_task.lock().take() {
+    let (my_gen, prev_client) = invalidate_active_client(st);
+    if let Some(prev) = take_slot_if_gen(&st.connect_task, &st.connect_gen, my_gen) {
         prev.abort();
     }
+    if let Some(prev) = take_slot_if_gen(&st.event_task, &st.connect_gen, my_gen) {
+        prev.abort();
+    }
+    if let Some(old) = prev_client {
+        old.disconnect();
+    }
+    let _ = take_slot_if_gen(&st.client_peer, &st.connect_gen, my_gen);
+    let _ = take_slot_if_gen(&st.session_snapshot, &st.connect_gen, my_gen);
+
     let task = st.rt.spawn(async move {
         let Some(st_ref) = STATE.get() else { return };
         match LanRemoteClient::connect(
@@ -775,31 +1129,76 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
         .await
         {
             Ok(client) => {
-                if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
-                    client.disconnect();
-                    return;
-                }
-                let resolved_fp = client.peer_fingerprint().or(fp_for_save);
-                if let Some(old_ev) = st_ref.event_task.lock().take() {
-                    old_ev.abort();
-                }
-                if let Some(old) = st_ref.client.lock().take() {
+                let mut resolved_fp = client.peer_fingerprint().or(fp_for_save);
+                let mut client_arc = Arc::new(client);
+                let prev_installed = match try_install_active_client(st_ref, my_gen, &client_arc) {
+                    Ok(prev) => prev,
+                    Err(()) => {
+                        client_arc.disconnect();
+                        return;
+                    }
+                };
+                // Disconnect the replaced client immediately because `try_install_active_client`
+                // already popped it from `st_ref.client` before any later early return.
+                if let Some(old) = prev_installed {
                     old.disconnect();
                 }
-                *st_ref.client_peer.lock() = Some((ep_for_save.clone(), resolved_fp.clone()));
-                if mode == "password" && remember && !sec.is_empty() {
-                    let mut c = st_ref.config.lock();
-                    let _ = c.upsert_saved_peer(
-                        ep_for_save.clone(),
-                        ep_for_save.clone(),
-                        "unknown".into(),
-                        resolved_fp.clone(),
-                        Some(Some(&sec)),
-                    );
-                    let _ = c.save();
+                if let Some(ev) = take_slot_if_gen(&st_ref.event_task, &st_ref.connect_gen, my_gen)
+                {
+                    ev.abort();
                 }
-                let client_arc = Arc::new(client);
-                *st_ref.client.lock() = Some(Arc::clone(&client_arc));
+                if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                {
+                    let mut peer_slot = st_ref.client_peer.lock();
+                    if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    *peer_slot = Some((ep_for_save.clone(), resolved_fp.clone()));
+                }
+                {
+                    let mut snap_slot = st_ref.session_snapshot.lock();
+                    if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    *snap_slot = Some(AndroidSessionSnapshot {
+                        server_addr: addr,
+                        expected_fp: resolved_fp.clone(),
+                        device_id: snapshot_dev_id,
+                        device_name: snapshot_dev_name,
+                        is_password_auth,
+                        credentials: snapshot_creds,
+                        options: snapshot_options,
+                        resolution_req: None,
+                        is_hevc: cfg.video_codec == VideoCodec::H265AnnexB,
+                        fps: cfg.default_fps,
+                        bitrate_kbps: cfg.default_bitrate_kbps,
+                        auto_bitrate: cfg.auto_bitrate,
+                        show_cursor: cfg.remote_cursor_mode,
+                        audio_enabled: cfg.enable_audio,
+                        audio_volume: 1.0,
+                        privacy: None,
+                    });
+                }
+                if is_password_auth && remember && !sec.is_empty() {
+                    let _ = st_ref.update_and_save_config(|c| {
+                        let _ = c.upsert_saved_peer(
+                            ep_for_save.clone(),
+                            ep_for_save.clone(),
+                            "unknown".into(),
+                            resolved_fp.clone(),
+                            Some(Some(&sec)),
+                        );
+                        ((), true)
+                    });
+                }
+                // Re-verify generation after any `save()` (`fsync`) so a concurrent cancel/disconnect
+                // cannot emit a stale `"connected"` event or install a ghost event loop.
+                if !is_active_session_client(st_ref, my_gen, &client_arc) {
+                    return;
+                }
+                let mut ev_rx = ev_rx;
                 emit_event_json(
                     &json!({
                         "type": "connected",
@@ -809,133 +1208,423 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
                 );
                 let ev_handle = st_ref.rt.spawn(async move {
                     let Some(st_ev) = STATE.get() else { return };
-                    while let Some(ev) = ev_rx.recv().await {
-                        match ev {
-                            ClientEvent::SessionReady {
-                                host_info,
-                                displays,
-                                active_display_id,
-                                privacy_active,
-                                width,
-                                height,
-                            } => {
-                                {
-                                    let mut c = st_ev.config.lock();
-                                    let _ = c.upsert_saved_peer(
-                                        host_info.device_name.clone(),
-                                        ep_for_save.clone(),
-                                        host_info.os.clone(),
-                                        resolved_fp.clone(),
-                                        None,
-                                    );
-                                    let _ = c.save();
-                                }
-                                emit_event_json(
-                                    &json!({
-                                        "type": "session_ready",
-                                        "host_name": host_info.device_name,
-                                        "host_os": host_info.os,
-                                        "encoder_name": host_info.encoder_name,
-                                        "displays": displays,
-                                        "active_display_id": active_display_id,
-                                        "privacy_active": privacy_active,
-                                        "width": width,
-                                        "height": height,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            ClientEvent::ResolutionApplied {
-                                width,
-                                height,
-                                host_mode_changed,
-                            } => {
-                                emit_event_json(
-                                    &json!({
-                                        "type": "resolution_applied",
-                                        "width": width,
-                                        "height": height,
-                                        "host_mode_changed": host_mode_changed,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            ClientEvent::PrivacyStateChanged { enabled, .. } => {
-                                emit_event_json(
-                                    &json!({
-                                        "type": "privacy_changed",
-                                        "enabled": enabled,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            ClientEvent::ClipboardNotice(msg) => {
-                                emit_event_json(&json!({ "type": "notice", "message": msg }).to_string());
-                            }
-                            ClientEvent::LargeFileOffer(offer) => {
-                                emit_event_json(
-                                    &json!({
-                                        "type": "file_offer",
-                                        "transfer_id": offer.transfer_id,
-                                        "count": offer.entries.len(),
-                                        "total_bytes": offer.total_bytes,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            ClientEvent::TransferProgress(p) => {
-                                emit_event_json(
-                                    &json!({
-                                        "type": "transfer_progress",
-                                        "transfer_id": p.transfer_id,
-                                        "direction": format!("{:?}", p.direction),
-                                        "current_file": p.current_file,
-                                        "bytes_done": p.bytes_done,
-                                        "total_bytes": p.total_bytes,
-                                        "finished": p.finished,
-                                        "error": p.error,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            ClientEvent::GamepadStatus { supported, message } => {
-                                emit_event_json(
-                                    &json!({
-                                        "type": "gamepad_status",
-                                        "supported": supported,
-                                        "message": message,
-                                    })
-                                    .to_string(),
-                                );
-                            }
-                            ClientEvent::Disconnected(reason) => {
-                                let is_current = {
-                                    let mut slot = st_ev.client.lock();
-                                    let matches = slot
-                                        .as_ref()
-                                        .is_some_and(|cur| Arc::ptr_eq(cur, &client_arc));
-                                    if matches {
-                                        *slot = None;
+                    'session_loop: loop {
+                        while let Some(ev) = ev_rx.recv().await {
+                            match ev {
+                                ClientEvent::SessionReady {
+                                    host_info,
+                                    displays,
+                                    active_display_id,
+                                    privacy_active,
+                                    width,
+                                    height,
+                                } => {
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
                                     }
-                                    matches
-                                };
-                                if is_current {
-                                    *st_ev.client_peer.lock() = None;
-                                    st_ev.platform.clear_gamepad(0);
+                                    let discovered = st_ev
+                                        .discovery
+                                        .lock()
+                                        .as_ref()
+                                        .map(|d| d.list_devices())
+                                        .unwrap_or_default();
+                                    let host_name_save = host_info.device_name.clone();
+                                    let host_os_save = host_info.os.clone();
+                                    let ep_save = ep_for_save.clone();
+                                    let fp_save = resolved_fp.clone();
+                                    let _ = st_ev.update_and_save_config(|c| {
+                                        let _ = c.upsert_saved_peer(
+                                            host_name_save,
+                                            ep_save,
+                                            host_os_save,
+                                            fp_save,
+                                            None,
+                                        );
+                                        for d in discovered {
+                                            if let Some(mac) = d.mac_addr.as_deref() {
+                                                let dfp = normalize_fingerprint(&d.fingerprint);
+                                                let _ = c.sync_discovered_mac(
+                                                    &d.endpoint(),
+                                                    dfp.as_deref(),
+                                                    mac,
+                                                );
+                                            }
+                                        }
+                                        ((), true)
+                                    });
+                                    // Re-verify `connect_gen == my_gen` and active `Arc` pointer
+                                    // after `save()` (`fsync`) before emitting `session_ready`.
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
                                     emit_event_json(
                                         &json!({
-                                            "type": "disconnected",
-                                            "reason": reason,
+                                            "type": "session_ready",
+                                            "host_name": host_info.device_name,
+                                            "host_os": host_info.os,
+                                            "encoder_name": host_info.encoder_name,
+                                            "displays": displays,
+                                            "active_display_id": active_display_id,
+                                            "privacy_active": privacy_active,
+                                            "width": width,
+                                            "height": height,
                                         })
                                         .to_string(),
                                     );
                                 }
-                                break;
+                                ClientEvent::ResolutionApplied {
+                                    width,
+                                    height,
+                                    host_mode_changed,
+                                } => {
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
+                                    emit_event_json(
+                                        &json!({
+                                            "type": "resolution_applied",
+                                            "width": width,
+                                            "height": height,
+                                            "host_mode_changed": host_mode_changed,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                ClientEvent::PrivacyStateChanged { enabled, .. } => {
+                                    {
+                                        let mut snap_guard = st_ev.session_snapshot.lock();
+                                        if st_ev.connect_gen.load(Ordering::SeqCst) != my_gen {
+                                            break 'session_loop;
+                                        }
+                                        if !enabled {
+                                            if let Some(snap) = snap_guard.as_mut() {
+                                                if snap.privacy.is_some_and(|(on, _)| on) {
+                                                    snap.privacy = Some((false, false));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
+                                    emit_event_json(
+                                        &json!({
+                                            "type": "privacy_changed",
+                                            "enabled": enabled,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                ClientEvent::ClipboardNotice(msg) => {
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
+                                    emit_event_json(
+                                        &json!({ "type": "notice", "message": msg }).to_string(),
+                                    );
+                                }
+                                ClientEvent::LargeFileOffer(offer) => {
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
+                                    emit_event_json(
+                                        &json!({
+                                            "type": "file_offer",
+                                            "transfer_id": offer.transfer_id,
+                                            "count": offer.entries.len(),
+                                            "total_bytes": offer.total_bytes,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                ClientEvent::TransferProgress(p) => {
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
+                                    emit_event_json(
+                                        &json!({
+                                            "type": "transfer_progress",
+                                            "transfer_id": p.transfer_id,
+                                            "direction": format!("{:?}", p.direction),
+                                            "current_file": p.current_file,
+                                            "bytes_done": p.bytes_done,
+                                            "total_bytes": p.total_bytes,
+                                            "finished": p.finished,
+                                            "error": p.error,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                ClientEvent::GamepadStatus { supported, message } => {
+                                    if !is_active_session_client(st_ev, my_gen, &client_arc) {
+                                        break 'session_loop;
+                                    }
+                                    emit_event_json(
+                                        &json!({
+                                            "type": "gamepad_status",
+                                            "supported": supported,
+                                            "message": message,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                ClientEvent::Disconnected(reason) => {
+                                    let is_current = {
+                                        let mut slot = st_ev.client.lock();
+                                        let matches = slot
+                                            .as_ref()
+                                            .is_some_and(|cur| Arc::ptr_eq(cur, &client_arc))
+                                            && st_ev.connect_gen.load(Ordering::SeqCst) == my_gen;
+                                        if matches {
+                                            *slot = None;
+                                        }
+                                        matches
+                                    };
+                                    let disc_kind = client_arc.disconnect_reason();
+                                    client_arc.disconnect();
+                                    if !is_current {
+                                        break 'session_loop;
+                                    }
+                                    let _ = st_ev.platform.clear_all_gamepads();
+
+                                    let can_reconnect = st_ev
+                                        .session_snapshot
+                                        .lock()
+                                        .as_ref()
+                                        .is_some_and(|snap| {
+                                            disc_kind.allows_auto_reconnect(snap.is_password_auth)
+                                        });
+
+                                    if !can_reconnect {
+                                        if clear_session_if_gen(st_ev, my_gen) {
+                                            emit_event_json(
+                                                &json!({
+                                                    "type": "disconnected",
+                                                    "reason": reason,
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
+                                        break 'session_loop;
+                                    }
+
+                                    let mut tracker = ReconnectTracker::default();
+                                    let mut last_err = reason;
+                                    loop {
+                                        if st_ev.connect_gen.load(Ordering::SeqCst) != my_gen {
+                                            break 'session_loop;
+                                        }
+                                        let attempt = tracker.attempt() + 1;
+                                        let remaining_secs = tracker.remaining_secs();
+                                        let Some(delay) = tracker.next_delay() else {
+                                            if clear_session_if_gen(st_ev, my_gen) {
+                                                emit_event_json(
+                                                    &json!({
+                                                        "type": "disconnected",
+                                                        "reason": last_err,
+                                                    })
+                                                    .to_string(),
+                                                );
+                                            }
+                                            break 'session_loop;
+                                        };
+
+                                        emit_event_json(
+                                            &json!({
+                                                "type": "reconnecting",
+                                                "attempt": attempt,
+                                                "remaining_secs": remaining_secs,
+                                            })
+                                            .to_string(),
+                                        );
+
+                                        if !delay.is_zero() {
+                                            tokio::time::sleep(delay).await;
+                                        }
+                                        if st_ev.connect_gen.load(Ordering::SeqCst) != my_gen {
+                                            break 'session_loop;
+                                        }
+
+                                        let Some(snap) = st_ev.session_snapshot.lock().clone()
+                                        else {
+                                            break 'session_loop;
+                                        };
+                                        let (new_ev_tx, new_ev_rx) =
+                                            mpsc::unbounded_channel::<ClientEvent>();
+                                        match LanRemoteClient::connect_for_reconnect(
+                                            snap.server_addr,
+                                            snap.expected_fp.clone(),
+                                            snap.device_id.clone(),
+                                            snap.device_name.clone(),
+                                            snap.credentials.clone(),
+                                            snap.current_client_options(),
+                                            Arc::clone(&st_ev.platform)
+                                                as Arc<dyn lanremote_platform::PlatformBackend>,
+                                            new_ev_tx,
+                                            None,
+                                        )
+                                        .await
+                                        {
+                                            Ok(new_client) => {
+                                                let new_arc = Arc::new(new_client);
+                                                let prev_reconnect = match try_install_active_client(
+                                                    st_ev, my_gen, &new_arc,
+                                                ) {
+                                                    Ok(prev) => prev,
+                                                    Err(()) => {
+                                                        new_arc.disconnect();
+                                                        break 'session_loop;
+                                                    }
+                                                };
+                                                if let Some(old) = prev_reconnect {
+                                                    old.disconnect();
+                                                }
+                                                let observed_fp = new_arc.peer_fingerprint();
+                                                if let Some(fp) = &observed_fp {
+                                                    resolved_fp = Some(fp.clone());
+                                                }
+                                                let latest_snap = {
+                                                    let mut snap_slot =
+                                                        st_ev.session_snapshot.lock();
+                                                    if st_ev.connect_gen.load(Ordering::SeqCst)
+                                                        != my_gen
+                                                    {
+                                                        break 'session_loop;
+                                                    }
+                                                    if let (Some(fp), Some(s)) =
+                                                        (observed_fp, snap_slot.as_mut())
+                                                    {
+                                                        if s.expected_fp.is_none() {
+                                                            s.expected_fp = Some(fp);
+                                                        }
+                                                    }
+                                                    let Some(cloned) = snap_slot.clone() else {
+                                                        break 'session_loop;
+                                                    };
+                                                    cloned
+                                                };
+                                                {
+                                                    let mut peer_slot = st_ev.client_peer.lock();
+                                                    if st_ev.connect_gen.load(Ordering::SeqCst)
+                                                        != my_gen
+                                                    {
+                                                        break 'session_loop;
+                                                    }
+                                                    *peer_slot = Some((
+                                                        ep_for_save.clone(),
+                                                        resolved_fp.clone(),
+                                                    ));
+                                                }
+                                                if !is_active_session_client(
+                                                    st_ev, my_gen, &new_arc,
+                                                ) {
+                                                    break 'session_loop;
+                                                }
+
+                                                if let Some(req) = latest_snap.resolution_req {
+                                                    new_arc.set_resolution(req);
+                                                }
+                                                if latest_snap.is_hevc != snap.is_hevc {
+                                                    new_arc.set_video_codec(
+                                                        if latest_snap.is_hevc {
+                                                            VideoCodec::H265AnnexB
+                                                        } else {
+                                                            VideoCodec::H264AnnexB
+                                                        },
+                                                    );
+                                                }
+                                                if latest_snap.fps != snap.fps {
+                                                    new_arc.set_fps(latest_snap.fps);
+                                                }
+                                                if latest_snap.bitrate_kbps != snap.bitrate_kbps {
+                                                    new_arc.set_bitrate(latest_snap.bitrate_kbps);
+                                                }
+                                                if latest_snap.auto_bitrate != snap.auto_bitrate {
+                                                    new_arc
+                                                        .set_auto_bitrate(latest_snap.auto_bitrate);
+                                                }
+                                                if latest_snap.show_cursor != snap.show_cursor {
+                                                    new_arc.set_show_remote_cursor(
+                                                        latest_snap.show_cursor,
+                                                    );
+                                                }
+                                                if latest_snap.audio_enabled != snap.audio_enabled {
+                                                    new_arc.set_audio_enabled(
+                                                        latest_snap.audio_enabled,
+                                                    );
+                                                }
+                                                new_arc.set_audio_volume(latest_snap.audio_volume);
+                                                if let Some((priv_on, block_local)) =
+                                                    latest_snap.privacy
+                                                {
+                                                    new_arc
+                                                        .set_privacy_blackout(priv_on, block_local);
+                                                }
+                                                new_arc.request_keyframe();
+
+                                                emit_event_json(
+                                                    &json!({ "type": "reconnected" }).to_string(),
+                                                );
+
+                                                client_arc = new_arc;
+                                                ev_rx = new_ev_rx;
+                                                continue 'session_loop;
+                                            }
+                                            Err(err) => {
+                                                if st_ev.connect_gen.load(Ordering::SeqCst)
+                                                    != my_gen
+                                                {
+                                                    break 'session_loop;
+                                                }
+                                                last_err = format!("{err:#}");
+                                                if is_fatal_connect_error(&err) {
+                                                    if clear_session_if_gen(st_ev, my_gen) {
+                                                        emit_event_json(
+                                                            &json!({
+                                                                "type": "disconnected",
+                                                                "reason": last_err,
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                    }
+                                                    break 'session_loop;
+                                                }
+                                                if let Some(wait) =
+                                                    lanremote_core::rate_limit_retry_after(&err)
+                                                {
+                                                    if wait >= tracker.remaining() {
+                                                        if clear_session_if_gen(st_ev, my_gen) {
+                                                            emit_event_json(
+                                                                &json!({
+                                                                    "type": "disconnected",
+                                                                    "reason": last_err,
+                                                                })
+                                                                .to_string(),
+                                                            );
+                                                        }
+                                                        break 'session_loop;
+                                                    }
+                                                    tokio::time::sleep(wait).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
+                        break 'session_loop;
                     }
                 });
-                *st_ref.event_task.lock() = Some(ev_handle);
+                {
+                    let mut ev_slot = st_ref.event_task.lock();
+                    if st_ref.connect_gen.load(Ordering::SeqCst) == my_gen {
+                        if let Some(prev) = ev_slot.replace(ev_handle) {
+                            prev.abort();
+                        }
+                    } else {
+                        ev_handle.abort();
+                    }
+                }
             }
             Err(e) => {
                 if st_ref.connect_gen.load(Ordering::SeqCst) != my_gen {
@@ -952,7 +1641,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeConnect(
             }
         }
     });
-    *st.connect_task.lock() = Some(task);
+    install_task_if_gen(&st.connect_task, &st.connect_gen, my_gen, task);
 }
 
 #[no_mangle]
@@ -961,10 +1650,8 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeCancelCo
     _class: JClass,
 ) {
     if let Some(st) = STATE.get() {
-        st.connect_gen.fetch_add(1, Ordering::SeqCst);
-        if let Some(task) = st.connect_task.lock().take() {
-            task.abort();
-        }
+        let (my_gen, old_client) = invalidate_active_client(st);
+        cleanup_invalidated_session(st, my_gen, old_client);
     }
 }
 
@@ -976,12 +1663,11 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeRemoveSa
 ) -> jboolean {
     let Some(st) = STATE.get() else { return 0 };
     let ep = jstr_to_string(&mut env, &endpoint);
-    let mut cfg = st.config.lock();
-    if cfg.remove_saved_peer(&ep) {
-        u8::from(cfg.save().is_ok())
-    } else {
-        0
-    }
+    let (removed, saved) = st.update_and_save_config(|cfg| {
+        let ok = cfg.remove_saved_peer(&ep);
+        (ok, ok)
+    });
+    u8::from(removed && saved)
 }
 
 #[no_mangle]
@@ -990,18 +1676,8 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeDisconne
     _class: JClass,
 ) {
     if let Some(st) = STATE.get() {
-        st.connect_gen.fetch_add(1, Ordering::SeqCst);
-        if let Some(task) = st.connect_task.lock().take() {
-            task.abort();
-        }
-        if let Some(ev_task) = st.event_task.lock().take() {
-            ev_task.abort();
-        }
-        if let Some(client) = st.client.lock().take() {
-            client.disconnect();
-        }
-        *st.client_peer.lock() = None;
-        st.platform.clear_gamepad(0);
+        let (my_gen, old_client) = invalidate_active_client(st);
+        cleanup_invalidated_session(st, my_gen, old_client);
     }
 }
 
@@ -1104,7 +1780,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetResol
     height: jint,
     apply_host_mode: jboolean,
 ) {
-    let Some(client) = STATE.get().and_then(|s| s.client.lock().clone()) else {
+    let Some(st) = STATE.get() else {
         return;
     };
     let m = jstr_to_string(&mut env, &mode);
@@ -1116,7 +1792,12 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetResol
             apply_host_mode: apply_host_mode != 0,
         },
     };
-    client.set_resolution(req);
+    if let Some(snap) = st.session_snapshot.lock().as_mut() {
+        snap.resolution_req = Some(req.clone());
+    }
+    if let Some(client) = active_client(st) {
+        client.set_resolution(req);
+    }
 }
 
 #[no_mangle]
@@ -1126,17 +1807,22 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetCodec
     is_hevc: jboolean,
 ) {
     if let Some(st) = STATE.get() {
-        let codec = if is_hevc != 0 {
+        let hevc = is_hevc != 0;
+        let codec = if hevc {
             VideoCodec::H265AnnexB
         } else {
             VideoCodec::H264AnnexB
         };
-        if let Some(client) = st.client.lock().clone() {
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.is_hevc = hevc;
+        }
+        if let Some(client) = active_client(st) {
             client.set_video_codec(codec);
         }
-        let mut cfg = st.config.lock();
-        cfg.video_codec = codec;
-        let _ = cfg.save();
+        let _ = st.update_and_save_config(|cfg| {
+            cfg.video_codec = codec;
+            ((), true)
+        });
     }
 }
 
@@ -1148,12 +1834,16 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetFps(
 ) {
     if let Some(st) = STATE.get() {
         let clamped = fps.clamp(15, 240) as u32;
-        if let Some(client) = st.client.lock().clone() {
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.fps = clamped;
+        }
+        if let Some(client) = active_client(st) {
             client.set_fps(clamped);
         }
-        let mut cfg = st.config.lock();
-        cfg.default_fps = clamped;
-        let _ = cfg.save();
+        let _ = st.update_and_save_config(|cfg| {
+            cfg.default_fps = clamped;
+            ((), true)
+        });
     }
 }
 
@@ -1165,12 +1855,37 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetBitra
 ) {
     if let Some(st) = STATE.get() {
         let clamped = bitrate_kbps.clamp(500, 100_000) as u32;
-        if let Some(client) = st.client.lock().clone() {
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.bitrate_kbps = clamped;
+        }
+        if let Some(client) = active_client(st) {
             client.set_bitrate(clamped);
         }
-        let mut cfg = st.config.lock();
-        cfg.default_bitrate_kbps = clamped;
-        let _ = cfg.save();
+        let _ = st.update_and_save_config(|cfg| {
+            cfg.default_bitrate_kbps = clamped;
+            ((), true)
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetAutoBitrate(
+    _env: JNIEnv,
+    _class: JClass,
+    enabled: jboolean,
+) {
+    if let Some(st) = STATE.get() {
+        let on = enabled != 0;
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.auto_bitrate = on;
+        }
+        if let Some(client) = active_client(st) {
+            client.set_auto_bitrate(on);
+        }
+        let _ = st.update_and_save_config(|cfg| {
+            cfg.auto_bitrate = on;
+            ((), true)
+        });
     }
 }
 
@@ -1181,12 +1896,17 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetShowC
     show: jboolean,
 ) {
     if let Some(st) = STATE.get() {
-        if let Some(client) = st.client.lock().clone() {
-            client.set_show_remote_cursor(show != 0);
+        let on = show != 0;
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.show_cursor = on;
         }
-        let mut cfg = st.config.lock();
-        cfg.remote_cursor_mode = show != 0;
-        let _ = cfg.save();
+        if let Some(client) = active_client(st) {
+            client.set_show_remote_cursor(on);
+        }
+        let _ = st.update_and_save_config(|cfg| {
+            cfg.remote_cursor_mode = on;
+            ((), true)
+        });
     }
 }
 
@@ -1197,12 +1917,17 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetAudio
     enabled: jboolean,
 ) {
     if let Some(st) = STATE.get() {
-        if let Some(client) = st.client.lock().clone() {
-            client.set_audio_enabled(enabled != 0);
+        let on = enabled != 0;
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.audio_enabled = on;
         }
-        let mut cfg = st.config.lock();
-        cfg.enable_audio = enabled != 0;
-        let _ = cfg.save();
+        if let Some(client) = active_client(st) {
+            client.set_audio_enabled(on);
+        }
+        let _ = st.update_and_save_config(|cfg| {
+            cfg.enable_audio = on;
+            ((), true)
+        });
     }
 }
 
@@ -1212,8 +1937,14 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetAudio
     _class: JClass,
     volume: jfloat,
 ) {
-    if let Some(client) = STATE.get().and_then(|s| s.client.lock().clone()) {
-        client.set_audio_volume(volume.clamp(0.0, 1.5));
+    if let Some(st) = STATE.get() {
+        let clamped = volume.clamp(0.0, 1.5);
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.audio_volume = clamped;
+        }
+        if let Some(client) = active_client(st) {
+            client.set_audio_volume(clamped);
+        }
     }
 }
 
@@ -1224,8 +1955,15 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSetPriva
     enabled: jboolean,
     block_local_input: jboolean,
 ) {
-    if let Some(client) = STATE.get().and_then(|s| s.client.lock().clone()) {
-        client.set_privacy_blackout(enabled != 0, block_local_input != 0);
+    if let Some(st) = STATE.get() {
+        let on = enabled != 0;
+        let block = block_local_input != 0;
+        if let Some(snap) = st.session_snapshot.lock().as_mut() {
+            snap.privacy = Some((on, block));
+        }
+        if let Some(client) = active_client(st) {
+            client.set_privacy_blackout(on, block);
+        }
     }
 }
 
@@ -1296,8 +2034,21 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeUpdateGa
         right_stick_y: ry.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
     };
     st.platform.update_gamepad(gp);
-    if let Some(client) = st.client.lock().clone() {
+    if let Some(client) = active_client(st) {
         client.send_gamepad_state(gp);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeClearGamepads(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let Some(st) = STATE.get() else { return };
+    if st.platform.clear_all_gamepads() {
+        if let Some(client) = active_client(st) {
+            client.send_gamepad_state(GamepadState::default());
+        }
     }
 }
 
@@ -1315,6 +2066,8 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetTelem
         "min_rtt_ms": t.min_rtt_ms,
         "fps": t.fps,
         "bitrate_kbps": t.bitrate_kbps,
+        "target_bitrate_kbps": t.target_bitrate_kbps,
+        "auto_bitrate": t.auto_bitrate,
         "decode_ms": t.decode_ms,
         "width": t.width,
         "height": t.height,
@@ -1324,4 +2077,261 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetTelem
         "gamepad_connected": t.gamepad_connected,
     });
     to_jstring(&mut env, &j.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_settings_patch, cleanup_invalidated_session, flush_config_snapshot_serialized,
+        install_task_if_gen, take_slot_if_gen, AndroidPlatformBackend, AndroidSessionSnapshot,
+        CoreState,
+    };
+    use lanremote_core::config::SavedPeer;
+    use lanremote_core::{AppConfig, AppLanguage, AuthManager, ClientOptions, TlsIdentity};
+    use lanremote_protocol::{AuthCredentials, GamepadState, VideoCodec};
+    use parking_lot::Mutex;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn serialized_config_flush_skips_stale_out_of_order_snapshots() {
+        let disk_lock = Mutex::new(0u64);
+        let disk_value = Cell::new(0u64);
+
+        // Newer snapshot (seq 2) reaches disk first.
+        assert!(flush_config_snapshot_serialized(&disk_lock, 2, || {
+            disk_value.set(2);
+            Ok(())
+        }));
+        assert_eq!(disk_value.get(), 2);
+
+        // Older snapshot (seq 1) arriving late must NOT overwrite seq 2.
+        assert!(flush_config_snapshot_serialized(&disk_lock, 1, || {
+            disk_value.set(1);
+            Ok(())
+        }));
+        assert_eq!(disk_value.get(), 2);
+
+        // Failing save does not advance `disk_seq`, allowing retry or subsequent revision to write.
+        assert!(!flush_config_snapshot_serialized(&disk_lock, 3, || {
+            anyhow::bail!("simulated io error")
+        }));
+        assert_eq!(*disk_lock.lock(), 2);
+        assert!(flush_config_snapshot_serialized(&disk_lock, 3, || {
+            disk_value.set(3);
+            Ok(())
+        }));
+        assert_eq!(disk_value.get(), 3);
+    }
+
+    #[test]
+    fn gen_guarded_slot_ops_preserve_newer_gen_and_abort_stale_or_replaced_tasks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let connect_gen = AtomicU64::new(2);
+        let peer_slot = Mutex::new(Some("newer-peer"));
+        assert_eq!(take_slot_if_gen(&peer_slot, &connect_gen, 1), None);
+        assert_eq!(*peer_slot.lock(), Some("newer-peer"));
+        assert_eq!(
+            take_slot_if_gen(&peer_slot, &connect_gen, 2),
+            Some("newer-peer")
+        );
+        assert_eq!(*peer_slot.lock(), None);
+
+        let task_slot = Mutex::new(None);
+        let t_stale = rt.spawn(std::future::pending::<()>());
+        let abort_stale = t_stale.abort_handle();
+        assert!(!install_task_if_gen(&task_slot, &connect_gen, 1, t_stale));
+        rt.block_on(tokio::task::yield_now());
+        assert!(abort_stale.is_finished());
+        assert!(task_slot.lock().is_none());
+
+        let t_first = rt.spawn(std::future::pending::<()>());
+        let abort_first = t_first.abort_handle();
+        assert!(install_task_if_gen(&task_slot, &connect_gen, 2, t_first));
+        let t_second = rt.spawn(std::future::pending::<()>());
+        assert!(install_task_if_gen(&task_slot, &connect_gen, 2, t_second));
+        rt.block_on(tokio::task::yield_now());
+        assert!(abort_first.is_finished());
+        assert!(task_slot.lock().is_some());
+
+        connect_gen.store(3, Ordering::SeqCst);
+        let t_newer = rt.spawn(std::future::pending::<()>());
+        assert!(install_task_if_gen(&task_slot, &connect_gen, 3, t_newer));
+        assert!(take_slot_if_gen(&task_slot, &connect_gen, 2).is_none());
+        assert!(task_slot.lock().is_some());
+    }
+
+    #[test]
+    fn apply_settings_patch_preserves_rust_owned_fields_and_normalizes_port() {
+        let mut current = AppConfig {
+            device_id: "orig-device-id".into(),
+            unattended_password_hash: Some("$argon2id$current".into()),
+            saved_peers: vec![SavedPeer {
+                name: "Updated Host".into(),
+                endpoint: "192.168.1.50:29480".into(),
+                os: "Windows".into(),
+                fingerprint: Some("abcdef1234567890".into()),
+                saved_password_enc: Some("v2:enc".into()),
+                mac_addr: Some("aa:bb:cc:dd:ee:ff".into()),
+            }],
+            ..AppConfig::default()
+        };
+
+        let incoming = AppConfig {
+            device_id: "stale-device-id".into(),
+            listen_port: 0,
+            language: AppLanguage::En,
+            default_fps: 120,
+            default_bitrate_kbps: 35_000,
+            auto_bitrate: false,
+            video_codec: VideoCodec::H265AnnexB,
+            enable_audio: false,
+            sync_host_resolution: false,
+            remote_cursor_mode: true,
+            dark_mode: Some(false),
+            unattended_password_hash: Some("$argon2id$stale".into()),
+            saved_peers: vec![SavedPeer {
+                name: "Stale Host".into(),
+                endpoint: "192.168.1.50:29480".into(),
+                os: "Linux".into(),
+                fingerprint: None,
+                saved_password_enc: None,
+                mac_addr: None,
+            }],
+            ..AppConfig::default()
+        };
+
+        let expected_peers = current.saved_peers.clone();
+        apply_settings_patch(&mut current, incoming);
+
+        assert_eq!(current.device_id, "orig-device-id");
+        assert_eq!(
+            current.unattended_password_hash.as_deref(),
+            Some("$argon2id$current")
+        );
+        assert_eq!(current.saved_peers, expected_peers);
+        assert_eq!(current.listen_port, lanremote_protocol::DEFAULT_PORT);
+        assert_eq!(current.language, AppLanguage::En);
+        assert_eq!(current.default_fps, 120);
+        assert_eq!(current.default_bitrate_kbps, 35_000);
+        assert!(!current.auto_bitrate);
+        assert_eq!(current.video_codec, VideoCodec::H265AnnexB);
+        assert!(!current.enable_audio);
+        assert!(!current.sync_host_resolution);
+        assert!(current.remote_cursor_mode);
+        assert_eq!(current.dark_mode, Some(false));
+    }
+
+    #[test]
+    fn cleanup_invalidated_session_preserves_newer_gen_and_clears_matching_gen() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lanremote-android-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let identity = TlsIdentity::load_or_create(&tmp_dir, "test-device").unwrap();
+        let st = CoreState {
+            rt,
+            platform: Arc::new(AndroidPlatformBackend::new()),
+            config: Mutex::new(AppConfig::default()),
+            config_seq: AtomicU64::new(0),
+            config_disk_lock: Mutex::new(0),
+            identity,
+            auth: Arc::new(AuthManager::new(false, None, false)),
+            discovery: Mutex::new(None),
+            client: Mutex::new(None),
+            client_peer: Mutex::new(Some(("127.0.0.1:29480".into(), None))),
+            session_snapshot: Mutex::new(Some(AndroidSessionSnapshot {
+                server_addr: "127.0.0.1:29480".parse().unwrap(),
+                expected_fp: None,
+                device_id: "dev-1".into(),
+                device_name: "Test".into(),
+                is_password_auth: false,
+                credentials: AuthCredentials::Pin {
+                    code: "0000".into(),
+                    client_name: "Test".into(),
+                },
+                options: ClientOptions {
+                    receive_dir: PathBuf::new(),
+                    clipboard_auto_sync_mb: 0,
+                    gpu_pref: lanremote_platform::GpuPreference::Auto,
+                    enable_audio: true,
+                    enable_gamepad: true,
+                    target_fps: 60,
+                    target_bitrate_kbps: 10_000,
+                    auto_bitrate: true,
+                    show_remote_cursor: false,
+                    video_codec: VideoCodec::H264AnnexB,
+                },
+                resolution_req: None,
+                is_hevc: false,
+                fps: 60,
+                bitrate_kbps: 10_000,
+                auto_bitrate: true,
+                show_cursor: false,
+                audio_enabled: true,
+                audio_volume: 1.0,
+                privacy: None,
+            })),
+            connect_task: Mutex::new(None),
+            event_task: Mutex::new(None),
+            connect_gen: AtomicU64::new(5),
+            host: Mutex::new(None),
+            host_connected_client: Mutex::new(None),
+            pending_approvals: Mutex::new(HashMap::new()),
+            receive_dir: Mutex::new(PathBuf::new()),
+        };
+
+        let conn_task = st.rt.spawn(std::future::pending::<()>());
+        let conn_abort = conn_task.abort_handle();
+        let ev_task = st.rt.spawn(std::future::pending::<()>());
+        let ev_abort = ev_task.abort_handle();
+        *st.connect_task.lock() = Some(conn_task);
+        *st.event_task.lock() = Some(ev_task);
+        st.platform.update_gamepad(GamepadState {
+            index: 0,
+            buttons: 1,
+            ..GamepadState::default()
+        });
+
+        // Stale generation must not abort tasks, clear peer/snapshot, or reset gamepads.
+        cleanup_invalidated_session(&st, 4, None);
+        st.rt.block_on(tokio::task::yield_now());
+        assert!(!conn_abort.is_finished());
+        assert!(!ev_abort.is_finished());
+        assert!(st.connect_task.lock().is_some());
+        assert!(st.event_task.lock().is_some());
+        assert!(st.client_peer.lock().is_some());
+        assert!(st.session_snapshot.lock().is_some());
+        assert!(st.platform.clear_all_gamepads());
+
+        // Re-arm gamepad state, then verify matching generation clears all resources.
+        st.platform.update_gamepad(GamepadState {
+            index: 0,
+            buttons: 1,
+            ..GamepadState::default()
+        });
+        cleanup_invalidated_session(&st, 5, None);
+        st.rt.block_on(tokio::task::yield_now());
+        assert!(conn_abort.is_finished());
+        assert!(ev_abort.is_finished());
+        assert!(st.connect_task.lock().is_none());
+        assert!(st.event_task.lock().is_none());
+        assert!(st.client_peer.lock().is_none());
+        assert!(st.session_snapshot.lock().is_none());
+        assert!(!st.platform.clear_all_gamepads());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
