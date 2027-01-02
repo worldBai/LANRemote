@@ -557,6 +557,44 @@ private fun HostControlCard(
                 Spacer(Modifier.height(4.dp))
                 Text("已连接: $client", style = MaterialTheme.typography.bodySmall, color = StatusGreen)
             }
+            if (host.privacyActive) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = StatusAmber.copy(alpha = 0.16f),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Security,
+                                contentDescription = null,
+                                tint = StatusAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                s.hostPrivacyActiveBanner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StatusAmber,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = { vm.disableHostPrivacy() }) {
+                            Text(s.disablePrivacy)
+                        }
+                    }
+                }
+            }
         }
 
         Spacer(Modifier.height(10.dp))

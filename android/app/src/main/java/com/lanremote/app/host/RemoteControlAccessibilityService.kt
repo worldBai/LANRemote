@@ -10,20 +10,23 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.Toast
 import com.lanremote.app.bridge.NativeBridge
+import com.lanremote.app.ui.i18n.stringsFor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * AccessibilityService providing non-root remote touch/gesture/key injection
- * and a full-screen privacy blackout overlay curtain on Android 15–17.
+ * and a transparent backlight-dimming overlay for privacy mode on Android 15–17.
  */
 class RemoteControlAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -32,10 +35,9 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private var cursorView: View? = null
     private var cursorParams: WindowManager.LayoutParams? = null
     private var curtainView: View? = null
-    private var curtainExitBtnView: View? = null
-    private var curtainBlockLocalInput: Boolean? = null
-    private var lastTapCount = 0
-    private var lastTapMs = 0L
+    private var privacyActive = false
+    private var savedBrightnessMode: Int? = null
+    private var savedBrightness: Int? = null
 
     private var screenW = 1080
     private var screenH = 2400
@@ -44,6 +46,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
     private var isDragging = false
     private var lastX = 0f
     private var lastY = 0f
+    private var hasCursorPos = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -110,6 +113,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 0 -> { // MouseMove
                     lastX = x
                     lastY = y
+                    hasCursorPos = true
                     moveCursorOverlayOnMain(x, y)
                     if (isDragging) {
                         dragPath?.lineTo(x, y)
@@ -118,6 +122,7 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                 1 -> { // MouseButton
                     lastX = x
                     lastY = y
+                    hasCursorPos = true
                     moveCursorOverlayOnMain(x, y)
                     when (button) {
                         0 -> handleLeftButton(x, y, pressed)
@@ -143,9 +148,31 @@ class RemoteControlAccessibilityService : AccessibilityService() {
                     }
                 }
                 4 -> { // Relative move (fallback cursor move)
+                    if (!hasCursorPos) {
+                        lastX = screenW / 2f
+                        lastY = screenH / 2f
+                        hasCursorPos = true
+                    }
                     lastX = (lastX + dx).coerceIn(0f, (screenW - 1).toFloat())
                     lastY = (lastY + dy).coerceIn(0f, (screenH - 1).toFloat())
                     moveCursorOverlayOnMain(lastX, lastY)
+                    if (isDragging) {
+                        dragPath?.lineTo(lastX, lastY)
+                    }
+                }
+                5 -> { // Relative mouse button click
+                    if (!hasCursorPos) {
+                        lastX = screenW / 2f
+                        lastY = screenH / 2f
+                        hasCursorPos = true
+                    }
+                    moveCursorOverlayOnMain(lastX, lastY)
+                    when (button) {
+                        0 -> handleLeftButton(lastX, lastY, pressed)
+                        1 -> if (!pressed) performGlobalAction(GLOBAL_ACTION_BACK)
+                        2 -> if (!pressed) performGlobalAction(GLOBAL_ACTION_HOME)
+                        3 -> if (!pressed) performGlobalAction(GLOBAL_ACTION_BACK)
+                    }
                 }
             }
         }
@@ -309,172 +336,153 @@ class RemoteControlAccessibilityService : AccessibilityService() {
         mainHandler.post { removeCursorNow() }
     }
 
-    private fun exitRemoteControlFromCurtain() {
-        removeCurtainNow()
-        NativeBridge.nativeDisconnectHostClient()
-    }
-
-    fun setPrivacyCurtain(enabled: Boolean, blockLocalInput: Boolean) {
-        mainHandler.post {
+    fun setPrivacyCurtain(enabled: Boolean, blockLocalInput: Boolean): Boolean {
+        // Non-root MediaProjection composites opaque and FLAG_SECURE overlays as black rectangles,
+        // and touchable overlays block dispatchGesture(); dim physical backlight directly instead.
+        val _ignored = blockLocalInput
+        val applyBlock: () -> Boolean = {
+            val s = stringsFor(NativeBridge.uiLanguage)
             if (enabled) {
-                if (curtainView != null && curtainBlockLocalInput == blockLocalInput) return@post
-                removeCurtainNow()
-                val density = resources.displayMetrics.density
-                fun dp(v: Int): Int = (v * density).toInt()
-
-                val flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    if (blockLocalInput) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-
-                val container = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    setBackgroundColor(Color.BLACK)
-                    setPadding(dp(24), dp(24), dp(24), dp(24))
-                    if (blockLocalInput) {
-                        setOnClickListener {
-                            val now = System.currentTimeMillis()
-                            if (now - lastTapMs < 600) {
-                                lastTapCount++
-                                if (lastTapCount >= 3) {
-                                    lastTapCount = 0
-                                    exitRemoteControlFromCurtain()
-                                }
-                            } else {
-                                lastTapCount = 1
-                            }
-                            lastTapMs = now
+                val canWrite = Settings.System.canWrite(this)
+                var sysDimmed = false
+                if (canWrite) {
+                    sysDimmed = runCatching {
+                        if (savedBrightness == null) {
+                            savedBrightnessMode = Settings.System.getInt(
+                                contentResolver,
+                                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                                Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC,
+                            )
+                            savedBrightness = Settings.System.getInt(
+                                contentResolver,
+                                Settings.System.SCREEN_BRIGHTNESS,
+                                128,
+                            )
                         }
-                    }
-
-                    val dot = View(context).apply {
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(Color.parseColor("#F59E0B"))
-                        }
-                    }
-                    addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)).apply {
-                        bottomMargin = dp(14)
-                    })
-
-                    val title = TextView(context).apply {
-                        text = "正在被远程控制"
-                        textSize = 22f
-                        setTextColor(Color.parseColor("#F0F6FC"))
-                        paint.isFakeBoldText = true
-                        gravity = Gravity.CENTER
-                    }
-                    addView(title, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = dp(8) })
-
-                    val subtitle = TextView(context).apply {
-                        text = "隐私黑屏已开启 · 远端无法看到此遮罩"
-                        textSize = 13.5f
-                        setTextColor(Color.parseColor("#9CA3AF"))
-                        gravity = Gravity.CENTER
-                    }
-                    addView(subtitle, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = dp(6) })
-
-                    if (blockLocalInput) {
-                        val hint = TextView(context).apply {
-                            text = "可点击下方按钮或连击屏幕 3 次退出"
-                            textSize = 12f
-                            setTextColor(Color.parseColor("#6B7280"))
-                            gravity = Gravity.CENTER
-                        }
-                        addView(hint, LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                        ).apply { bottomMargin = dp(24) })
-
-                        val exitBtn = Button(context).apply {
-                            text = "退出被控"
-                            textSize = 15f
-                            isAllCaps = false
-                            setTextColor(Color.WHITE)
-                            background = GradientDrawable().apply {
-                                cornerRadius = dp(24).toFloat()
-                                setColor(Color.parseColor("#DC2626"))
-                            }
-                            setPadding(dp(28), dp(10), dp(28), dp(10))
-                            setOnClickListener {
-                                exitRemoteControlFromCurtain()
-                            }
-                        }
-                        addView(exitBtn, LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            dp(48),
-                        ))
-                    }
+                        val modeOk = Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                        )
+                        val levelOk = Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS,
+                            1,
+                        )
+                        Log.i(
+                            TAG,
+                            "Privacy mode dimmed system brightness to 1 (modeOk=$modeOk, levelOk=$levelOk, saved mode=$savedBrightnessMode, brightness=$savedBrightness)",
+                        )
+                        modeOk && levelOk
+                    }.onFailure { e ->
+                        Log.w(TAG, "Failed to dim system brightness: ${e.message}")
+                    }.getOrDefault(false)
+                } else {
+                    Log.w(TAG, "WRITE_SETTINGS not granted; cannot override system brightness on OEM ROMs")
                 }
 
-                val lp = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    flags,
-                    PixelFormat.OPAQUE,
-                ).apply {
-                    // Keep faint brightness so the prompt and exit button remain readable.
-                    screenBrightness = 0.08f
-                }
-                try {
-                    wm.addView(container, lp)
-                    curtainView = container
-                    curtainBlockLocalInput = blockLocalInput
-
-                    // Keep exit button clickable in non-blocking mode using a separate touchable overlay.
-                    if (!blockLocalInput) {
-                        val floatExitBtn = Button(this).apply {
-                            text = "退出被控"
-                            textSize = 15f
-                            isAllCaps = false
-                            setTextColor(Color.WHITE)
-                            background = GradientDrawable().apply {
-                                cornerRadius = dp(24).toFloat()
-                                setColor(Color.parseColor("#DC2626"))
-                            }
-                            setPadding(dp(28), dp(10), dp(28), dp(10))
-                            setOnClickListener { exitRemoteControlFromCurtain() }
-                        }
-                        val btnLp = WindowManager.LayoutParams(
-                            WindowManager.LayoutParams.WRAP_CONTENT,
-                            dp(48),
-                            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                // Secondary transparent window brightness override for stock Android devices.
+                if (curtainView == null) {
+                    val dimmer = View(this).apply {
+                        setBackgroundColor(Color.argb(1, 0, 0, 0))
+                    }
+                    val lp = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                            PixelFormat.TRANSLUCENT,
-                        ).apply {
-                            gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
-                            y = dp(92)
-                        }
-                        wm.addView(floatExitBtn, btnLp)
-                        curtainExitBtnView = floatExitBtn
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                        PixelFormat.TRANSLUCENT,
+                    ).apply {
+                        screenBrightness = 0.01f
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to show privacy curtain: ${e.message}")
-                    removeCurtainNow()
+                    try {
+                        wm.addView(dimmer, lp)
+                        curtainView = dimmer
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to apply privacy backlight dimmer: ${e.message}")
+                        curtainView = null
+                    }
+                }
+                val overlayDimmed = (curtainView != null)
+                val applied = sysDimmed || overlayDimmed
+
+                if (!applied) {
+                    privacyActive = false
+                    if (!canWrite) {
+                        runCatching {
+                            Toast.makeText(
+                                this,
+                                s.privacyNeedWriteSettingsToast,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                    false
+                } else {
+                    if (!canWrite) {
+                        runCatching {
+                            Toast.makeText(
+                                this,
+                                s.privacyNeedWriteSettingsToast,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    } else if (!privacyActive && !NativeBridge.privacySilentMode) {
+                        runCatching {
+                            Toast.makeText(
+                                this,
+                                s.privacyEnabledToast,
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                    privacyActive = true
+                    true
                 }
             } else {
+                val wasActive = privacyActive
                 removeCurtainNow()
+                if (wasActive && !NativeBridge.privacySilentMode) {
+                    runCatching {
+                        Toast.makeText(
+                            this,
+                            s.privacyDisabledToast,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                true
             }
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return applyBlock()
+        }
+        val ok = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            try {
+                ok.set(applyBlock())
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) {
+            return false
+        }
+        return try {
+            if (latch.await(1500, TimeUnit.MILLISECONDS)) ok.get() else false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 
     private fun removeCurtainNow() {
-        curtainExitBtnView?.let {
-            try {
-                wm.removeView(it)
-            } catch (_: Exception) {
-            }
-        }
-        curtainExitBtnView = null
+        privacyActive = false
         curtainView?.let {
             try {
                 wm.removeView(it)
@@ -482,7 +490,34 @@ class RemoteControlAccessibilityService : AccessibilityService() {
             }
         }
         curtainView = null
-        curtainBlockLocalInput = null
+        val prevBright = savedBrightness
+        val prevMode = savedBrightnessMode
+        if (prevBright != null || prevMode != null) {
+            if (Settings.System.canWrite(this)) {
+                runCatching {
+                    // Restore brightness level before re-enabling auto-brightness mode.
+                    if (prevBright != null) {
+                        Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS,
+                            prevBright,
+                        )
+                    }
+                    if (prevMode != null) {
+                        Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            prevMode,
+                        )
+                    }
+                    Log.i(TAG, "Restored system brightness (mode=$prevMode, brightness=$prevBright)")
+                }.onFailure { e ->
+                    Log.w(TAG, "Failed to restore system brightness: ${e.message}")
+                }
+            }
+            savedBrightness = null
+            savedBrightnessMode = null
+        }
     }
 
     fun releaseAllRemoteInput() {

@@ -501,6 +501,12 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeSaveConf
         apply_settings_patch(guard, new_cfg);
         ((), true)
     });
+    if saved {
+        let updated_cfg = st.config.lock().clone();
+        if let Some(host) = st.host.lock().clone() {
+            host.update_config(updated_cfg);
+        }
+    }
     u8::from(saved)
 }
 
@@ -860,6 +866,7 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeGetHostS
             "fingerprint": lanremote_core::tls::short_fingerprint(host.fingerprint()),
             "pin": st.auth.current_pin(),
             "connected_client": connected_client,
+            "privacy_active": host.privacy_active(),
         })
     } else {
         json!({
@@ -879,6 +886,18 @@ pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeDisconne
         let host_opt = st.host.lock().clone();
         if let Some(host) = host_opt {
             let _ = host.disconnect_client("被控端已退出控制");
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_lanremote_app_bridge_NativeBridge_nativeDisableHostPrivacy(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Some(st) = STATE.get() {
+        if let Some(host) = st.host.lock().clone() {
+            host.disable_privacy();
         }
     }
 }

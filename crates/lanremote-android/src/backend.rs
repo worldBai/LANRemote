@@ -377,11 +377,15 @@ impl PrivacyController for AndroidPlatformBackend {
                 "failed to show privacy curtain overlay".into(),
             ));
         }
+        // Non-root Android MediaProjection composites opaque and FLAG_SECURE overlays as solid
+        // black, and touchable overlays intercept dispatchGesture(); use transparent backlight
+        // dimming only and report honest status flags.
+        let _ = block_local_input;
         let st = PrivacyStatus {
             active: true,
             brightness_dimmed: true,
-            curtain_active: true,
-            local_input_blocked: block_local_input,
+            curtain_active: false,
+            local_input_blocked: false,
         };
         *self.privacy.write() = st;
         Ok(st)

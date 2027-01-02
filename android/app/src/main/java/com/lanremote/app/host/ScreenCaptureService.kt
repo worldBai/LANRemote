@@ -38,6 +38,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.lanremote.app.MainActivity
 import com.lanremote.app.bridge.NativeBridge
+import com.lanremote.app.ui.i18n.stringsFor
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -53,6 +54,8 @@ class ScreenCaptureService : Service() {
     private var encodeThread: Thread? = null
     private val encoding = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
+    @Volatile
+    private var privacyActive = false
 
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
@@ -274,6 +277,10 @@ class ScreenCaptureService : Service() {
             NativeBridge.nativeStopHost()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_DISABLE_PRIVACY) {
+            Thread({ NativeBridge.nativeDisableHostPrivacy() }, "lanremote-priv-off").start()
             return START_NOT_STICKY
         }
 
@@ -838,9 +845,24 @@ class ScreenCaptureService : Service() {
         inputSurface = null
     }
 
+    fun setPrivacyActive(active: Boolean) {
+        if (privacyActive == active) return
+        privacyActive = active
+        refreshNotification()
+    }
+
+    fun refreshNotification() {
+        mainHandler.post {
+            if (stopping.get() || mediaProjection == null) return@post
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            mgr.notify(NOTIFICATION_ID, buildNotification())
+        }
+    }
+
     @Synchronized
     private fun stopAll() {
         stopping.set(true)
+        privacyActive = false
         stopCaptureOnly()
         lowLatencyWifiLock?.release()
         virtualDisplay?.release()
@@ -887,6 +909,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun buildNotification(): Notification {
+        val s = stringsFor(NativeBridge.uiLanguage)
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -899,19 +922,40 @@ class ScreenCaptureService : Service() {
             Intent(this, ScreenCaptureService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("LANRemote 被控端运行中")
-            .setContentText("点击返回应用或停止屏幕共享")
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_lanremote)
             .setContentIntent(openIntent)
+            .setOngoing(true)
+        if (privacyActive) {
+            val disablePrivacyIntent = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, ScreenCaptureService::class.java).apply { action = ACTION_DISABLE_PRIVACY },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder
+                .setContentTitle(s.notifPrivacyTitle)
+                .setContentText(s.notifPrivacyText)
+                .addAction(
+                    Notification.Action.Builder(
+                        null,
+                        s.disablePrivacy,
+                        disablePrivacyIntent,
+                    ).build(),
+                )
+        } else {
+            builder
+                .setContentTitle(s.notifHostTitle)
+                .setContentText(s.notifHostText)
+        }
+        return builder
             .addAction(
                 Notification.Action.Builder(
                     null,
-                    "停止共享",
+                    s.notifStopSharing,
                     stopIntent,
                 ).build(),
             )
-            .setOngoing(true)
             .build()
     }
 
@@ -920,6 +964,7 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "lanremote_host_capture"
         private const val NOTIFICATION_ID = 1001
         const val ACTION_STOP = "com.lanremote.app.action.STOP_HOST"
+        const val ACTION_DISABLE_PRIVACY = "com.lanremote.app.action.DISABLE_PRIVACY"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
 

@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
         }
         pushDisplayMetrics()
         vm.onNativeReady(RemoteControlAccessibilityService.isRunning())
+        vm.updateWriteSettingsStatus(Settings.System.canWrite(this))
 
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
@@ -145,7 +146,11 @@ class MainActivity : ComponentActivity() {
                         vm = vm,
                         onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
                     )
-                    AppScreen.SETTINGS -> SettingsScreen(state = state, vm = vm)
+                    AppScreen.SETTINGS -> SettingsScreen(
+                        state = state,
+                        vm = vm,
+                        onOpenWriteSettings = { openWriteSettings() },
+                    )
                 }
 
                 val s = stringsFor(state.settings.language)
@@ -170,6 +175,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         pushDisplayMetrics()
         vm.updateAccessibilityStatus(RemoteControlAccessibilityService.isRunning())
+        vm.updateWriteSettingsStatus(Settings.System.canWrite(this))
     }
 
     override fun onDestroy() {
@@ -354,6 +360,17 @@ class MainActivity : ComponentActivity() {
 
     private fun openAccessibilitySettings() {
         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+
+    private fun openWriteSettings() {
+        val pkgIntent = Intent(
+            Settings.ACTION_MANAGE_WRITE_SETTINGS,
+            Uri.parse("package:$packageName"),
+        )
+        runCatching { startActivity(pkgIntent) }
+            .onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS)) }
+            }
     }
 
     private fun sendPickedUris(uris: List<Uri>) {

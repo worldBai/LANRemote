@@ -7,6 +7,7 @@ import com.lanremote.app.host.RemoteControlAccessibilityService
 import com.lanremote.app.host.ScreenCaptureService
 import com.lanremote.app.media.HardwareVideoDecoder
 import com.lanremote.app.media.LowLatencyAudioPlayer
+import com.lanremote.app.ui.i18n.UiLang
 import com.lanremote.app.util.ClipboardBridge
 import java.nio.ByteBuffer
 
@@ -25,6 +26,12 @@ object NativeBridge {
 
     @Volatile
     var hostCaptureController: HostCaptureController? = null
+
+    @Volatile
+    var privacySilentMode: Boolean = false
+
+    @Volatile
+    var uiLanguage: UiLang = UiLang.ZH_HANS
 
     val videoDecoder = HardwareVideoDecoder()
     val audioPlayer = LowLatencyAudioPlayer()
@@ -55,12 +62,22 @@ object NativeBridge {
         val downloadDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: appCtx.filesDir.resolve("downloads")
         val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android" }
-        return nativeInit(
+        val ok = nativeInit(
             this,
             appCtx.filesDir.absolutePath,
             downloadDir.absolutePath,
             model,
         )
+        if (ok) {
+            runCatching {
+                val cfg = org.json.JSONObject(nativeGetConfigJson())
+                val mode = if (cfg.isNull("privacy_display_mode")) "Hint" else cfg.optString("privacy_display_mode", "Hint")
+                privacySilentMode = (mode == "FullBlack")
+                val langWire = if (cfg.isNull("language")) "ZhHans" else cfg.optString("language", "ZhHans")
+                uiLanguage = UiLang.fromWire(langWire)
+            }
+        }
+        return ok
     }
 
     // ---- Callbacks invoked from Rust worker threads (must match JNI signatures exactly) ----
@@ -146,9 +163,20 @@ object NativeBridge {
     }
 
     fun onSetPrivacyCurtain(enabled: Boolean, blockLocalInput: Boolean): Boolean {
-        val svc = RemoteControlAccessibilityService.instance ?: return false
-        svc.setPrivacyCurtain(enabled, blockLocalInput)
-        return true
+        val svc = RemoteControlAccessibilityService.instance
+        if (svc == null) {
+            if (!enabled) {
+                ScreenCaptureService.instance?.setPrivacyActive(false)
+            }
+            return false
+        }
+        val ok = svc.setPrivacyCurtain(enabled, blockLocalInput)
+        if (!enabled) {
+            ScreenCaptureService.instance?.setPrivacyActive(false)
+        } else if (ok) {
+            ScreenCaptureService.instance?.setPrivacyActive(true)
+        }
+        return ok
     }
 
     fun onReleaseRemoteInput() {
@@ -194,6 +222,7 @@ object NativeBridge {
     external fun nativeStopHost()
     external fun nativeGetHostStatusJson(): String
     external fun nativeDisconnectHostClient()
+    external fun nativeDisableHostPrivacy()
     external fun nativeRefreshPin(): String
     external fun nativeRespondApproval(id: String, approve: Boolean)
 

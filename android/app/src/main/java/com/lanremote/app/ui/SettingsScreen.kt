@@ -31,6 +31,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -46,12 +47,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.lanremote.app.ui.i18n.UiLang
 import com.lanremote.app.ui.i18n.stringsFor
+import com.lanremote.app.ui.theme.StatusAmber
+import com.lanremote.app.ui.theme.StatusGreen
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     state: AppUiState,
     vm: AppViewModel,
+    onOpenWriteSettings: () -> Unit = {},
 ) {
     val st = state.settings
     val s = stringsFor(st.language)
@@ -149,6 +153,59 @@ fun SettingsScreen(
                     ToggleRow(s.syncHostRes, st.syncHostResolution) { vm.setSyncHostResolution(it) }
                     ToggleRow(s.remoteCursor, st.remoteCursorMode) { vm.setRemoteCursor(it) }
                     ToggleRow(s.audio, st.enableAudio) { vm.setAudioEnabled(it) }
+                }
+            }
+
+            item {
+                CardShell {
+                    Text(s.hostPrivacyTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(10.dp))
+                    Text(s.privacyDisplayMode, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(8.dp))
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = st.privacyDisplayMode != "FullBlack",
+                            onClick = { vm.setPrivacyDisplayMode("Hint") },
+                            shape = SegmentedButtonDefaults.itemShape(0, 2),
+                        ) { Text(s.privacyModeHint) }
+                        SegmentedButton(
+                            selected = st.privacyDisplayMode == "FullBlack",
+                            onClick = { vm.setPrivacyDisplayMode("FullBlack") },
+                            shape = SegmentedButtonDefaults.itemShape(1, 2),
+                        ) { Text(s.privacyModeSilent) }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        s.privacyAndroidNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    ToggleRow(s.autoPrivacyOnConnect, st.autoPrivacyOnConnect) {
+                        vm.setAutoPrivacyOnConnect(it)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(s.writeSettingsPerm, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (state.host.writeSettingsGranted) s.permGranted else s.permNotGranted,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (state.host.writeSettingsGranted) StatusGreen else StatusAmber,
+                            )
+                        }
+                        if (!state.host.writeSettingsGranted) {
+                            TextButton(onClick = onOpenWriteSettings) {
+                                Text(s.grantPerm)
+                            }
+                        }
+                    }
                 }
             }
 

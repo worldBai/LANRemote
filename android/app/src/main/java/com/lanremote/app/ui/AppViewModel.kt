@@ -107,7 +107,9 @@ data class HostState(
     val fingerprint: String = "",
     val pin: String = "",
     val connectedClient: String? = null,
+    val privacyActive: Boolean = false,
     val accessibilityEnabled: Boolean = false,
+    val writeSettingsGranted: Boolean = false,
     val error: String? = null,
 )
 
@@ -122,6 +124,8 @@ data class SettingsState(
     val remoteCursorMode: Boolean = false,
     val hasUnattendedPassword: Boolean = false,
     val darkMode: Boolean = true,
+    val autoPrivacyOnConnect: Boolean = false,
+    val privacyDisplayMode: String = "Hint",
 )
 
 enum class AppScreen { HOME, SESSION, SETTINGS }
@@ -221,6 +225,7 @@ class AppViewModel : ViewModel() {
                     }
                 }
                 val client = o.optNonNullString("connected_client").takeIf { it.isNotEmpty() }
+                val privacyActive = o.optBoolean("privacy_active", false)
                 _state.update {
                     it.copy(
                         host = it.host.copy(
@@ -230,12 +235,13 @@ class AppViewModel : ViewModel() {
                             fingerprint = o.optNonNullString("fingerprint"),
                             pin = pin,
                             connectedClient = client,
+                            privacyActive = privacyActive,
                         ),
                     )
                 }
             } else {
                 _state.update {
-                    it.copy(host = it.host.copy(running = false, connectedClient = null, pin = pin))
+                    it.copy(host = it.host.copy(running = false, connectedClient = null, privacyActive = false, pin = pin))
                 }
             }
         }
@@ -247,6 +253,10 @@ class AppViewModel : ViewModel() {
             screenCapture = ScreenCaptureService.instance != null,
             accessibility = enabled,
         )
+    }
+
+    fun updateWriteSettingsStatus(granted: Boolean) {
+        _state.update { it.copy(host = it.host.copy(writeSettingsGranted = granted)) }
     }
 
     private fun applyConfigJson(json: String) {
@@ -272,8 +282,12 @@ class AppViewModel : ViewModel() {
                 }
             }
             val codecStr = o.optNonNullString("video_codec", "H264AnnexB")
+            val privacyMode = o.optNonNullString("privacy_display_mode", "Hint").ifBlank { "Hint" }
+            val uiLang = UiLang.fromWire(o.optNonNullString("language", "ZhHans"))
+            NativeBridge.privacySilentMode = (privacyMode == "FullBlack")
+            NativeBridge.uiLanguage = uiLang
             val settings = SettingsState(
-                language = UiLang.fromWire(o.optNonNullString("language", "ZhHans")),
+                language = uiLang,
                 fps = o.optInt("default_fps", 60),
                 bitrateKbps = o.optInt("default_bitrate_kbps", 20_000),
                 autoBitrate = if (o.has("auto_bitrate") && !o.isNull("auto_bitrate")) o.optBoolean("auto_bitrate", true) else true,
@@ -283,6 +297,8 @@ class AppViewModel : ViewModel() {
                 remoteCursorMode = o.optBoolean("remote_cursor_mode", false),
                 hasUnattendedPassword = o.has("unattended_password_hash") && !o.isNull("unattended_password_hash"),
                 darkMode = if (o.has("dark_mode") && !o.isNull("dark_mode")) o.optBoolean("dark_mode", true) else true,
+                autoPrivacyOnConnect = o.optBoolean("auto_privacy_on_connect", false),
+                privacyDisplayMode = privacyMode,
             )
             _state.update { it.copy(settings = settings, savedPeers = savedList) }
         }
@@ -322,6 +338,8 @@ class AppViewModel : ViewModel() {
                         o.put("sync_host_resolution", latest.syncHostResolution)
                         o.put("remote_cursor_mode", latest.remoteCursorMode)
                         o.put("dark_mode", latest.darkMode)
+                        o.put("auto_privacy_on_connect", latest.autoPrivacyOnConnect)
+                        o.put("privacy_display_mode", latest.privacyDisplayMode)
                         val serialized = o.toString()
                         rawConfigJson = serialized
                         NativeBridge.nativeSaveConfigJson(serialized)
@@ -331,7 +349,25 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    fun setLanguage(lang: UiLang) = saveSettings { it.copy(language = lang) }
+    fun setLanguage(lang: UiLang) {
+        NativeBridge.uiLanguage = lang
+        com.lanremote.app.host.ScreenCaptureService.instance?.refreshNotification()
+        saveSettings { it.copy(language = lang) }
+    }
+
+    fun setAutoPrivacyOnConnect(enabled: Boolean) =
+        saveSettings { it.copy(autoPrivacyOnConnect = enabled) }
+
+    fun setPrivacyDisplayMode(mode: String) {
+        NativeBridge.privacySilentMode = (mode == "FullBlack")
+        saveSettings { it.copy(privacyDisplayMode = mode) }
+    }
+
+    fun disableHostPrivacy() {
+        viewModelScope.launch(Dispatchers.IO) {
+            NativeBridge.nativeDisableHostPrivacy()
+        }
+    }
 
     fun setFps(fps: Int) {
         saveSettings(nativeAction = { NativeBridge.nativeSetFps(fps) }) { it.copy(fps = fps) }
@@ -845,7 +881,7 @@ class AppViewModel : ViewModel() {
                 "host_stopped" -> {
                     _state.update {
                         it.copy(
-                            host = it.host.copy(running = false, connectedClient = null),
+                            host = it.host.copy(running = false, connectedClient = null, privacyActive = false),
                             approvalDialog = null,
                         )
                     }
@@ -867,7 +903,14 @@ class AppViewModel : ViewModel() {
                     }
                 }
                 "host_client_disconnected" -> {
-                    _state.update { it.copy(host = it.host.copy(connectedClient = null)) }
+                    _state.update {
+                        it.copy(host = it.host.copy(connectedClient = null, privacyActive = false))
+                    }
+                }
+                "host_privacy" -> {
+                    _state.update {
+                        it.copy(host = it.host.copy(privacyActive = o.optBoolean("active", false)))
+                    }
                 }
                 "host_error" -> {
                     val msg = o.optNonNullString("message")
