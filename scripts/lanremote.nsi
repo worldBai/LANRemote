@@ -2,7 +2,7 @@ Unicode True
 
 !define APP_NAME "LANRemote"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.2.0"
+  !define APP_VERSION "0.2.1"
 !endif
 !define APP_PUBLISHER "worldBai"
 !define APP_EXE "lanremote.exe"

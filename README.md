@@ -116,7 +116,7 @@ cargo build --release -p lanremote-app
 ```powershell
 cargo build --release -p lanremote-app --target x86_64-pc-windows-msvc
 makensis scripts\lanremote.nsi
-# 产物：dist\LANRemote-0.2.0-x64-setup.exe
+# 产物：dist\LANRemote-0.2.1-x64-setup.exe
 ```
 
 > **提示**：Windows 作为被控端使用虚拟手柄透传功能时，需另行安装 `ViGEmBus` 驱动。
@@ -138,8 +138,8 @@ makensis scripts\lanremote.nsi
 
 执行完成后会在 `dist/` 目录生成以下产物并输出 SHA-256 校验值：
 
-- `dist/LANRemote-0.2.0-x64-setup.exe`（NSIS 安装包）
-- `dist/LANRemote-0.2.0-x64-portable.zip`（便携版压缩包）
+- `dist/LANRemote-0.2.1-x64-setup.exe`（NSIS 安装包）
+- `dist/LANRemote-0.2.1-x64-portable.zip`（便携版压缩包）
 
 ### Linux (X11)
 
