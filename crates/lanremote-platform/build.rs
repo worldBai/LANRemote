@@ -46,6 +46,7 @@ fn main() {
             "IOSurface",
             "AudioToolbox",
             "GameController",
+            "Carbon",
         ];
         for fw in frameworks {
             println!("cargo:rustc-link-lib=framework={fw}");

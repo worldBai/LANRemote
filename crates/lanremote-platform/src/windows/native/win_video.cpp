@@ -1999,6 +1999,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
     uint64_t cursor_gen = 0;
     uint64_t last_enc_bgra_gen = 0;
     uint64_t last_enc_cursor_gen = 0;
+    int last_enc_show_cursor = -1;
     uint64_t seen_nvenc_gen = lr_win_nvenc_get_gen();
     uint64_t last_dupl_retry_us = 0;
     uint64_t last_enc_retry_us = 0;
@@ -2025,6 +2026,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
         cursor_gen = 0;
         last_enc_bgra_gen = 0;
         last_enc_cursor_gen = 0;
+        last_enc_show_cursor = -1;
         last_enc_us = 0;
         last_change_us = lr_win_monotonic_us();
         SafeRelease(bgra_readback);
@@ -2090,6 +2092,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
         if (ok) {
             last_enc_bgra_gen = 0;
             last_enc_cursor_gen = 0;
+            last_enc_show_cursor = -1;
             last_enc_us = 0;
             last_change_us = lr_win_monotonic_us();
             enc_retry_backoff_us = 1000000ULL;
@@ -2184,6 +2187,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
 
         bool force_kf = InterlockedExchange(&sess->force_kf, 0) != 0;
         bool show_cursor = InterlockedCompareExchange(&sess->show_cursor, 0, 0) != 0;
+        bool show_cursor_changed = (last_enc_show_cursor != (show_cursor ? 1 : 0));
         uint64_t now_us = lr_win_monotonic_us();
         uint64_t interval_us = 1000000ULL / clamp_fps(cur_fps);
 
@@ -2225,6 +2229,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
             // keeping non-blocking pacing during active motion.
             bool is_static_idle = has_bgra_frame && enc.mft && !force_kf && !dirty && !nvenc_changed &&
                                   (bgra_gen == last_enc_bgra_gen) && (cursor_gen == last_enc_cursor_gen) &&
+                                  !show_cursor_changed &&
                                   (now_us >= last_change_us) && ((now_us - last_change_us) >= 250000ULL);
             DWORD acquire_ms = (!has_bgra_frame || is_static_idle) ? 8U : 0U;
             uint64_t t_acq0 = stats_on ? lr_win_monotonic_us() : 0;
@@ -2323,7 +2328,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
 
             uint64_t post_acq_us = lr_win_monotonic_us();
             bool content_changed = (bgra_gen != last_enc_bgra_gen) || (cursor_gen != last_enc_cursor_gen) ||
-                                   force_kf || dirty || nvenc_changed;
+                                   show_cursor_changed || force_kf || dirty || nvenc_changed;
             if (content_changed) {
                 last_change_us = post_acq_us;
             }
@@ -2410,6 +2415,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
                                             if (sub_ok) {
                                                 last_enc_bgra_gen = bgra_gen;
                                                 last_enc_cursor_gen = cursor_gen;
+                                                last_enc_show_cursor = show_cursor ? 1 : 0;
                                                 last_enc_us = lr_win_monotonic_us();
                                                 st_sub_ok++;
                                             }
@@ -2497,6 +2503,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
                 sess->cb(sess->ctx, raw_bgra_buf, need, cur_w, cur_h, pts, true, LR_WIN_CODEC_RAW_BGRA);
                 last_enc_bgra_gen = bgra_gen;
                 last_enc_cursor_gen = cursor_gen;
+                last_enc_show_cursor = show_cursor ? 1 : 0;
                 last_enc_us = lr_win_monotonic_us();
                 encoded = true;
                 submitted_frame = true;
@@ -2579,6 +2586,7 @@ static DWORD WINAPI capture_thread_fn(LPVOID param) {
                         submitted_frame = true;
                         last_enc_bgra_gen = bgra_gen;
                         last_enc_cursor_gen = cursor_gen;
+                        last_enc_show_cursor = show_cursor ? 1 : 0;
                         last_enc_us = lr_win_monotonic_us();
                     }
                     SafeRelease(sample);

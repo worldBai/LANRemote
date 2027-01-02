@@ -892,6 +892,7 @@ impl PlatformBackend for WindowsPlatformBackend {
     fn set_privacy_hotkey(&self, hotkey: &DisconnectHotkey) {
         #[cfg(target_os = "windows")]
         {
+            win_hotkey::set_configured(hotkey);
             win_privacy::set_hotkey_label(&hotkey.display_string());
         }
         #[cfg(not(target_os = "windows"))]
@@ -1058,11 +1059,15 @@ mod win32_common {
 
 #[cfg(target_os = "windows")]
 mod win_hotkey {
-    use super::win32_common::{GetCurrentThreadId, GetMessageW, PeekMessageW, PostThreadMessageW, MSG};
+    use super::win32_common::{
+        GetCurrentThreadId, GetMessageW, GetModuleHandleW, PeekMessageW, PostThreadMessageW, MSG,
+    };
     use crate::traits::{DisconnectHotkey, DisconnectHotkeyGuard, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT};
+    use parking_lot::Mutex;
     use std::ffi::c_void;
     use std::mem::zeroed;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
     use std::thread;
 
     const HOTKEY_ID: i32 = 1;
@@ -1071,24 +1076,158 @@ mod win_hotkey {
     const MOD_SHIFT: u32 = 0x0004;
     const MOD_NOREPEAT: u32 = 0x4000;
     const WM_QUIT: u32 = 0x0012;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_HOTKEY: u32 = 0x0312;
     const PM_NOREMOVE: u32 = 0x0000;
+    const WH_KEYBOARD_LL: i32 = 13;
+    const HC_ACTION: i32 = 0;
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
+    const LLKHF_ALTDOWN: u32 = 0x0000_0020;
+    const VK_SHIFT: u32 = 0x10;
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const VK_LWIN: u32 = 0x5B;
+    const VK_RWIN: u32 = 0x5C;
+    const VK_LSHIFT: u32 = 0xA0;
+    const VK_RSHIFT: u32 = 0xA1;
+    const VK_LCONTROL: u32 = 0xA2;
+    const VK_RCONTROL: u32 = 0xA3;
+    const VK_LMENU: u32 = 0xA4;
+    const VK_RMENU: u32 = 0xA5;
+
+    #[repr(C)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 
     #[link(name = "user32")]
     extern "system" {
         fn RegisterHotKey(hwnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: HookProc,
+            hmod: *mut c_void,
+            dw_thread_id: u32,
+        ) -> *mut c_void;
+        fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
+        fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
     }
 
-    static ACTIVE_HOTKEY_VK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static ACTIVE_HOTKEY_MODS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static ACTIVE_HOTKEY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CONFIGURED_HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
+    static CONFIGURED_HOTKEY_MODS: AtomicU32 = AtomicU32::new(0);
+    static ACTIVE_HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
+    static ACTIVE_HOTKEY_MODS: AtomicU32 = AtomicU32::new(0);
+    static ACTIVE_HOTKEY_GEN: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK_LAST_FIRE_MS: AtomicU64 = AtomicU64::new(0);
+    static FALLBACK_HOTKEY_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>> =
+        Mutex::new(None);
+
+    pub fn debounce_hotkey_fire(last_ms: &AtomicU64, window_ms: u64) -> bool {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = (START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).max(1);
+        loop {
+            let prev = last_ms.load(Ordering::SeqCst);
+            if prev != 0 && now.saturating_sub(prev) < window_ms {
+                return false;
+            }
+            if last_ms
+                .compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    pub fn set_configured(hotkey: &DisconnectHotkey) {
+        if !hotkey.is_valid() {
+            return;
+        }
+        if let Some(vk) = logical_key_to_vk(&hotkey.key) {
+            CONFIGURED_HOTKEY_VK.store(vk, Ordering::SeqCst);
+            CONFIGURED_HOTKEY_MODS.store(hotkey.mod_bits(), Ordering::SeqCst);
+        }
+    }
 
     pub fn active_hotkey() -> (u32, u32) {
         (
-            ACTIVE_HOTKEY_VK.load(std::sync::atomic::Ordering::SeqCst),
-            ACTIVE_HOTKEY_MODS.load(std::sync::atomic::Ordering::SeqCst),
+            ACTIVE_HOTKEY_VK.load(Ordering::SeqCst),
+            ACTIVE_HOTKEY_MODS.load(Ordering::SeqCst),
         )
+    }
+
+    pub fn effective_hotkey() -> (u32, u32) {
+        let (vk, mods) = active_hotkey();
+        if vk != 0 && mods != 0 {
+            (vk, mods)
+        } else {
+            (
+                CONFIGURED_HOTKEY_VK.load(Ordering::SeqCst),
+                CONFIGURED_HOTKEY_MODS.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    pub unsafe fn modifiers_match(hk_mods: u32, kb_flags: u32) -> bool {
+        let is_down = |vk: u32| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+        let ctrl_down = is_down(VK_CONTROL) || is_down(VK_LCONTROL) || is_down(VK_RCONTROL);
+        let shift_down = is_down(VK_SHIFT) || is_down(VK_LSHIFT) || is_down(VK_RSHIFT);
+        let alt_down = (kb_flags & LLKHF_ALTDOWN) != 0
+            || is_down(VK_MENU)
+            || is_down(VK_LMENU)
+            || is_down(VK_RMENU);
+        let win_down = is_down(VK_LWIN) || is_down(VK_RWIN);
+        let need_ctrl = (hk_mods & HOTKEY_MOD_CTRL) != 0;
+        let need_shift = (hk_mods & HOTKEY_MOD_SHIFT) != 0;
+        let need_alt = (hk_mods & HOTKEY_MOD_ALT) != 0;
+        !win_down && ctrl_down == need_ctrl && shift_down == need_shift && alt_down == need_alt
+    }
+
+    unsafe extern "system" fn fallback_kb_hook_proc(
+        code: i32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if code == HC_ACTION
+                && l_param != 0
+                && (w_param == WM_KEYDOWN as usize || w_param == WM_SYSKEYDOWN as usize)
+            {
+                let kb = &*(l_param as *const KbdLlHookStruct);
+                let is_remote = (kb.flags & LLKHF_INJECTED) != 0
+                    && (kb.dw_extra_info as u32) == (super::LR_WIN_INPUT_EXTRA_MAGIC as u32);
+                if !is_remote {
+                    let (hk_vk, hk_mods) = active_hotkey();
+                    if hk_vk != 0
+                        && hk_mods != 0
+                        && kb.vk_code == hk_vk
+                        && modifiers_match(hk_mods, kb.flags)
+                    {
+                        if debounce_hotkey_fire(&FALLBACK_LAST_FIRE_MS, 250) {
+                            if let Some(cb) = FALLBACK_HOTKEY_CB.lock().clone() {
+                                thread::spawn(move || {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || cb(),
+                                    ));
+                                });
+                            }
+                        }
+                        return 1;
+                    }
+                }
+            }
+            CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param)
+        }))
+        .unwrap_or_else(|_| CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param))
     }
 
     pub fn logical_key_to_vk(key: &str) -> Option<u32> {
@@ -1150,8 +1289,11 @@ mod win_hotkey {
         if !hotkey.is_valid() {
             return None;
         }
+        set_configured(hotkey);
         let vk = logical_key_to_vk(&hotkey.key)?;
         let bits = hotkey.mod_bits();
+        let display = hotkey.display_string();
+        let cb_arc: Arc<dyn Fn() + Send + Sync + 'static> = Arc::from(on_trigger);
         let mut mods = MOD_NOREPEAT;
         if (bits & HOTKEY_MOD_CTRL) != 0 {
             mods |= MOD_CONTROL;
@@ -1170,25 +1312,46 @@ mod win_hotkey {
                 let mut msg: MSG = zeroed();
                 // Ensure the thread message queue exists before returning thread id.
                 PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, mods, vk) == 0 {
-                    let _ = ready_tx.send(None);
-                    return;
+                let registered = RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, mods, vk) != 0;
+                let mut fallback_hook: *mut c_void = std::ptr::null_mut();
+                if !registered {
+                    eprintln!(
+                        "[lanremote-win-hotkey] RegisterHotKey failed for {}, falling back to WH_KEYBOARD_LL",
+                        display
+                    );
+                    *FALLBACK_HOTKEY_CB.lock() = Some(Arc::clone(&cb_arc));
+                    let hinst = GetModuleHandleW(std::ptr::null());
+                    fallback_hook = SetWindowsHookExW(WH_KEYBOARD_LL, fallback_kb_hook_proc, hinst, 0);
+                    if fallback_hook.is_null() {
+                        *FALLBACK_HOTKEY_CB.lock() = None;
+                        let _ = ready_tx.send(None);
+                        return;
+                    }
                 }
                 let gen = ACTIVE_HOTKEY_GEN
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .fetch_add(1, Ordering::SeqCst)
                     .wrapping_add(1);
                 let tid = GetCurrentThreadId();
-                ACTIVE_HOTKEY_VK.store(vk, std::sync::atomic::Ordering::SeqCst);
-                ACTIVE_HOTKEY_MODS.store(bits, std::sync::atomic::Ordering::SeqCst);
+                FALLBACK_LAST_FIRE_MS.store(0, Ordering::SeqCst);
+                ACTIVE_HOTKEY_VK.store(vk, Ordering::SeqCst);
+                ACTIVE_HOTKEY_MODS.store(bits, Ordering::SeqCst);
                 let _ = ready_tx.send(Some((tid, thread::current().id(), gen)));
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            on_trigger();
+                            cb_arc();
                         }));
                     }
                 }
-                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                if registered {
+                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                }
+                if !fallback_hook.is_null() {
+                    UnhookWindowsHookEx(fallback_hook);
+                }
+                if ACTIVE_HOTKEY_GEN.load(Ordering::SeqCst) == gen {
+                    *FALLBACK_HOTKEY_CB.lock() = None;
+                }
             })
             .ok()?;
 
@@ -1197,9 +1360,10 @@ mod win_hotkey {
             return None;
         };
         Some(DisconnectHotkeyGuard::new(move || {
-            if ACTIVE_HOTKEY_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                ACTIVE_HOTKEY_VK.store(0, std::sync::atomic::Ordering::SeqCst);
-                ACTIVE_HOTKEY_MODS.store(0, std::sync::atomic::Ordering::SeqCst);
+            if ACTIVE_HOTKEY_GEN.load(Ordering::SeqCst) == gen {
+                ACTIVE_HOTKEY_VK.store(0, Ordering::SeqCst);
+                ACTIVE_HOTKEY_MODS.store(0, Ordering::SeqCst);
+                *FALLBACK_HOTKEY_CB.lock() = None;
             }
             unsafe {
                 PostThreadMessageW(tid, WM_QUIT, 0, 0);
@@ -2177,7 +2341,7 @@ mod win_privacy {
     use parking_lot::Mutex;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, OnceLock};
     use std::thread::{self, JoinHandle};
 
@@ -2219,9 +2383,6 @@ mod win_privacy {
     const HWND_TOPMOST: isize = -1;
     const LLMHF_INJECTED: u32 = 0x0000_0001;
     const LLKHF_INJECTED: u32 = 0x0000_0010;
-    const VK_CONTROL: u32 = 0x11;
-    const VK_SHIFT: u32 = 0x10;
-    const VK_MENU: u32 = 0x12;
 
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
@@ -2370,7 +2531,6 @@ mod win_privacy {
         ) -> *mut c_void;
         fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
         fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
-        fn GetAsyncKeyState(v_key: i32) -> i16;
         fn GetMessageExtraInfo() -> usize;
     }
 
@@ -2442,6 +2602,7 @@ mod win_privacy {
     static BUTTON_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
     static KB_HOOK_ATOMIC: AtomicIsize = AtomicIsize::new(0);
     static MOUSE_HOOK_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+    static PRIVACY_EXIT_LAST_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 
     fn trigger_emergency_exit() {
         let cb = EMERGENCY_EXIT_CB.lock().take();
@@ -2478,18 +2639,28 @@ mod win_privacy {
                 if is_remote {
                     return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
                 }
-                // Allow active global disconnect hotkey so host user can always exit.
-                let (hk_vk, hk_mods) = super::win_hotkey::active_hotkey();
-                if hk_vk != 0 && kb.vk_code == hk_vk {
-                    let ctrl_down = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
-                    let shift_down = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
-                    let alt_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
-                    let need_ctrl = (hk_mods & crate::traits::HOTKEY_MOD_CTRL) != 0;
-                    let need_shift = (hk_mods & crate::traits::HOTKEY_MOD_SHIFT) != 0;
-                    let need_alt = (hk_mods & crate::traits::HOTKEY_MOD_ALT) != 0;
-                    if ctrl_down == need_ctrl && shift_down == need_shift && alt_down == need_alt {
-                        return CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param);
+                // Handle active/configured global disconnect hotkey directly so host user can always exit.
+                let (hk_vk, hk_mods) = super::win_hotkey::effective_hotkey();
+                if hk_vk != 0
+                    && kb.vk_code == hk_vk
+                    && super::win_hotkey::modifiers_match(hk_mods, kb.flags)
+                {
+                    if (w_param == 0x0100 /* WM_KEYDOWN */ || w_param == 0x0104 /* WM_SYSKEYDOWN */)
+                        && super::win_hotkey::debounce_hotkey_fire(&PRIVACY_EXIT_LAST_FIRE_MS, 250)
+                    {
+                        let c_hwnd = CURTAIN_HWND_ATOMIC.load(Ordering::SeqCst);
+                        if c_hwnd != 0 {
+                            let _ = PostMessageW(
+                                c_hwnd as *mut c_void,
+                                WM_PRIVACY_EMERGENCY_EXIT,
+                                0,
+                                0,
+                            );
+                        } else {
+                            trigger_emergency_exit();
+                        }
                     }
+                    return 1;
                 }
                 // Allow modifier keys themselves so global hotkey combinations register cleanly.
                 if matches!(kb.vk_code, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5) {
@@ -2985,6 +3156,7 @@ mod win_privacy {
         let _op_guard = PRIVACY_OP_LOCK.lock();
         let _ = disable_locked();
         *EMERGENCY_EXIT_CB.lock() = Some(Arc::from(on_emergency_exit));
+        PRIVACY_EXIT_LAST_FIRE_MS.store(0, Ordering::SeqCst);
         BTN_HOVERED.store(false, Ordering::SeqCst);
         PRIVACY_DISPLAY_ID.store(display_id as i32, Ordering::SeqCst);
 

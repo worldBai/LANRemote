@@ -1182,6 +1182,32 @@ static void *hotkey_thread_fn(void *arg) {
         XGrabKey(dpy, (int)kc, base_mask | lock_variants[i], root, False, GrabModeAsync, GrabModeAsync);
     }
     XSync(dpy, False);
+    bool grab_failed = (lr_linux_priv_x11_last_error != 0);
+    KeyCode kc_ctrl_l = 0, kc_ctrl_r = 0;
+    KeyCode kc_shift_l = 0, kc_shift_r = 0;
+    KeyCode kc_alt_l = 0, kc_alt_r = 0;
+    KeyCode kc_super_l = 0, kc_super_r = 0;
+    bool was_down = false;
+    if (grab_failed) {
+        fprintf(
+            stderr,
+            "[lanremote] XGrabKey failed for %s (err=%d); falling back to XQueryKeymap polling\n",
+            key_name,
+            lr_linux_priv_x11_last_error
+        );
+        for (int i = 0; i < 4; i++) {
+            XUngrabKey(dpy, (int)kc, base_mask | lock_variants[i], root);
+        }
+        XSync(dpy, True);
+        kc_ctrl_l = XKeysymToKeycode(dpy, XK_Control_L);
+        kc_ctrl_r = XKeysymToKeycode(dpy, XK_Control_R);
+        kc_shift_l = XKeysymToKeycode(dpy, XK_Shift_L);
+        kc_shift_r = XKeysymToKeycode(dpy, XK_Shift_R);
+        kc_alt_l = XKeysymToKeycode(dpy, XK_Alt_L);
+        kc_alt_r = XKeysymToKeycode(dpy, XK_Alt_R);
+        kc_super_l = XKeysymToKeycode(dpy, XK_Super_L);
+        kc_super_r = XKeysymToKeycode(dpy, XK_Super_R);
+    }
 
     int xfd = ConnectionNumber(dpy);
     for (;;) {
@@ -1190,12 +1216,44 @@ static void *hotkey_thread_fn(void *arg) {
         pthread_mutex_unlock(&g_hotkey_mutex);
         if (stop) break;
 
-        while (XPending(dpy) > 0) {
-            XEvent ev;
-            XNextEvent(dpy, &ev);
-            if (ev.type == KeyPress &&
-                ev.xkey.keycode == kc &&
-                (ev.xkey.state & mod_filter) == base_mask) {
+        if (!grab_failed) {
+            while (XPending(dpy) > 0) {
+                XEvent ev;
+                XNextEvent(dpy, &ev);
+                if (ev.type == KeyPress &&
+                    ev.xkey.keycode == kc &&
+                    (ev.xkey.state & mod_filter) == base_mask) {
+                    pthread_mutex_lock(&g_hotkey_mutex);
+                    LRLinuxHotkeyCb cb = g_hotkey_cb;
+                    void *ctx = g_hotkey_ctx;
+                    pthread_mutex_unlock(&g_hotkey_mutex);
+                    if (cb) {
+                        cb(ctx);
+                    }
+                }
+            }
+            struct pollfd pfd = { .fd = xfd, .events = POLLIN, .revents = 0 };
+            (void)poll(&pfd, 1, 100);
+        } else {
+            char keys[32] = {0};
+            XQueryKeymap(dpy, keys);
+            bool key_down = (keys[kc >> 3] & (1 << (kc & 7))) != 0;
+            bool ctrl_down = (kc_ctrl_l && (keys[kc_ctrl_l >> 3] & (1 << (kc_ctrl_l & 7)))) ||
+                             (kc_ctrl_r && (keys[kc_ctrl_r >> 3] & (1 << (kc_ctrl_r & 7))));
+            bool shift_down = (kc_shift_l && (keys[kc_shift_l >> 3] & (1 << (kc_shift_l & 7)))) ||
+                              (kc_shift_r && (keys[kc_shift_r >> 3] & (1 << (kc_shift_r & 7))));
+            bool alt_down = (kc_alt_l && (keys[kc_alt_l >> 3] & (1 << (kc_alt_l & 7)))) ||
+                            (kc_alt_r && (keys[kc_alt_r >> 3] & (1 << (kc_alt_r & 7))));
+            bool super_down = (kc_super_l && (keys[kc_super_l >> 3] & (1 << (kc_super_l & 7)))) ||
+                              (kc_super_r && (keys[kc_super_r >> 3] & (1 << (kc_super_r & 7))));
+            bool need_ctrl = (mod_bits & 1u) != 0;
+            bool need_shift = (mod_bits & 2u) != 0;
+            bool need_alt = (mod_bits & 4u) != 0;
+            bool matched = key_down && !super_down &&
+                           ctrl_down == need_ctrl &&
+                           shift_down == need_shift &&
+                           alt_down == need_alt;
+            if (matched && !was_down) {
                 pthread_mutex_lock(&g_hotkey_mutex);
                 LRLinuxHotkeyCb cb = g_hotkey_cb;
                 void *ctx = g_hotkey_ctx;
@@ -1204,14 +1262,15 @@ static void *hotkey_thread_fn(void *arg) {
                     cb(ctx);
                 }
             }
+            was_down = matched;
+            (void)poll(NULL, 0, 50);
         }
-
-        struct pollfd pfd = { .fd = xfd, .events = POLLIN, .revents = 0 };
-        (void)poll(&pfd, 1, 100);
     }
 
-    for (int i = 0; i < 4; i++) {
-        XUngrabKey(dpy, (int)kc, base_mask | lock_variants[i], root);
+    if (!grab_failed) {
+        for (int i = 0; i < 4; i++) {
+            XUngrabKey(dpy, (int)kc, base_mask | lock_variants[i], root);
+        }
     }
     XSync(dpy, False);
     XCloseDisplay(dpy);

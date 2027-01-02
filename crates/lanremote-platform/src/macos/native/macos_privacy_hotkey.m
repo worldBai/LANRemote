@@ -1,5 +1,6 @@
 #import "macos_internal.h"
 
+#import <Carbon/Carbon.h>
 #import <IOKit/graphics/IOGraphicsLib.h>
 #import <dlfcn.h>
 
@@ -25,6 +26,7 @@ static _Atomic bool g_exit_button_visible = false;
 static _Atomic bool g_exit_button_hovered = false;
 static _Atomic bool g_exit_button_uses_event_tap = false;
 static _Atomic int32_t g_privacy_display_mode = 0; // 0 = Hint, 1 = FullBlack
+static _Atomic uint64_t g_privacy_phys_mods = 0;
 static CFMachPortRef g_event_tap = NULL;
 
 static float desired_privacy_brightness(int32_t mode, float saved) {
@@ -58,6 +60,12 @@ static bool g_hotkey_ready_done = false;
 static bool g_hotkey_ready_ok = false;
 static LREmergencyExitCb g_hotkey_cb = NULL;
 static void *g_hotkey_ctx = NULL;
+static uint64_t g_last_hotkey_fire_ns = 0;
+static EventHandlerRef g_carbon_hotkey_handler = NULL;
+static EventHotKeyRef g_carbon_hotkey_ref = NULL;
+static _Atomic uint64_t g_carbon_hotkey_gen = 0;
+static const OSType LR_CARBON_HOTKEY_SIG = 0x4C52484Bu; // 'LRHK'
+static const UInt32 LR_CARBON_HOTKEY_ID = 1u;
 
 static void stop_retained_runloop(CFRunLoopRef loop) {
     if (!loop) return;
@@ -67,6 +75,95 @@ static void stop_retained_runloop(CFRunLoopRef loop) {
     });
     CFRunLoopWakeUp(loop);
     CFRelease(loop);
+}
+
+static void fire_disconnect_hotkey_async(void) {
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&g_hotkey_mutex);
+    if (g_last_hotkey_fire_ns != 0 && (now_ns - g_last_hotkey_fire_ns) < 250000000ULL) {
+        pthread_mutex_unlock(&g_hotkey_mutex);
+        return;
+    }
+    g_last_hotkey_fire_ns = now_ns;
+    LREmergencyExitCb cb = g_hotkey_cb;
+    void *ctx = g_hotkey_ctx;
+    pthread_mutex_unlock(&g_hotkey_mutex);
+    if (cb) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            cb(ctx);
+        });
+    }
+}
+
+static OSStatus carbon_hotkey_handler(
+    EventHandlerCallRef nextHandler,
+    EventRef theEvent,
+    void *userData
+) {
+    (void)nextHandler;
+    (void)userData;
+    EventHotKeyID hk_id = {0, 0};
+    OSStatus st = GetEventParameter(
+        theEvent,
+        kEventParamDirectObject,
+        typeEventHotKeyID,
+        NULL,
+        sizeof(hk_id),
+        NULL,
+        &hk_id
+    );
+    if (st == noErr && hk_id.signature == LR_CARBON_HOTKEY_SIG && hk_id.id == LR_CARBON_HOTKEY_ID) {
+        fire_disconnect_hotkey_async();
+        return noErr;
+    }
+    return eventNotHandledErr;
+}
+
+static bool register_carbon_hotkey_on_main(uint16_t keycode, uint32_t mod_bits) {
+    if (g_carbon_hotkey_ref != NULL) {
+        UnregisterEventHotKey(g_carbon_hotkey_ref);
+        g_carbon_hotkey_ref = NULL;
+    }
+    if (g_carbon_hotkey_handler == NULL) {
+        EventTypeSpec ev_type = { kEventClassKeyboard, kEventHotKeyPressed };
+        OSStatus hst = InstallEventHandler(
+            GetApplicationEventTarget(),
+            NewEventHandlerUPP(carbon_hotkey_handler),
+            1,
+            &ev_type,
+            NULL,
+            &g_carbon_hotkey_handler
+        );
+        if (hst != noErr) {
+            g_carbon_hotkey_handler = NULL;
+            return false;
+        }
+    }
+    UInt32 carbon_mods = 0;
+    if (mod_bits & 1u) carbon_mods |= controlKey;
+    if (mod_bits & 2u) carbon_mods |= shiftKey;
+    if (mod_bits & 4u) carbon_mods |= optionKey;
+    EventHotKeyID hk_id = { LR_CARBON_HOTKEY_SIG, LR_CARBON_HOTKEY_ID };
+    OSStatus st = RegisterEventHotKey(
+        (UInt32)keycode,
+        carbon_mods,
+        hk_id,
+        GetApplicationEventTarget(),
+        0,
+        &g_carbon_hotkey_ref
+    );
+    if (st != noErr || g_carbon_hotkey_ref == NULL) {
+        g_carbon_hotkey_ref = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void unregister_carbon_hotkey_on_main(void) {
+    if (g_carbon_hotkey_ref != NULL) {
+        UnregisterEventHotKey(g_carbon_hotkey_ref);
+        g_carbon_hotkey_ref = NULL;
+    }
 }
 
 static bool event_matches_disconnect_hotkey(CGEventRef event) {
@@ -88,7 +185,18 @@ static bool event_matches_disconnect_hotkey(CGEventRef event) {
         kCGEventFlagMaskShift |
         kCGEventFlagMaskAlternate |
         kCGEventFlagMaskCommand;
-    return (flags & tracked) == required;
+    CGEventFlags cur_flags = flags & tracked;
+    if (cur_flags == required) {
+        return true;
+    }
+    // Fallback when privacy input lock is active and WindowServer cleared event flags.
+    pthread_mutex_lock(&g_privacy_mutex);
+    bool input_locked = g_privacy_status.local_input_blocked;
+    pthread_mutex_unlock(&g_privacy_mutex);
+    if (input_locked && cur_flags == 0) {
+        return ((CGEventFlags)atomic_load(&g_privacy_phys_mods) & tracked) == required;
+    }
+    return false;
 }
 
 static void update_shortcut_label_on_main(NSString *text) {
@@ -153,15 +261,9 @@ static CGEventRef hotkey_event_tap_cb(
         return event;
     }
     if (event_matches_disconnect_hotkey(event)) {
-        pthread_mutex_lock(&g_hotkey_mutex);
-        LREmergencyExitCb cb = g_hotkey_cb;
-        void *ctx = g_hotkey_ctx;
-        pthread_mutex_unlock(&g_hotkey_mutex);
-        if (cb) {
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                cb(ctx);
-            });
-        }
+        fire_disconnect_hotkey_async();
+        // Swallows the hotkey when running as an active tap; ignored in ListenOnly mode.
+        return NULL;
     }
     return event;
 }
@@ -170,14 +272,26 @@ static void *hotkey_event_tap_thread_fn(void *arg) {
     (void)arg;
     @autoreleasepool {
         CGEventMask mask = CGEventMaskBit(kCGEventKeyDown);
+        // Prefer an active tap (covered by Accessibility permission and swallows hotkey);
+        // fall back to ListenOnly when only Input Monitoring permission is granted.
         CFMachPortRef tap = CGEventTapCreate(
             kCGSessionEventTap,
             kCGHeadInsertEventTap,
-            kCGEventTapOptionListenOnly,
+            kCGEventTapOptionDefault,
             mask,
             hotkey_event_tap_cb,
             NULL
         );
+        if (!tap) {
+            tap = CGEventTapCreate(
+                kCGSessionEventTap,
+                kCGHeadInsertEventTap,
+                kCGEventTapOptionListenOnly,
+                mask,
+                hotkey_event_tap_cb,
+                NULL
+            );
+        }
         if (!tap) {
             pthread_mutex_lock(&g_hotkey_mutex);
             g_hotkey_ready_ok = false;
@@ -248,6 +362,34 @@ bool lr_hotkey_start(
     pthread_mutex_lock(&g_hotkey_mutex);
     g_hotkey_cb = cb;
     g_hotkey_ctx = ctx;
+    g_last_hotkey_fire_ns = 0;
+    pthread_mutex_unlock(&g_hotkey_mutex);
+
+    // Register Carbon global hotkey (requires zero TCC permissions and survives Secure Input).
+    // Only dispatch onto main when NSApp is actively running so --host-only CLI never blocks,
+    // and use a bounded semaphore wait so background callers cannot ABBA-deadlock with main.
+    uint64_t start_gen = atomic_fetch_add(&g_carbon_hotkey_gen, 1) + 1;
+    __block bool carbon_ok = false;
+    if (NSApp && [NSApp isRunning]) {
+        if ([NSThread isMainThread]) {
+            carbon_ok = register_carbon_hotkey_on_main(keycode, mod_bits);
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (atomic_load(&g_carbon_hotkey_gen) == start_gen) {
+                    carbon_ok = register_carbon_hotkey_on_main(keycode, mod_bits);
+                }
+                dispatch_semaphore_signal(sem);
+            });
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC)) != 0) {
+                // Main thread is currently busy; registration stays queued for start_gen.
+                carbon_ok = true;
+            }
+        }
+    }
+
+    bool tap_ok = false;
+    pthread_mutex_lock(&g_hotkey_mutex);
     g_hotkey_should_stop = false;
     g_hotkey_ready_done = false;
     g_hotkey_ready_ok = false;
@@ -255,29 +397,50 @@ bool lr_hotkey_start(
     int rc = pthread_create(&g_hotkey_thread, NULL, hotkey_event_tap_thread_fn, NULL);
     if (rc != 0) {
         g_hotkey_thread_running = false;
-        g_hotkey_cb = NULL;
-        g_hotkey_ctx = NULL;
         pthread_mutex_unlock(&g_hotkey_mutex);
-        return false;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 250000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-    while (!g_hotkey_ready_done) {
-        if (pthread_cond_timedwait(&g_hotkey_ready_cond, &g_hotkey_mutex, &ts) == ETIMEDOUT) {
-            break;
+    } else {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 250000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        while (!g_hotkey_ready_done) {
+            if (pthread_cond_timedwait(&g_hotkey_ready_cond, &g_hotkey_mutex, &ts) == ETIMEDOUT) {
+                break;
+            }
+        }
+        tap_ok = g_hotkey_ready_ok;
+        CFRunLoopRef failed_loop = NULL;
+        pthread_t failed_th;
+        bool join_failed = false;
+        if (!tap_ok) {
+            g_hotkey_should_stop = true;
+            if (g_hotkey_loop) {
+                CFRetain(g_hotkey_loop);
+                failed_loop = g_hotkey_loop;
+            }
+            if (g_hotkey_thread_running) {
+                g_hotkey_thread_running = false;
+                failed_th = g_hotkey_thread;
+                join_failed = true;
+            }
+        }
+        pthread_mutex_unlock(&g_hotkey_mutex);
+        if (!tap_ok) {
+            stop_retained_runloop(failed_loop);
+            if (join_failed) {
+                pthread_join(failed_th, NULL);
+            }
         }
     }
-    bool ok = g_hotkey_ready_ok;
-    pthread_mutex_unlock(&g_hotkey_mutex);
-    if (!ok) {
+
+    if (!carbon_ok && !tap_ok) {
         lr_hotkey_stop();
+        return false;
     }
-    return ok;
+    return true;
 }
 
 void lr_hotkey_stop(void) {
@@ -303,6 +466,21 @@ void lr_hotkey_stop(void) {
     stop_retained_runloop(loop);
     if (join_thread) {
         pthread_join(th, NULL);
+    }
+
+    uint64_t stop_gen = atomic_fetch_add(&g_carbon_hotkey_gen, 1) + 1;
+    if (NSApp && [NSApp isRunning]) {
+        if ([NSThread isMainThread]) {
+            if (atomic_load(&g_carbon_hotkey_gen) == stop_gen) {
+                unregister_carbon_hotkey_on_main();
+            }
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (atomic_load(&g_carbon_hotkey_gen) == stop_gen) {
+                    unregister_carbon_hotkey_on_main();
+                }
+            });
+        }
     }
 }
 
@@ -448,6 +626,18 @@ static CGEventRef privacy_event_tap_cb(
     // Allow remote injected events tagged with our magic user data.
     int64_t tag = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
     if (tag == LR_REMOTE_EVENT_TAG) {
+        return event;
+    }
+
+    // Allow modifier state changes through and track physical flags so macOS WindowServer
+    // and event_matches_disconnect_hotkey always see accurate Ctrl/Shift/Option state.
+    if (type == kCGEventFlagsChanged) {
+        const CGEventFlags tracked =
+            kCGEventFlagMaskControl |
+            kCGEventFlagMaskShift |
+            kCGEventFlagMaskAlternate |
+            kCGEventFlagMaskCommand;
+        atomic_store(&g_privacy_phys_mods, (uint64_t)(CGEventGetFlags(event) & tracked));
         return event;
     }
 
@@ -1006,6 +1196,7 @@ LRPrivacyStatus lr_privacy_enable(
         // before creating curtain windows (no async window recreation with new IDs).
         bool tap_ok = false;
         if (block_local_input) {
+            atomic_store(&g_privacy_phys_mods, 0);
             bool timed_out = false;
             bool join_failed_thread = false;
             pthread_t failed_th;
@@ -1105,6 +1296,7 @@ LRPrivacyStatus lr_privacy_disable(void) {
         g_privacy_status.active = false;
         g_privacy_status.brightness_dimmed = false;
         g_privacy_status.local_input_blocked = false;
+        atomic_store(&g_privacy_phys_mods, 0);
         pthread_mutex_unlock(&g_privacy_mutex);
 
         if (restore_b >= 0.0f) {

@@ -255,6 +255,12 @@ impl LanRemoteHost {
                     let _ = exit_tx.send(Some(format!("被控端通过快捷键 {display} 退出控制")));
                 }),
             );
+            if ctrl.hotkey_guard.is_none() {
+                tracing::warn!(
+                    "failed to register global disconnect hotkey: {}",
+                    new_hk.display_string()
+                );
+            }
         }
     }
 
@@ -685,17 +691,18 @@ impl Drop for SessionCleanupGuard {
             0u32
         };
         self.conn.close(close_code.into(), b"session ended");
-        {
+        let guard_to_drop = {
             let mut slot = self.active_session.lock();
             if slot
                 .as_ref()
                 .is_some_and(|ctrl| ctrl.exit_tx.same_channel(&self.session_exit_tx))
             {
-                if let Some(ctrl) = slot.take() {
-                    drop(ctrl.hotkey_guard);
-                }
+                slot.take().and_then(|ctrl| ctrl.hotkey_guard)
+            } else {
+                None
             }
-        }
+        };
+        drop(guard_to_drop);
         for h in self.task_handles.lock().drain(..) {
             h.abort();
         }
@@ -912,6 +919,11 @@ async fn handle_connection(
     platform.set_nvenc_config(config.nvenc);
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
     {
+        let stale_guard = {
+            let mut slot = active_session.lock();
+            slot.take().and_then(|old| old.hotkey_guard)
+        };
+        drop(stale_guard);
         let exit_tx_hk = session_exit_tx.clone();
         let display = hotkey.display_string();
         let hk_guard = platform.start_disconnect_hotkey(
@@ -920,11 +932,13 @@ async fn handle_connection(
                 let _ = exit_tx_hk.send(Some(format!("被控端通过快捷键 {display} 退出控制")));
             }),
         );
-        let mut slot = active_session.lock();
-        if let Some(old) = slot.take() {
-            drop(old.hotkey_guard);
+        if hk_guard.is_none() {
+            tracing::warn!(
+                "failed to register global disconnect hotkey: {}",
+                hotkey.display_string()
+            );
         }
-        *slot = Some(ActiveSessionControl {
+        *active_session.lock() = Some(ActiveSessionControl {
             exit_tx: session_exit_tx.clone(),
             hotkey_guard: hk_guard,
             ctrl_out_tx: ctrl_out_tx.downgrade(),

@@ -71,6 +71,8 @@ static pthread_mutex_t g_abs_pt_mutex = PTHREAD_MUTEX_INITIALIZER;
 static CGPoint g_last_abs_pt = {0};
 static bool g_has_last_abs_pt = false;
 static uint64_t g_last_pt_ns = 0;
+static double g_rel_rem_x = 0.0;
+static double g_rel_rem_y = 0.0;
 static pthread_mutex_t g_click_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_last_click_ns = 0;
 static CGPoint g_last_click_pt = {0};
@@ -109,6 +111,8 @@ bool lr_input_mouse_move(uint32_t display_id, float norm_x, float norm_y) {
     g_last_abs_pt = pt;
     g_has_last_abs_pt = true;
     g_last_pt_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_rel_rem_x = 0.0;
+    g_rel_rem_y = 0.0;
     pthread_mutex_unlock(&g_abs_pt_mutex);
 
     CGEventType type = kCGEventMouseMoved;
@@ -143,7 +147,25 @@ bool lr_input_mouse_move_relative(uint32_t display_id, float dx, float dy) {
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CGPoint pt = CGPointZero;
     bool need_query = true;
+    int64_t idx = 0;
+    int64_t idy = 0;
     pthread_mutex_lock(&g_abs_pt_mutex);
+    g_rel_rem_x += cdx;
+    g_rel_rem_y += cdy;
+    if (!isfinite(g_rel_rem_x)) g_rel_rem_x = 0.0;
+    if (!isfinite(g_rel_rem_y)) g_rel_rem_y = 0.0;
+    if (g_rel_rem_x > 32768.0) g_rel_rem_x = 32768.0;
+    if (g_rel_rem_x < -32768.0) g_rel_rem_x = -32768.0;
+    if (g_rel_rem_y > 32768.0) g_rel_rem_y = 32768.0;
+    if (g_rel_rem_y < -32768.0) g_rel_rem_y = -32768.0;
+    idx = (int64_t)llround(g_rel_rem_x);
+    idy = (int64_t)llround(g_rel_rem_y);
+    g_rel_rem_x -= (double)idx;
+    g_rel_rem_y -= (double)idy;
+    if (idx == 0 && idy == 0) {
+        pthread_mutex_unlock(&g_abs_pt_mutex);
+        return true;
+    }
     if (g_has_last_abs_pt && (now_ns - g_last_pt_ns) <= 250000000ULL) {
         pt = g_last_abs_pt;
         need_query = false;
@@ -156,8 +178,8 @@ bool lr_input_mouse_move_relative(uint32_t display_id, float dx, float dy) {
     }
 
     CGRect bounds = lr_macos_priv_cached_display_bounds(display_id);
-    pt.x += cdx;
-    pt.y += cdy;
+    pt.x += (double)idx;
+    pt.y += (double)idy;
     if (pt.x < bounds.origin.x) pt.x = bounds.origin.x;
     if (pt.x > bounds.origin.x + bounds.size.width - 1.0) pt.x = bounds.origin.x + bounds.size.width - 1.0;
     if (pt.y < bounds.origin.y) pt.y = bounds.origin.y;
@@ -183,8 +205,8 @@ bool lr_input_mouse_move_relative(uint32_t display_id, float dx, float dy) {
     }
     CGEventRef ev = CGEventCreateMouseEvent(src, type, pt, btn);
     if (!ev) return false;
-    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, (int64_t)llround(cdx));
-    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, (int64_t)llround(cdy));
+    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, idx);
+    CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, idy);
     post_tagged_event(ev);
     return true;
 }
@@ -250,6 +272,8 @@ bool lr_input_mouse_button(
     g_last_abs_pt = pt;
     g_has_last_abs_pt = true;
     g_last_pt_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_rel_rem_x = 0.0;
+    g_rel_rem_y = 0.0;
     pthread_mutex_unlock(&g_abs_pt_mutex);
     if (pressed && need_pre_move) {
         CGEventRef move_ev = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
@@ -307,6 +331,8 @@ void lr_input_release_all(void) {
     if (g_has_last_abs_pt) {
         pt = g_last_abs_pt;
     }
+    g_rel_rem_x = 0.0;
+    g_rel_rem_y = 0.0;
     pthread_mutex_unlock(&g_abs_pt_mutex);
 
     if (atomic_exchange(&g_left_btn_down, false)) {
