@@ -1,5 +1,5 @@
 use crate::i18n::Strings;
-use crate::keymap::{egui_key_to_vk, normalize_egui_key};
+use crate::keymap::{egui_key_to_canonical, egui_key_to_vk, normalize_egui_key};
 use crate::state::{ActiveSessionState, HudMode, LanRemoteApp, ResolutionPreset};
 use crate::theme::Palette;
 use crate::views::clipboard_files;
@@ -9,8 +9,51 @@ use egui::{
     Stroke, TextureOptions, Vec2,
 };
 use lanremote_core::{AbrState, AppLanguage};
-use lanremote_platform::FramePixelData;
+use lanremote_platform::{DisconnectHotkey, FramePixelData};
 use lanremote_protocol::{InputEvent, KeyEvent, Modifiers, MouseButton, ResolutionMode, VideoCodec};
+
+fn matches_session_hotkey(ev: &egui::Event, target: egui::Key) -> bool {
+    matches!(
+        ev,
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if (*key == target || *physical_key == Some(target))
+            && modifiers.alt
+            && (modifiers.ctrl || modifiers.command)
+    )
+}
+
+fn matches_disconnect_hotkey(ev: &egui::Event, hk: &DisconnectHotkey) -> bool {
+    if !hk.is_valid() {
+        return false;
+    }
+    let egui::Event::Key {
+        key,
+        physical_key,
+        pressed: true,
+        repeat: false,
+        modifiers,
+        ..
+    } = ev
+    else {
+        return false;
+    };
+    if modifiers.mac_cmd
+        || modifiers.ctrl != hk.ctrl
+        || modifiers.shift != hk.shift
+        || modifiers.alt != hk.alt
+    {
+        return false;
+    }
+    let norm = normalize_egui_key(*key, *physical_key);
+    egui_key_to_canonical(norm) == Some(hk.key.as_str())
+        || physical_key.and_then(egui_key_to_canonical) == Some(hk.key.as_str())
+}
 
 pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
     let p = app.palette();
@@ -32,39 +75,37 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
         .is_some();
     let focused = ctx.input(|i| i.focused);
     let wants_kb = ctx.wants_keyboard_input();
+    let fps_locked_now = app
+        .session
+        .as_ref()
+        .map(|s| s.fps_mouse_lock)
+        .unwrap_or(false);
     let toggle_fps_hotkey = !approval_open
         && !is_reconnecting
-        && !wants_kb
+        && (!wants_kb || fps_locked_now)
         && ctx.input(|i| {
-            i.events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::Key {
-                        key: egui::Key::G,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if modifiers.alt && (modifiers.ctrl || modifiers.command)
-                )
-            })
+            i.events
+                .iter()
+                .any(|ev| matches_session_hotkey(ev, egui::Key::G))
         });
     let toggle_fs_hotkey = !approval_open
-        && !wants_kb
+        && (!wants_kb || fps_locked_now)
         && ctx.input(|i| {
-            i.events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::Key {
-                        key: egui::Key::F,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if modifiers.alt && (modifiers.ctrl || modifiers.command)
-                )
-            })
+            i.events
+                .iter()
+                .any(|ev| matches_session_hotkey(ev, egui::Key::F))
         });
+    let disconnect_hk = app.config.disconnect_hotkey.clone();
+    let disconnect_hotkey_pressed = !approval_open
+        && (!wants_kb || fps_locked_now)
+        && ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|ev| matches_disconnect_hotkey(ev, &disconnect_hk))
+        });
+    if disconnect_hotkey_pressed {
+        want_disconnect = true;
+    }
     let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut consumed_escape = false;
 
@@ -82,6 +123,7 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
             sess.fps_mouse_lock = !sess.fps_mouse_lock;
             if sess.fps_mouse_lock {
                 sess.show_hud_menu = false;
+                sess.show_drawer = false;
             }
         }
         if toggle_fs_hotkey {
@@ -96,16 +138,6 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
         if esc_pressed && sess.show_hud_menu {
             sess.show_hud_menu = false;
             consumed_escape = true;
-        }
-        if sess.fps_mouse_lock != sess.fps_lock_applied {
-            sess.fps_lock_applied = sess.fps_mouse_lock;
-            if sess.fps_mouse_lock {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
-                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
-            }
         }
     }
 
@@ -149,7 +181,10 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
                     Stroke::new(1.0_f32, p.border),
                 );
                 if let Some(sess) = app.session.as_mut() {
-                    render_docked_bar(sess, &p, s, ui, &mut want_disconnect);
+                    let fps_locked = sess.fps_mouse_lock;
+                    ui.add_enabled_ui(!fps_locked, |ui| {
+                        render_docked_bar(sess, &p, s, ui, &mut want_disconnect);
+                    });
                 }
             });
         if let Some(sess) = app.session.as_mut() {
@@ -158,7 +193,11 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
     }
 
     // Right-side drawer for Clipboard & File Transfer
-    let show_drawer = app.session.as_ref().map(|s| s.show_drawer).unwrap_or(false);
+    let show_drawer = app
+        .session
+        .as_ref()
+        .map(|s| s.show_drawer && !s.fps_mouse_lock)
+        .unwrap_or(false);
     if show_drawer {
         let recv_dir = app.config.receive_dir.clone();
         let rt = app.rt.clone();
@@ -194,92 +233,103 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
         .frame(egui::Frame::new().fill(Color32::BLACK))
         .show(ctx, |ui| {
             if let Some(sess) = app.session.as_mut() {
-                render_viewport(sess, &p, s, ui, ctx, approval_open, consumed_escape);
+                render_viewport(
+                    sess,
+                    &p,
+                    s,
+                    ui,
+                    ctx,
+                    approval_open,
+                    consumed_escape,
+                    &disconnect_hk,
+                );
             }
         });
 
     // Minimalist Floating Capsule HUD + on-demand More Popover
     if let Some(sess) = app.session.as_mut() {
-        match sess.hud_mode {
-            HudMode::Floating => {
-                let area_resp = egui::Area::new(egui::Id::new("remote_hud_floating"))
-                    .order(egui::Order::Foreground)
-                    .fade_in(false)
-                    .anchor(Align2::CENTER_TOP, [0.0, 10.0])
-                    .show(ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(p.hud_bg)
-                            .stroke(Stroke::new(1.0_f32, p.hud_border))
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .shadow(Shadow {
-                                offset: [0, 8],
-                                blur: 24,
-                                spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 145),
-                            })
-                            .show(ui, |ui| {
-                                render_minimal_capsule(sess, &p, s, ui, &mut want_disconnect);
-                            });
-                    });
-                sess.last_overlay_rects.push(area_resp.response.rect);
-            }
-            HudMode::Collapsed => {
-                let tel = sess.client.telemetry();
-                let dot_color = rtt_color(&p, tel.rtt_ms);
-                let (fps_i, rtt_i) = clamp_metric_values(tel.fps, tel.rtt_ms);
-                let area_resp = egui::Area::new(egui::Id::new("remote_hud_collapsed"))
-                    .order(egui::Order::Foreground)
-                    .fade_in(false)
-                    .anchor(Align2::CENTER_TOP, [0.0, 6.0])
-                    .show(ctx, |ui| {
-                        let resp = egui::Frame::new()
-                            .fill(p.hud_bg)
-                            .stroke(Stroke::new(1.0_f32, p.hud_border))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                widgets::row_center_h(ui, 20.0, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let text_col = Color32::from_rgb(226, 232, 240);
-                                    let _ = paint_fixed_metric_pill(
-                                        ui,
-                                        20.0,
-                                        11.0,
-                                        0.0,
-                                        6.0,
-                                        dot_color,
-                                        text_col,
-                                        Color32::from_rgb(160, 174, 192),
-                                        text_col,
-                                        Color32::TRANSPARENT,
-                                        fps_i,
-                                        rtt_i,
-                                        Sense::hover(),
-                                    );
-                                    widgets::draw_icon(
-                                        ui,
-                                        IconKind::Expand,
-                                        12.0,
-                                        Color32::from_rgb(203, 213, 225),
-                                    );
+        if !sess.fps_mouse_lock {
+            match sess.hud_mode {
+                HudMode::Floating => {
+                    let area_resp = egui::Area::new(egui::Id::new("remote_hud_floating"))
+                        .order(egui::Order::Foreground)
+                        .fade_in(false)
+                        .anchor(Align2::CENTER_TOP, [0.0, 10.0])
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(p.hud_bg)
+                                .stroke(Stroke::new(1.0_f32, p.hud_border))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .shadow(Shadow {
+                                    offset: [0, 8],
+                                    blur: 24,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                                })
+                                .show(ui, |ui| {
+                                    render_minimal_capsule(sess, &p, s, ui, &mut want_disconnect);
                                 });
-                            })
-                            .response;
-                        if resp
-                            .interact(Sense::click())
-                            .on_hover_text(s.tooltip_expand_hud)
-                            .clicked()
-                        {
-                            sess.hud_mode = HudMode::Floating;
-                        }
-                    });
-                sess.last_overlay_rects.push(area_resp.response.rect);
+                        });
+                    sess.last_overlay_rects.push(area_resp.response.rect);
+                }
+                HudMode::Collapsed => {
+                    let tel = sess.client.telemetry();
+                    let dot_color = rtt_color(&p, tel.rtt_ms);
+                    let (fps_i, rtt_i) = clamp_metric_values(tel.fps, tel.rtt_ms);
+                    let area_resp = egui::Area::new(egui::Id::new("remote_hud_collapsed"))
+                        .order(egui::Order::Foreground)
+                        .fade_in(false)
+                        .anchor(Align2::CENTER_TOP, [0.0, 6.0])
+                        .show(ctx, |ui| {
+                            let resp = egui::Frame::new()
+                                .fill(p.hud_bg)
+                                .stroke(Stroke::new(1.0_f32, p.hud_border))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    widgets::row_center_h(ui, 20.0, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let text_col = Color32::from_rgb(226, 232, 240);
+                                        let _ = paint_fixed_metric_pill(
+                                            ui,
+                                            20.0,
+                                            11.0,
+                                            0.0,
+                                            6.0,
+                                            dot_color,
+                                            text_col,
+                                            Color32::from_rgb(160, 174, 192),
+                                            text_col,
+                                            Color32::TRANSPARENT,
+                                            fps_i,
+                                            rtt_i,
+                                            Sense::hover(),
+                                        );
+                                        widgets::draw_icon(
+                                            ui,
+                                            IconKind::Expand,
+                                            12.0,
+                                            Color32::from_rgb(203, 213, 225),
+                                        );
+                                    });
+                                })
+                                .response;
+                            if resp
+                                .interact(Sense::click())
+                                .on_hover_text(s.tooltip_expand_hud)
+                                .clicked()
+                            {
+                                sess.hud_mode = HudMode::Floating;
+                            }
+                        });
+                    sess.last_overlay_rects.push(area_resp.response.rect);
+                }
+                HudMode::Docked => {}
             }
-            HudMode::Docked => {}
         }
 
-        if sess.show_hud_menu && sess.hud_mode != HudMode::Collapsed {
+        if sess.show_hud_menu && !sess.fps_mouse_lock && sess.hud_mode != HudMode::Collapsed {
             let anchor_y = if sess.hud_mode == HudMode::Docked {
                 50.0
             } else {
@@ -303,6 +353,7 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
         if sess.fps_mouse_lock {
             egui::Area::new(egui::Id::new("fps_lock_hint"))
                 .order(egui::Order::Tooltip)
+                .interactable(false)
                 .anchor(Align2::CENTER_BOTTOM, [0.0, -14.0])
                 .show(ctx, |ui| {
                     egui::Frame::new()
@@ -325,6 +376,50 @@ pub fn render(app: &mut LanRemoteApp, ctx: &egui::Context) {
     }
 
     if let Some(sess) = app.session.as_mut() {
+        if sess.fps_mouse_lock {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        if sess.fps_mouse_lock != sess.fps_lock_applied {
+            sess.fps_lock_applied = sess.fps_mouse_lock;
+            if sess.fps_mouse_lock {
+                sess.show_hud_menu = false;
+                sess.show_drawer = false;
+                sess.pointer_dragging = false;
+                sess.fps_last_pointer_pos = None;
+                sess.fps_warp_skip_frames = 2;
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                let center = sess
+                    .last_image_rect
+                    .map(|r| r.center())
+                    .unwrap_or_else(|| ctx.screen_rect().center());
+                // CRITICAL ORDER (macOS): CursorPosition MUST precede CursorGrab::Locked,
+                // because winit's macOS set_cursor_position re-associates mouse & cursor.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(center));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                    crate::state::fps_cursor_grab_mode(),
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+                // Keep host cursor compositing enabled while local cursor is hidden so desktop/menus stay visible.
+                sess.client
+                    .set_show_remote_cursor(sess.effective_show_remote_cursor());
+                ctx.request_repaint();
+            } else {
+                sess.release_fps_held_buttons();
+                sess.fps_last_pointer_pos = None;
+                sess.fps_warp_skip_frames = 0;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+                sess.client
+                    .set_show_remote_cursor(sess.effective_show_remote_cursor());
+                ctx.request_repaint();
+            }
+        }
         if sess.fullscreen != sess.fullscreen_applied {
             sess.fullscreen_applied = sess.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(sess.fullscreen));
@@ -636,6 +731,7 @@ fn render_minimal_capsule(
             sess.fps_mouse_lock = !sess.fps_mouse_lock;
             if sess.fps_mouse_lock {
                 sess.show_hud_menu = false;
+                sess.show_drawer = false;
             }
         }
 
@@ -975,6 +1071,7 @@ fn render_docked_bar(
                 sess.fps_mouse_lock = !sess.fps_mouse_lock;
                 if sess.fps_mouse_lock {
                     sess.show_hud_menu = false;
+                    sess.show_drawer = false;
                 }
             }
             let audio_icon = if sess.audio_enabled {
@@ -1425,7 +1522,8 @@ fn render_more_popover(
                 widgets::setting_row(ui, p, s.menu_remote_cursor, None, |ui| {
                     if widgets::toggle_switch(ui, p, &mut sess.remote_cursor_mode).changed() {
                         sess.snapshot.remote_cursor_mode = sess.remote_cursor_mode;
-                        sess.client.set_show_remote_cursor(sess.remote_cursor_mode);
+                        sess.client
+                            .set_show_remote_cursor(sess.effective_show_remote_cursor());
                         *out.remote_cursor_changed = Some(sess.remote_cursor_mode);
                     }
                 });
@@ -1501,6 +1599,7 @@ fn render_viewport(
     ctx: &egui::Context,
     approval_open: bool,
     consumed_escape: bool,
+    disconnect_hotkey: &DisconnectHotkey,
 ) {
     sess.frame_wake_pending
         .store(false, std::sync::atomic::Ordering::Release);
@@ -1676,54 +1775,61 @@ fn render_viewport(
 
     let focused = ctx.input(|i| i.focused);
     // Do not leak input to host while the More popover or approval modal is open.
-    if sess.fps_mouse_lock && !approval_open {
-        let sens = sess.fps_sensitivity;
-        let already_sent_rel = sess.rel_sent_this_frame;
-        ctx.input(|i| {
-            if !already_sent_rel {
+    if sess.fps_mouse_lock {
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        if sess.fps_lock_applied && focused && !approval_open && !sess.rel_sent_this_frame {
+            let sens = sess.fps_sensitivity;
+            ctx.input(|i| {
                 let mut rel = Vec2::ZERO;
                 for ev in &i.events {
                     if let egui::Event::MouseMoved(delta) = ev {
                         rel += *delta;
                     }
                 }
-                if rel == Vec2::ZERO {
+                if rel == Vec2::ZERO && sess.fps_warp_skip_frames == 0 {
                     rel = i.pointer.delta();
                 }
+                sess.fps_warp_skip_frames = sess.fps_warp_skip_frames.saturating_sub(1);
                 if rel != Vec2::ZERO {
                     sess.client.send_input(InputEvent::MouseMoveRelative {
                         dx: rel.x * sens * ppp,
                         dy: rel.y * sens * ppp,
                     });
                 }
-            }
-            for (egui_btn, wire_btn) in [
-                (egui::PointerButton::Primary, MouseButton::Left),
-                (egui::PointerButton::Secondary, MouseButton::Right),
-                (egui::PointerButton::Middle, MouseButton::Middle),
-            ] {
-                if i.pointer.button_pressed(egui_btn) {
-                    sess.client.send_input(InputEvent::MouseButtonRelative {
-                        button: wire_btn,
-                        pressed: true,
+                for egui_btn in [
+                    egui::PointerButton::Primary,
+                    egui::PointerButton::Secondary,
+                    egui::PointerButton::Middle,
+                    egui::PointerButton::Extra1,
+                    egui::PointerButton::Extra2,
+                ] {
+                    let wire_btn = crate::state::egui_pointer_btn_to_wire(egui_btn);
+                    let bit = crate::state::mouse_btn_bit(wire_btn);
+                    if i.pointer.button_pressed(egui_btn) {
+                        sess.fps_held_buttons |= bit;
+                        sess.client.send_input(InputEvent::MouseButtonRelative {
+                            button: wire_btn,
+                            pressed: true,
+                        });
+                    }
+                    if i.pointer.button_released(egui_btn) {
+                        sess.fps_held_buttons &= !bit;
+                        sess.client.send_input(InputEvent::MouseButtonRelative {
+                            button: wire_btn,
+                            pressed: false,
+                        });
+                    }
+                }
+                let scroll = i.raw_scroll_delta;
+                if scroll != Vec2::ZERO {
+                    sess.client.send_input(InputEvent::MouseWheel {
+                        dx: scroll.x,
+                        dy: scroll.y,
                     });
                 }
-                if i.pointer.button_released(egui_btn) {
-                    sess.client.send_input(InputEvent::MouseButtonRelative {
-                        button: wire_btn,
-                        pressed: false,
-                    });
-                }
-            }
-            let scroll = i.raw_scroll_delta;
-            if scroll != Vec2::ZERO {
-                sess.client.send_input(InputEvent::MouseWheel {
-                    dx: scroll.x,
-                    dy: scroll.y,
-                });
-            }
-        });
-    } else if !sess.show_hud_menu && !approval_open {
+            });
+        }
+    } else if !sess.fps_mouse_lock && !sess.show_hud_menu && !approval_open {
         let (any_down, any_pressed, latest_pos) = ctx.input(|i| {
             (
                 i.pointer.any_down(),
@@ -1811,7 +1917,10 @@ fn render_viewport(
     }
     sess.rel_sent_this_frame = false;
 
-    let forward_kb = focused && !approval_open && !sess.show_hud_menu && !ctx.wants_keyboard_input();
+    let forward_kb = focused
+        && !approval_open
+        && !sess.show_hud_menu
+        && (sess.fps_mouse_lock || !ctx.wants_keyboard_input());
     if forward_kb {
         ctx.input(|i| {
             let cmd_mods = Modifiers {
@@ -1833,9 +1942,22 @@ fn render_viewport(
                         if consumed_escape && norm_key == egui::Key::Escape {
                             continue;
                         }
-                        if matches!(norm_key, egui::Key::G | egui::Key::F)
+                        if (matches!(norm_key, egui::Key::G | egui::Key::F)
+                            || matches!(*physical_key, Some(egui::Key::G | egui::Key::F)))
                             && modifiers.alt
                             && (modifiers.ctrl || modifiers.command)
+                        {
+                            continue;
+                        }
+                        if disconnect_hotkey.is_valid()
+                            && !modifiers.mac_cmd
+                            && modifiers.ctrl == disconnect_hotkey.ctrl
+                            && modifiers.shift == disconnect_hotkey.shift
+                            && modifiers.alt == disconnect_hotkey.alt
+                            && (egui_key_to_canonical(norm_key)
+                                == Some(disconnect_hotkey.key.as_str())
+                                || physical_key.and_then(egui_key_to_canonical)
+                                    == Some(disconnect_hotkey.key.as_str()))
                         {
                             continue;
                         }
@@ -1903,7 +2025,10 @@ fn render_viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_aspect_preserving_resolution;
+    use super::{
+        clamp_aspect_preserving_resolution, matches_disconnect_hotkey, matches_session_hotkey,
+    };
+    use lanremote_platform::DisconnectHotkey;
 
     #[test]
     fn clamp_aspect_preserving_resolution_scales_over_4k_and_evens() {
@@ -1912,5 +2037,126 @@ mod tests {
         assert_eq!(clamp_aspect_preserving_resolution(5120, 2880), (3840, 2160));
         assert_eq!(clamp_aspect_preserving_resolution(1921, 1081), (1920, 1080));
         assert_eq!(clamp_aspect_preserving_resolution(100, 100), (320, 240));
+    }
+
+    #[test]
+    fn matches_session_hotkey_supports_physical_key_and_rejects_others() {
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let cmd_alt = egui::Modifiers {
+            command: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ev_logical = egui::Event::Key {
+            key: egui::Key::G,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_alt,
+        };
+        assert!(matches_session_hotkey(&ev_logical, egui::Key::G));
+        assert!(!matches_session_hotkey(&ev_logical, egui::Key::F));
+
+        // macOS Option+G may report a non-G logical key while keeping physical_key = Some(Key::G).
+        let ev_physical = egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::G),
+            pressed: true,
+            repeat: false,
+            modifiers: cmd_alt,
+        };
+        assert!(matches_session_hotkey(&ev_physical, egui::Key::G));
+
+        let ev_repeat = egui::Event::Key {
+            key: egui::Key::G,
+            physical_key: Some(egui::Key::G),
+            pressed: true,
+            repeat: true,
+            modifiers: ctrl_alt,
+        };
+        assert!(!matches_session_hotkey(&ev_repeat, egui::Key::G));
+
+        let ev_missing_alt = egui::Event::Key {
+            key: egui::Key::G,
+            physical_key: Some(egui::Key::G),
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl_only,
+        };
+        assert!(!matches_session_hotkey(&ev_missing_alt, egui::Key::G));
+    }
+
+    #[test]
+    fn matches_disconnect_hotkey_handles_default_physical_key_and_modifiers() {
+        let default_hk = DisconnectHotkey::default();
+        let all_mods = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ev_default = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: all_mods,
+        };
+        assert!(matches_disconnect_hotkey(&ev_default, &default_hk));
+
+        // Extra mac_cmd must not match.
+        let ev_with_cmd = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                mac_cmd: true,
+                ..all_mods
+            },
+        };
+        assert!(!matches_disconnect_hotkey(&ev_with_cmd, &default_hk));
+
+        // Missing shift must not match.
+        let ev_missing_shift = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift: false,
+                ..all_mods
+            },
+        };
+        assert!(!matches_disconnect_hotkey(&ev_missing_shift, &default_hk));
+
+        // Custom hotkey supports physical_key fallback when macOS Option remaps logical key.
+        let custom_hk = DisconnectHotkey {
+            ctrl: true,
+            shift: false,
+            alt: true,
+            key: "Q".into(),
+        };
+        let ev_opt_q = egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::Q),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert!(matches_disconnect_hotkey(&ev_opt_q, &custom_hk));
+        assert!(!matches_disconnect_hotkey(&ev_opt_q, &default_hk));
     }
 }

@@ -870,86 +870,6 @@ fn render_host_tab(
     }
 }
 
-fn egui_key_to_canonical(key: egui::Key) -> Option<&'static str> {
-    let name = match key {
-        egui::Key::A => "A",
-        egui::Key::B => "B",
-        egui::Key::C => "C",
-        egui::Key::D => "D",
-        egui::Key::E => "E",
-        egui::Key::F => "F",
-        egui::Key::G => "G",
-        egui::Key::H => "H",
-        egui::Key::I => "I",
-        egui::Key::J => "J",
-        egui::Key::K => "K",
-        egui::Key::L => "L",
-        egui::Key::M => "M",
-        egui::Key::N => "N",
-        egui::Key::O => "O",
-        egui::Key::P => "P",
-        egui::Key::Q => "Q",
-        egui::Key::R => "R",
-        egui::Key::S => "S",
-        egui::Key::T => "T",
-        egui::Key::U => "U",
-        egui::Key::V => "V",
-        egui::Key::W => "W",
-        egui::Key::X => "X",
-        egui::Key::Y => "Y",
-        egui::Key::Z => "Z",
-        egui::Key::Num0 => "Num0",
-        egui::Key::Num1 => "Num1",
-        egui::Key::Num2 => "Num2",
-        egui::Key::Num3 => "Num3",
-        egui::Key::Num4 => "Num4",
-        egui::Key::Num5 => "Num5",
-        egui::Key::Num6 => "Num6",
-        egui::Key::Num7 => "Num7",
-        egui::Key::Num8 => "Num8",
-        egui::Key::Num9 => "Num9",
-        egui::Key::F1 => "F1",
-        egui::Key::F2 => "F2",
-        egui::Key::F3 => "F3",
-        egui::Key::F4 => "F4",
-        egui::Key::F5 => "F5",
-        egui::Key::F6 => "F6",
-        egui::Key::F7 => "F7",
-        egui::Key::F8 => "F8",
-        egui::Key::F9 => "F9",
-        egui::Key::F10 => "F10",
-        egui::Key::F11 => "F11",
-        egui::Key::F12 => "F12",
-        egui::Key::Escape => "Escape",
-        egui::Key::Enter => "Enter",
-        egui::Key::Tab => "Tab",
-        egui::Key::Space => "Space",
-        egui::Key::Backspace => "Backspace",
-        egui::Key::Delete => "Delete",
-        egui::Key::Home => "Home",
-        egui::Key::End => "End",
-        egui::Key::PageUp => "PageUp",
-        egui::Key::PageDown => "PageDown",
-        egui::Key::ArrowLeft => "ArrowLeft",
-        egui::Key::ArrowRight => "ArrowRight",
-        egui::Key::ArrowUp => "ArrowUp",
-        egui::Key::ArrowDown => "ArrowDown",
-        egui::Key::Minus => "Minus",
-        egui::Key::Equals => "Equals",
-        egui::Key::OpenBracket => "OpenBracket",
-        egui::Key::CloseBracket => "CloseBracket",
-        egui::Key::Backslash => "Backslash",
-        egui::Key::Semicolon => "Semicolon",
-        egui::Key::Quote => "Quote",
-        egui::Key::Comma => "Comma",
-        egui::Key::Period => "Period",
-        egui::Key::Slash => "Slash",
-        egui::Key::Backtick => "Backtick",
-        _ => return None,
-    };
-    Some(name)
-}
-
 fn capture_disconnect_hotkey_input(app: &mut LanRemoteApp, ui: &egui::Ui) {
     if ui.ctx().wants_keyboard_input() {
         return;
@@ -978,7 +898,7 @@ fn capture_disconnect_hotkey_input(app: &mut LanRemoteApp, ui: &egui::Ui) {
                 app.recording_disconnect_hotkey = false;
                 return;
             }
-            let Some(canonical) = egui_key_to_canonical(key) else {
+            let Some(canonical) = crate::keymap::egui_key_to_canonical(key) else {
                 continue;
             };
             if !ctrl && !shift && !alt {

@@ -13,7 +13,8 @@ use lanremote_platform::{
     TrayLabels,
 };
 use lanremote_protocol::{
-    AuthCredentials, DisplayDescriptor, HostInfo, ResolutionMode, VideoCodec,
+    AuthCredentials, DisplayDescriptor, HostInfo, InputEvent, MouseButton, ResolutionMode,
+    VideoCodec,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -23,6 +24,160 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_linux_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("WINIT_UNIX_BACKEND").as_deref() != Some(std::ffi::OsStr::new("x11"))
+}
+
+pub(crate) fn fps_cursor_grab_mode() -> egui::CursorGrab {
+    #[cfg(target_os = "linux")]
+    {
+        if is_linux_wayland() {
+            egui::CursorGrab::Locked
+        } else {
+            egui::CursorGrab::Confined
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        egui::CursorGrab::Locked
+    }
+}
+
+pub(crate) fn egui_pointer_btn_to_wire(btn: egui::PointerButton) -> MouseButton {
+    match btn {
+        egui::PointerButton::Primary => MouseButton::Left,
+        egui::PointerButton::Secondary => MouseButton::Right,
+        egui::PointerButton::Middle => MouseButton::Middle,
+        egui::PointerButton::Extra1 => MouseButton::Back,
+        egui::PointerButton::Extra2 => MouseButton::Forward,
+    }
+}
+
+pub(crate) fn mouse_btn_bit(btn: MouseButton) -> u8 {
+    match btn {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::Back => 1 << 3,
+        MouseButton::Forward => 1 << 4,
+    }
+}
+
+pub(crate) fn effective_remote_cursor_visible(
+    remote_cursor_mode: bool,
+    fps_mouse_lock: bool,
+) -> bool {
+    remote_cursor_mode || fps_mouse_lock
+}
+
+pub(crate) fn process_fps_raw_events(
+    events: &mut Vec<egui::Event>,
+    ppp: f32,
+    sens: f32,
+    screen_height: f32,
+    last_pointer_pos: &mut Option<egui::Pos2>,
+    warp_skip_frames: &mut u8,
+    held_buttons: &mut u8,
+) -> (Vec<InputEvent>, Option<egui::Pos2>) {
+    let mut rel_raw = egui::Vec2::ZERO;
+    let mut latest_ptr_pos: Option<egui::Pos2> = None;
+    let mut scroll = egui::Vec2::ZERO;
+    let mut button_events: Vec<InputEvent> = Vec::new();
+
+    for ev in events.iter() {
+        match ev {
+            egui::Event::MouseMoved(delta) => {
+                rel_raw += *delta;
+            }
+            egui::Event::PointerMoved(pos) => {
+                latest_ptr_pos = Some(*pos);
+            }
+            egui::Event::PointerButton {
+                button, pressed, ..
+            } => {
+                let wire_btn = egui_pointer_btn_to_wire(*button);
+                let bit = mouse_btn_bit(wire_btn);
+                if *pressed {
+                    *held_buttons |= bit;
+                } else {
+                    *held_buttons &= !bit;
+                }
+                button_events.push(InputEvent::MouseButtonRelative {
+                    button: wire_btn,
+                    pressed: *pressed,
+                });
+            }
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+            } => {
+                let mut d = match unit {
+                    egui::MouseWheelUnit::Point => *delta,
+                    egui::MouseWheelUnit::Line => *delta * 40.0,
+                    egui::MouseWheelUnit::Page => *delta * screen_height,
+                };
+                if modifiers.shift {
+                    d = egui::vec2(d.x + d.y, 0.0);
+                }
+                scroll += d;
+            }
+            _ => {}
+        }
+    }
+
+    let rel = if rel_raw != egui::Vec2::ZERO {
+        if let Some(p) = latest_ptr_pos {
+            *last_pointer_pos = Some(p);
+        }
+        rel_raw
+    } else if let Some(p) = latest_ptr_pos {
+        let delta = if *warp_skip_frames == 0 {
+            last_pointer_pos
+                .map(|prev| p - prev)
+                .unwrap_or(egui::Vec2::ZERO)
+        } else {
+            egui::Vec2::ZERO
+        };
+        *last_pointer_pos = Some(p);
+        delta
+    } else {
+        egui::Vec2::ZERO
+    };
+    *warp_skip_frames = warp_skip_frames.saturating_sub(1);
+
+    let mut out = Vec::with_capacity(button_events.len() + 2);
+    if rel != egui::Vec2::ZERO {
+        out.push(InputEvent::MouseMoveRelative {
+            dx: rel.x * sens * ppp,
+            dy: rel.y * sens * ppp,
+        });
+    }
+    out.extend(button_events);
+    if scroll != egui::Vec2::ZERO {
+        out.push(InputEvent::MouseWheel {
+            dx: scroll.x,
+            dy: scroll.y,
+        });
+    }
+
+    // Strip pointer/wheel events so egui never clicks, hovers, drags, or scrolls local HUD while locked.
+    events.retain(|ev| {
+        !matches!(
+            ev,
+            egui::Event::PointerButton { .. }
+                | egui::Event::PointerMoved(_)
+                | egui::Event::MouseWheel { .. }
+                | egui::Event::Touch { .. }
+                | egui::Event::MouseMoved(_)
+        )
+    });
+
+    (out, latest_ptr_pos)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
@@ -235,6 +390,9 @@ pub struct ActiveSessionState {
     pub fps_mouse_lock: bool,
     pub fps_lock_applied: bool,
     pub fps_sensitivity: f32,
+    pub fps_last_pointer_pos: Option<egui::Pos2>,
+    pub fps_held_buttons: u8,
+    pub fps_warp_skip_frames: u8,
     pub remote_cursor_mode: bool,
     pub video_codec: VideoCodec,
     pub target_fps: u32,
@@ -250,6 +408,30 @@ pub struct ActiveSessionState {
     pub perf_window_start: Instant,
     pub perf_repaints: u64,
     pub perf_mouse_tx: u64,
+}
+
+impl ActiveSessionState {
+    pub fn effective_show_remote_cursor(&self) -> bool {
+        effective_remote_cursor_visible(self.remote_cursor_mode, self.fps_mouse_lock)
+    }
+
+    pub fn release_fps_held_buttons(&mut self) {
+        for btn in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Back,
+            MouseButton::Forward,
+        ] {
+            if (self.fps_held_buttons & mouse_btn_bit(btn)) != 0 {
+                self.client.send_input(InputEvent::MouseButtonRelative {
+                    button: btn,
+                    pressed: false,
+                });
+            }
+        }
+        self.fps_held_buttons = 0;
+    }
 }
 
 pub struct LanRemoteApp {
@@ -569,13 +751,8 @@ impl LanRemoteApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         // On Wayland, ViewportCommand::Visible(false) is a no-op; minimize only when running Wayland.
         #[cfg(target_os = "linux")]
-        {
-            let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-                && std::env::var_os("WINIT_UNIX_BACKEND").as_deref()
-                    != Some(std::ffi::OsStr::new("x11"));
-            if is_wayland {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
+        if is_linux_wayland() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
     }
 
@@ -922,6 +1099,7 @@ impl LanRemoteApp {
         }
         if let Some(mut sess) = self.session.take() {
             sess.reconnecting = None;
+            sess.release_fps_held_buttons();
             sess.client.disconnect();
         }
         self.reset_renderer_resources();
@@ -941,11 +1119,14 @@ impl LanRemoteApp {
                 return;
             }
             // Release the dead QUIC endpoint/tasks immediately while preserving UI texture & snapshot.
+            sess.release_fps_held_buttons();
             sess.client.disconnect();
 
             // Release local FPS mouse grab and held keys immediately so the user's desktop cursor is free.
             sess.fps_mouse_lock = false;
             sess.fps_lock_applied = false;
+            sess.fps_last_pointer_pos = None;
+            sess.fps_warp_skip_frames = 0;
             sess.show_hud_menu = false;
             sess.pointer_dragging = false;
             sess.rel_sent_this_frame = false;
@@ -1267,6 +1448,9 @@ impl LanRemoteApp {
                                 fps_mouse_lock: false,
                                 fps_lock_applied: false,
                                 fps_sensitivity: self.config.fps_mouse_sensitivity,
+                                fps_last_pointer_pos: None,
+                                fps_held_buttons: 0,
+                                fps_warp_skip_frames: 0,
                                 remote_cursor_mode: self.config.remote_cursor_mode,
                                 video_codec: self.config.video_codec,
                                 target_fps: self.config.default_fps,
@@ -1473,23 +1657,46 @@ impl eframe::App for LanRemoteApp {
             return;
         }
         let ppp = ctx.pixels_per_point();
-        if sess.fps_mouse_lock {
-            let mut rel = egui::Vec2::ZERO;
-            for ev in &raw_input.events {
-                if let egui::Event::MouseMoved(delta) = ev {
-                    rel += *delta;
+        if sess.fps_mouse_lock && sess.fps_lock_applied {
+            if !raw_input.focused {
+                return;
+            }
+            let screen_h = raw_input
+                .screen_rect
+                .map(|r| r.height())
+                .unwrap_or_else(|| ctx.screen_rect().height())
+                .max(1.0);
+            let (to_send, latest_ptr_pos) = process_fps_raw_events(
+                &mut raw_input.events,
+                ppp,
+                sess.fps_sensitivity,
+                screen_h,
+                &mut sess.fps_last_pointer_pos,
+                &mut sess.fps_warp_skip_frames,
+                &mut sess.fps_held_buttons,
+            );
+            for ev in to_send {
+                sess.client.send_input(ev);
+            }
+            sess.rel_sent_this_frame = true;
+
+            // On Linux X11 (which only supports CursorGrab::Confined, not Locked), recenter
+            // when the hidden cursor approaches the viewport edge so relative motion never clips.
+            // NEVER call CursorPosition while locked on macOS: winit's macOS set_cursor_position
+            // re-associates mouse & cursor (breaking CursorGrab::Locked).
+            #[cfg(target_os = "linux")]
+            if !is_linux_wayland() {
+                if let (Some(pos), Some(rect)) = (latest_ptr_pos, sess.last_image_rect) {
+                    let margin = 24.0_f32.min(rect.width() * 0.2).min(rect.height() * 0.2);
+                    if !rect.shrink(margin).contains(pos) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(rect.center()));
+                        sess.fps_warp_skip_frames = 2;
+                    }
                 }
             }
-            if rel != egui::Vec2::ZERO {
-                let sens = sess.fps_sensitivity;
-                sess.client
-                    .send_input(lanremote_protocol::InputEvent::MouseMoveRelative {
-                        dx: rel.x * sens * ppp,
-                        dy: rel.y * sens * ppp,
-                    });
-                sess.rel_sent_this_frame = true;
-            }
-        } else if !sess.show_hud_menu {
+            #[cfg(not(target_os = "linux"))]
+            let _ = latest_ptr_pos;
+        } else if !sess.fps_mouse_lock && !sess.show_hud_menu {
             let Some(image_rect) = sess.last_image_rect else {
                 return;
             };
@@ -1860,6 +2067,9 @@ impl LanRemoteApp {
             fps_mouse_lock: false,
             fps_lock_applied: false,
             fps_sensitivity: 1.0,
+            fps_last_pointer_pos: None,
+            fps_held_buttons: 0,
+            fps_warp_skip_frames: 0,
             remote_cursor_mode: false,
             video_codec: VideoCodec::H264AnnexB,
             target_fps: self.config.default_fps,
@@ -2393,5 +2603,177 @@ mod tests {
             "stale permit from cooldown wait leaked into next backoff: {:?}",
             next_start.elapsed()
         );
+    }
+
+    #[test]
+    fn process_fps_raw_events_forwards_strips_and_tracks_buttons() {
+        use super::{mouse_btn_bit, process_fps_raw_events};
+        use lanremote_protocol::{InputEvent, MouseButton};
+
+        let mut events = vec![
+            egui::Event::PointerMoved(egui::pos2(100.0, 200.0)),
+            egui::Event::MouseMoved(egui::vec2(5.0, -3.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 200.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 200.0),
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 200.0),
+                button: egui::PointerButton::Extra2,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.5),
+                modifiers: egui::Modifiers::SHIFT,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(2.0, -4.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: Some(egui::Key::W),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::WindowFocused(true),
+        ];
+
+        let mut last_pos = None;
+        let mut warp_skip = 0;
+        let mut held = 0;
+        let (out, latest_pos) = process_fps_raw_events(
+            &mut events,
+            2.0,
+            1.5,
+            800.0,
+            &mut last_pos,
+            &mut warp_skip,
+            &mut held,
+        );
+
+        assert_eq!(latest_pos, Some(egui::pos2(100.0, 200.0)));
+        assert_eq!(last_pos, Some(egui::pos2(100.0, 200.0)));
+        assert_eq!(
+            held,
+            mouse_btn_bit(MouseButton::Left)
+                | mouse_btn_bit(MouseButton::Back)
+                | mouse_btn_bit(MouseButton::Forward)
+        );
+        // Movement must precede button events, followed by combined wheel delta.
+        assert_eq!(
+            out,
+            vec![
+                InputEvent::MouseMoveRelative { dx: 15.0, dy: -9.0 },
+                InputEvent::MouseButtonRelative {
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+                InputEvent::MouseButtonRelative {
+                    button: MouseButton::Back,
+                    pressed: true,
+                },
+                InputEvent::MouseButtonRelative {
+                    button: MouseButton::Forward,
+                    pressed: true,
+                },
+                InputEvent::MouseWheel { dx: 62.0, dy: -4.0 },
+            ]
+        );
+        // Only non-pointer events survive for egui.
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], egui::Event::Key { .. }));
+        assert!(matches!(events[1], egui::Event::WindowFocused(true)));
+
+        // Releasing primary clears only its bit.
+        let mut rel_events = vec![egui::Event::PointerButton {
+            pos: egui::pos2(100.0, 200.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (out2, _) = process_fps_raw_events(
+            &mut rel_events,
+            2.0,
+            1.5,
+            800.0,
+            &mut last_pos,
+            &mut warp_skip,
+            &mut held,
+        );
+        assert_eq!(
+            out2,
+            vec![InputEvent::MouseButtonRelative {
+                button: MouseButton::Left,
+                pressed: false,
+            }]
+        );
+        assert_eq!(
+            held,
+            mouse_btn_bit(MouseButton::Back) | mouse_btn_bit(MouseButton::Forward)
+        );
+    }
+
+    #[test]
+    fn process_fps_raw_events_skips_warp_jump_and_allows_fallback_delta() {
+        use super::process_fps_raw_events;
+        use lanremote_protocol::InputEvent;
+
+        let mut last_pos = Some(egui::pos2(10.0, 10.0));
+        let mut warp_skip = 1;
+        let mut held = 0;
+
+        // First frame after warp ignores large synthetic jump.
+        let mut warp_evs = vec![egui::Event::PointerMoved(egui::pos2(500.0, 300.0))];
+        let (out1, _) = process_fps_raw_events(
+            &mut warp_evs,
+            1.0,
+            1.0,
+            600.0,
+            &mut last_pos,
+            &mut warp_skip,
+            &mut held,
+        );
+        assert!(out1.is_empty());
+        assert_eq!(last_pos, Some(egui::pos2(500.0, 300.0)));
+        assert_eq!(warp_skip, 0);
+
+        // Next frame without raw MouseMoved falls back to PointerMoved delta.
+        let mut move_evs = vec![egui::Event::PointerMoved(egui::pos2(512.0, 296.0))];
+        let (out2, _) = process_fps_raw_events(
+            &mut move_evs,
+            1.0,
+            1.5,
+            600.0,
+            &mut last_pos,
+            &mut warp_skip,
+            &mut held,
+        );
+        assert_eq!(
+            out2,
+            vec![InputEvent::MouseMoveRelative { dx: 18.0, dy: -6.0 }]
+        );
+    }
+
+    #[test]
+    fn effective_remote_cursor_visible_forces_host_cursor_in_fps_mode() {
+        use super::effective_remote_cursor_visible;
+
+        assert!(!effective_remote_cursor_visible(false, false));
+        assert!(effective_remote_cursor_visible(false, true));
+        assert!(effective_remote_cursor_visible(true, false));
+        assert!(effective_remote_cursor_visible(true, true));
     }
 }
